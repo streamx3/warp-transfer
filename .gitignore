@@ -1,0 +1,9 @@
+build/
+.cache/
+compile_commands.json
+.DS_Store
+*.swp
+
+# Upstream Warpinator's GPL-3.0+ schema, used by the early spike. Never commit it: it is being
+# replaced by our own wire-compatible schema written from the specification.
+proto/warp.proto
