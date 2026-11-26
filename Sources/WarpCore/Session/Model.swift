@@ -35,6 +35,14 @@ public struct PeerSnapshot: Sendable, Hashable, Identifiable {
 
     /// Best label for UI.
     public var title: String { displayName.isEmpty ? hostname : displayName }
+
+    public init(id: ConnectID, hostname: String, displayName: String = "", userName: String = "",
+                address: String? = nil, apiVersion: String = "2", state: PeerState = .online,
+                acceptsText: Bool = true, isManual: Bool = false) {
+        self.id = id; self.hostname = hostname; self.displayName = displayName; self.userName = userName
+        self.address = address; self.apiVersion = apiVersion; self.state = state
+        self.acceptsText = acceptsText; self.isManual = isManual
+    }
 }
 
 public enum TransferDirection: Sendable, Hashable {
@@ -68,6 +76,8 @@ public struct TransferID: Sendable, Hashable, CustomStringConvertible {
     /// The operation key both machines use for this transfer.
     public let key: UInt64
     public var description: String { "\(peer.rawValue)/\(key)" }
+
+    public init(peer: ConnectID, key: UInt64) { self.peer = peer; self.key = key }
 }
 
 public struct TransferSnapshot: Sendable, Hashable, Identifiable {
@@ -93,6 +103,18 @@ public struct TransferSnapshot: Sendable, Hashable, Identifiable {
     /// Rolling average since the transfer started.
     public var bytesPerSecond: Double
 
+    public init(id: TransferID, direction: TransferDirection, peerName: String, title: String,
+                mimeType: String = "application/octet-stream", topLevelNames: [String] = [], itemCount: UInt64 = 1,
+                totalBytes: UInt64 = 0, bytesTransferred: UInt64 = 0, state: TransferState,
+                startedAt: Date = Date(), wouldOverwrite: Bool = false, insufficientSpace: Bool = false,
+                savedItems: [URL] = [], bytesPerSecond: Double = 0) {
+        self.id = id; self.direction = direction; self.peerName = peerName; self.title = title
+        self.mimeType = mimeType; self.topLevelNames = topLevelNames; self.itemCount = itemCount
+        self.totalBytes = totalBytes; self.bytesTransferred = bytesTransferred; self.state = state
+        self.startedAt = startedAt; self.wouldOverwrite = wouldOverwrite
+        self.insufficientSpace = insufficientSpace; self.savedItems = savedItems; self.bytesPerSecond = bytesPerSecond
+    }
+
     public var progress: Double {
         guard totalBytes > 0 else { return state == .finished ? 1 : 0 }
         return min(1, Double(bytesTransferred) / Double(totalBytes))
@@ -105,6 +127,10 @@ public struct TextNote: Sendable, Hashable, Identifiable {
     public let direction: TransferDirection
     public let text: String
     public let date: Date
+
+    public init(id: UUID = UUID(), peer: ConnectID, direction: TransferDirection, text: String, date: Date = Date()) {
+        self.id = id; self.peer = peer; self.direction = direction; self.text = text; self.date = date
+    }
 }
 
 public enum ServiceStatus: Sendable, Hashable {
@@ -112,6 +138,9 @@ public enum ServiceStatus: Sendable, Hashable {
     case starting
     /// Servers listening; discovery announcement may still be in its flush phase.
     case running(addresses: [String])
+    /// The system refused local network access (iOS/macOS privacy setting). The user has to
+    /// allow it in Settings; the app cannot ask again.
+    case localNetworkDenied
     case failed(String)
 }
 

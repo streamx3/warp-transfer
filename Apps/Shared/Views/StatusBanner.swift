@@ -40,6 +40,17 @@ struct StatusBanner: View {
             Banner(kind: .info, title: "Not running", message: "This device is not visible on the network.") {
                 Button("Start") { model.restart() }
             }
+        case .localNetworkDenied:
+            Banner(kind: .error,
+                   title: "Local network access is off",
+                   message: "This app cannot find or reach other devices until Local Network access is allowed in \(Platform.localNetworkSettingsPath).") {
+                #if os(iOS)
+                Button("Open Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                }
+                #endif
+                Button("Try Again") { model.restart() }
+            }
         case .failed(let reason):
             Banner(kind: .error,
                    title: "The network service stopped",

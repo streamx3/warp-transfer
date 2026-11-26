@@ -131,6 +131,9 @@ public actor WarpSession {
 
     public func textNotes() -> [TextNote] { notes }
 
+    /// True while anything is being offered or transferred (e.g. to ask iOS for background time).
+    public func hasActiveTransfers() -> Bool { transferTable.values.contains { $0.snapshot.state.isActive } }
+
     func setStatus(_ s: ServiceStatus) {
         status = s
         emit(.status(s))
@@ -226,7 +229,7 @@ public actor WarpSession {
             // -65570 is kDNSServiceErr_PolicyDenied: local network access refused.
             if code == -65570 {
                 log("Local network access was denied; allow it in Settings > Privacy > Local Network.")
-                setStatus(.failed("Local network access denied"))
+                setStatus(.localNetworkDenied)
             } else {
                 log("DNS-SD \(what) failed: \(code)")
             }

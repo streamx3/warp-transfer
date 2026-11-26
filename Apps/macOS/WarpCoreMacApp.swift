@@ -116,6 +116,7 @@ struct MenuBarContent: View {
             return online == 1 ? "Running · 1 device online" : "Running · \(online) devices online"
         case .starting: return "Starting…"
         case .stopped: return "Not running"
+        case .localNetworkDenied: return "Local network access is off"
         case .failed: return "Stopped because of an error"
         }
     }
