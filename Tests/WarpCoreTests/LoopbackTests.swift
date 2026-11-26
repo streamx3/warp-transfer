@@ -2,6 +2,7 @@
 
 import Foundation
 import Testing
+import WarpWire
 @testable import WarpCore
 
 /// Two complete sessions talking over loopback TLS, connected by address (no DNS-SD).
@@ -151,6 +152,32 @@ import Testing
         try await Self.until("wrong code detected") {
             await Self.state(a, of: b.connectID) == .wrongGroupCode
         }
+        await a.stop()
+        await b.stop()
+    }
+
+    @Test func registrationCannotHijackOnlinePeer() async throws {
+        let (a, _, _) = try Self.makeSession("India")
+        let (b, _, bPort) = try Self.makeSession("Juliet")
+        try await Self.connectPair(a, b, bPort: bPort)
+
+        // Someone else claims to be A, at another address.
+        var forged = WirePresence()
+        forged.ident = a.connectID.rawValue
+        forged.ip = "10.255.255.1"
+        forged.port = 42000
+        forged.authPort = 42001
+        forged.apiVersion = 2
+        let claim = forged
+        let reply = try await RegistrationCall.with(IPAddress("127.0.0.1")!, port: bPort + 1) {
+            try await $0.registerService(claim, options: .timeout(.seconds(5)))
+        }
+        #expect(reply.ident == b.connectID.rawValue)
+        try await Task.sleep(for: .seconds(1))
+        let seen = try #require(await b.peers().first { $0.id == a.connectID })
+        #expect(seen.state == .online)
+        #expect(seen.address == "127.0.0.1")
+
         await a.stop()
         await b.stop()
     }

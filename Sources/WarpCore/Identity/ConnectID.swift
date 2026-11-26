@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import Foundation
+#if os(macOS)
+import SystemConfiguration
+#endif
 
 /// The stable per-installation identifier peers use as our DNS-SD instance name and as the
 /// `ident` in every request: `UPPER(hostname)[:42] + "-" + 20 uppercase hex digits`.
@@ -40,8 +43,17 @@ public enum Discovery {
 public enum HostName {
     /// The short host name peers will display and that goes into the certificate CN.
     public static func current() -> String {
-        // e.g. "Andriis-MacBook-Pro.local" -> "Andriis-MacBook-Pro"
-        let full = ProcessInfo.processInfo.hostName
+        #if os(macOS)
+        // The Bonjour name ("MacBook-Pro-2"), which is what the user set in Sharing settings.
+        // The kernel host name can be whatever a DHCP server handed out.
+        if let local = SCDynamicStoreCopyLocalHostName(nil) as String?, !local.isEmpty {
+            return sanitize(local)
+        }
+        #endif
+        // gethostname, not ProcessInfo.hostName: the latter can block on a reverse lookup.
+        var buffer = [CChar](repeating: 0, count: 256)
+        let full = gethostname(&buffer, buffer.count) == 0
+            ? String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) : ""
         let short = full.split(separator: ".").first.map(String.init) ?? full
         if !short.isEmpty, short.lowercased() != "localhost" { return sanitize(short) }
         #if os(iOS)

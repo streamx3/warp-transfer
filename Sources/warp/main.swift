@@ -13,7 +13,7 @@ struct Warp: AsyncParsableCommand {
         commandName: "warp",
         abstract: "Send and receive files with Warpinator-compatible devices on the local network.",
         discussion: "Third-party implementation; not affiliated with Linux Mint or the Warpinator developers.",
-        subcommands: [Run.self, Send.self, Peers.self, Cert.self, Identity.self],
+        subcommands: [Run.self, Send.self, Text.self, Peers.self, Cert.self, Identity.self],
         defaultSubcommand: Run.self)
 }
 
@@ -214,6 +214,48 @@ extension Warp {
             let host = to.hasPrefix("[") ? to : String(to.split(separator: ":").first ?? "")
             return p.id.rawValue.lowercased() == needle || p.title.lowercased().contains(needle)
                 || p.hostname.lowercased().contains(needle) || p.address == host
+        }
+    }
+
+    struct Text: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "Send a text message to one device, then exit.")
+
+        @OptionGroup var common: Common
+
+        @Option(help: "Recipient: part of its name or host name, its identifier, or its IP address.")
+        var to: String
+
+        @Option(help: "Seconds to wait for the device to come online.")
+        var wait: Double = 30
+
+        @Argument(help: "The message.")
+        var message: String
+
+        func run() async throws {
+            let session = common.makeSession()
+            await session.start()
+            let hostPart = to.hasPrefix("[") ? to : String(to.split(separator: ":").first ?? "")
+            if IPAddress(hostPart) != nil { try? await session.connect(toAddress: to) }
+            let verbose = common.verbose
+            let printer = Task { for await e in session.events { printEvent(e, verbose: verbose) } }
+            defer { printer.cancel() }
+            let deadline = Date().addingTimeInterval(wait)
+            while Date() < deadline {
+                let needle = to.lowercased()
+                if let p = await session.peers().first(where: {
+                    $0.state == .online && ($0.id.rawValue.lowercased() == needle || $0.title.lowercased().contains(needle)
+                        || $0.hostname.lowercased().contains(needle) || $0.address == hostPart)
+                }) {
+                    if !p.acceptsText { print("note: \(p.title) does not advertise text messages") }
+                    try await session.sendText(message, to: p.id)
+                    try await Task.sleep(for: .milliseconds(300))
+                    await session.stop()
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            print("no online device matching \"\(to)\"")
+            throw ExitCode(3)
         }
     }
 

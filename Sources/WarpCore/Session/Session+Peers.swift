@@ -181,6 +181,14 @@ extension WarpSession {
         emitPeer(r)
     }
 
+    /// True once direct registration is the right next step: discovery is off, or our real
+    /// announcement has had time to reach the peer.
+    func nudgeIsDue() -> Bool {
+        guard configuration.useDiscovery else { return true }
+        guard let at = announcedAt else { return false }
+        return Date().timeIntervalSince(at) > 4
+    }
+
     /// Asks the peer to add us, through its registration port. Deployed peers send their
     /// discovery queries only to themselves, so a peer that started after us may never have
     /// seen our announcement; this is the protocol's own manual-registration path.
@@ -281,18 +289,22 @@ extension WarpSession {
             }
             throw DuplexTimeout()
         }
-        // The peer holds each call up to ~5 s. Three rounds, nudging after the first miss.
-        for round in 0..<3 {
+        // The peer holds each call up to ~5 s. A miss usually means it has not seen our real
+        // announcement yet; the flush dance delays that ~6 s after start, and the peer's own
+        // discovery then connects back. Only when it still has not, once our announcement has
+        // been out a while, register with it directly. Nudging earlier collides with that
+        // discovery path and can leave a multi-homed peer pinned to a stale certificate.
+        for round in 0..<4 {
             do {
                 let r = try await link.warp.waitingForDuplex(me, options: .timeout(.seconds(10)))
                 if r.ready { return }
             } catch let e as RPCError where e.code == .deadlineExceeded {
                 // The peer has no channel back to us yet.
-            } catch let e as RPCError where e.code == .unavailable && round < 2 {
+            } catch let e as RPCError where e.code == .unavailable && round < 3 {
                 try await Task.sleep(for: .seconds(1))
                 continue
             }
-            if round == 0 { await nudge(id, generation, target) }
+            if await nudgeIsDue() { await nudge(id, generation, target) }
             try Task.checkCancellation()
         }
         throw DuplexTimeout()
@@ -356,7 +368,13 @@ extension WarpSession {
         let id = ConnectID(rawValue: p.ident)
         let remoteIP = Self.parsePeerAddress(remote)
         guard !p.ident.isEmpty, id != connectID else { return ourPresence(towards: remoteIP) }
-        let address = IPAddress(p.ip) ?? IPAddress(p.ipv6) ?? remoteIP
+        // Dial back where the call actually came from; the claimed address is only a fallback.
+        // Otherwise anyone could make us connect to an arbitrary host and port.
+        let address = remoteIP ?? IPAddress(p.ip) ?? IPAddress(p.ipv6)
+        // A registration must not hijack a working connection: the ident is self-asserted.
+        if let existing = peerTable[id], existing.snapshot.state == .online {
+            return ourPresence(towards: existing.address ?? address)
+        }
         upsertManual(id: id, hostname: p.hostname, address: address, port: UInt16(clamping: p.port),
                      authPort: UInt16(clamping: p.authPort), apiVersion: String(p.apiVersion))
         return ourPresence(towards: address)

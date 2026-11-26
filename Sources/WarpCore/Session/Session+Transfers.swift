@@ -206,6 +206,12 @@ extension WarpSession {
             return
         }
 
+        let waiting = transferTable.values.filter {
+            $0.snapshot.id.peer == peer && $0.snapshot.direction == .incoming && $0.snapshot.state == .waitingForPermission
+        }.count
+        guard waiting < 64 else {
+            throw RPCError(code: .resourceExhausted, message: "too many pending offers")
+        }
         let names = offer.topLevelNames
         let t = TransferRecord(TransferSnapshot(
             id: id, direction: .incoming, peerName: offer.senderDisplayName.isEmpty ? p.snapshot.title : offer.senderDisplayName,
@@ -216,7 +222,8 @@ extension WarpSession {
         t.offer = offer
         transferTable[id] = t
 
-        guard !names.isEmpty, names.allSatisfy(PathRules.isValidComponent), offer.itemTotal > 0 else {
+        guard !names.isEmpty, names.count <= Self.maxTopLevelNames, names.allSatisfy(PathRules.isValidComponent),
+              offer.itemTotal > 0, offer.itemTotal <= Self.maxItemsPerOffer else {
             setTransferState(t, .failed("The offer contains unsafe file names"))
             log("Refused an offer from \(p.snapshot.title) with unsafe names: \(names)")
             let ref = opRef(id.key)
@@ -466,6 +473,9 @@ extension WarpSession {
             setTransferState(t, .failed(reason))
         }
     }
+
+    static let maxTopLevelNames = 100_000
+    static let maxItemsPerOffer: UInt64 = 10_000_000
 
     nonisolated static func isCancellation(_ error: any Error) -> Bool {
         if error is CancellationError { return true }

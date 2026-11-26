@@ -29,6 +29,8 @@ public actor WarpSession {
     var pathDebounce: Task<Void, Never>?
     var suspended = false
     var announceVariant = false
+    /// When our real (post-flush) DNS-SD record went out; nil while the flush dance runs.
+    var announcedAt: Date?
 
     // Peers and transfers
     var peerTable: [ConnectID: PeerRecord] = [:]
@@ -185,6 +187,7 @@ public actor WarpSession {
     // MARK: Discovery
 
     private func startDiscovery() {
+        announcedAt = nil
         let d = DNSSDDiscovery()
         discovery = d
         d.advertise(.init(ident: connectID, hostname: configuration.hostname, port: configuration.port,
@@ -214,6 +217,7 @@ public actor WarpSession {
         case .removed(let ident):
             lostFromDiscovery(ident)
         case .advertised(let ident):
+            announcedAt = Date()
             log("Announced as \(ident)")
         case .nameConflict:
             log("Another device announces our identifier; this installation needs a new one. Restart to apply.")
