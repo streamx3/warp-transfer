@@ -440,6 +440,7 @@ extension WarpSession {
     // MARK: Text
 
     public func sendText(_ text: String, to peer: ConnectID) async throws {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw WarpError.nothingToSend }
         guard let p = peerTable[peer] else { throw WarpError.unknownPeer }
         guard p.snapshot.state == .online, let link = p.link else { throw WarpError.peerNotOnline }
         var note = WireNote()

@@ -231,6 +231,12 @@ extension Warp {
         @Argument(help: "The message.")
         var message: String
 
+        func validate() throws {
+            if message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw ValidationError("The message is empty.")
+            }
+        }
+
         func run() async throws {
             let session = common.makeSession()
             await session.start()

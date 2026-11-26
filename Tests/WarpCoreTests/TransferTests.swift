@@ -77,6 +77,21 @@ func piece(_ path: String, _ kind: Int32 = 1, data: Data = Data(), link: String 
         #expect(plan.announcedBytes >= 3)
     }
 
+    @Test func finderMetadataSkippedInsideFoldersOnly() throws {
+        let s = try Scratch()
+        try s.write("src/top/a.txt", Data("a".utf8))
+        try s.write("src/top/.DS_Store", Data(count: 6148))
+        try s.write("src/top/sub/.DS_Store", Data(count: 6148))
+        try s.write("src/top/sub/.hidden", Data("h".utf8))   // other dotfiles still travel
+        try s.write("src/.DS_Store", Data(count: 10))         // picked explicitly: sent
+
+        let plan = try OutgoingPlan.build(urls: [s.url("src/top"), s.url("src/.DS_Store")])
+        #expect(plan.items.map(\.relativePath) == ["top", "top/a.txt", "top/sub", "top/sub/.hidden", ".DS_Store"])
+        #expect(plan.itemCount == 5)
+        #expect(plan.payloadBytes == 1 + 1 + 10)
+        #expect(plan.topLevelNames == ["top", ".DS_Store"])
+    }
+
     @Test func missingFileIsReported() {
         #expect(throws: OutgoingPlan.BuildError.notFound("/nonexistent/x")) {
             try OutgoingPlan.build(urls: [URL(fileURLWithPath: "/nonexistent/x")])

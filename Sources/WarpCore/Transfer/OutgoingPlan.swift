@@ -48,7 +48,9 @@ struct OutgoingPlan: Sendable {
     /// Walks the selection into a flat pre-order list: every directory before its contents,
     /// each subtree complete before the next sibling. Symlinks named directly in the
     /// selection are followed; symlinks found inside directories are sent as symlinks.
-    /// Sockets, FIFOs and device nodes are skipped.
+    /// Sockets, FIFOs and device nodes are skipped, and so is Finder's `.DS_Store` inside
+    /// directories (the open panel creates one in any folder it shows); a `.DS_Store` named
+    /// directly in the selection is sent like any file.
     static func build(urls: [URL]) throws(BuildError) -> OutgoingPlan {
         guard !urls.isEmpty else { throw .empty }
         var items: [OutgoingItem] = []
@@ -83,6 +85,9 @@ struct OutgoingPlan: Sendable {
                             payloadBytes: payload, title: title, mimeType: mime)
     }
 
+    /// Desktop metadata that is never meant to travel with a folder.
+    static let skippedInDirectories: Set<String> = [".DS_Store"]
+
     private static func walk(directory: URL, relative: String, into items: inout [OutgoingItem]) throws(BuildError) {
         let names: [String]
         do {
@@ -90,7 +95,7 @@ struct OutgoingPlan: Sendable {
         } catch {
             throw .unreadable(directory.path, EACCES)
         }
-        for child in names.sorted() {
+        for child in names.sorted() where !skippedInDirectories.contains(child) {
             let url = directory.appendingPathComponent(child)
             var st = stat()
             guard lstat(url.path, &st) == 0 else { throw .unreadable(url.path, errno) }

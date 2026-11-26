@@ -5,6 +5,18 @@ import Testing
 import WarpWire
 @testable import WarpCore
 
+extension WarpSession {
+    /// Sends a note without `sendText`'s checks, the way the reference app can.
+    func sendUncheckedNote(_ text: String, to peer: ConnectID) async throws {
+        guard let link = peerTable[peer]?.link else { throw WarpError.peerNotOnline }
+        var note = WireNote()
+        note.ident = connectID.rawValue
+        note.sentAt = nextOpKey()
+        note.text = text
+        _ = try await link.warp.sendTextMessage(note)
+    }
+}
+
 /// Two complete sessions talking over loopback TLS, connected by address (no DNS-SD).
 @Suite(.serialized) struct LoopbackTests {
     static func makeSession(_ name: String, code: String = "LoopbackGroup", autoAccept: Bool = false,
@@ -113,6 +125,15 @@ import WarpWire
 
         try await a.sendText("hello there", to: b.connectID)
         try await Self.until("text") { await b.textNotes().contains { $0.text == "hello there" && $0.direction == .incoming } }
+
+        // We refuse to send an empty note; the reference app does not, so a receiver must
+        // accept one on the wire (OK reply) without surfacing it.
+        await #expect(throws: WarpError.nothingToSend) { try await a.sendText(" \n", to: b.connectID) }
+        try await a.sendUncheckedNote("", to: b.connectID)
+        try await a.sendUncheckedNote("  \n\t", to: b.connectID)
+        try await a.sendText("after", to: b.connectID)
+        try await Self.until("text after empties") { await b.textNotes().contains { $0.text == "after" } }
+        #expect(await b.textNotes().filter { $0.direction == .incoming }.map(\.text) == ["hello there", "after"])
 
         await a.stop()
         await b.stop()

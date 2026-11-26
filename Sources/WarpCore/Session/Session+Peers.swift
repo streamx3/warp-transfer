@@ -357,7 +357,14 @@ extension WarpSession {
 
     func textReceived(_ note: WireNote) {
         let id = ConnectID(rawValue: note.ident)
-        guard peerTable[id] != nil else { return }
+        guard let peer = peerTable[id] else { return }
+        // The reference app sends whatever is in its message field, including nothing. A note
+        // without text carries no information; acknowledge it (the caller replies OK) but do
+        // not surface it.
+        guard !note.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            log("Ignored an empty message from \(peer.snapshot.title)")
+            return
+        }
         let n = TextNote(id: UUID(), peer: id, direction: .incoming, text: note.text, date: Date())
         notes.append(n)
         emit(.text(n))
