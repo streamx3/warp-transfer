@@ -1,0 +1,544 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0ED030E1506F091FAA5570D9 /* Formatting.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8CD65921EFA7C30D51A8114 /* Formatting.swift */; };
+		136297DFDF2D87FCB22E6CD4 /* PeerDetail.swift in Sources */ = {isa = PBXBuildFile; fileRef = 916A433C54476BE478C7D5EA /* PeerDetail.swift */; };
+		1F473E6F68E9F44F1D349213 /* PeerList.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD8E7E1346654A31E1994A25 /* PeerList.swift */; };
+		1F582B435C005F936B1DC9F9 /* PeerList.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD8E7E1346654A31E1994A25 /* PeerList.swift */; };
+		24DD748E90D3426601F25A52 /* TransferRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8A8ECFA8338F8F1BE56B03A /* TransferRow.swift */; };
+		254C432A94652330D59CD1CF /* PeerDetail.swift in Sources */ = {isa = PBXBuildFile; fileRef = 916A433C54476BE478C7D5EA /* PeerDetail.swift */; };
+		37956A5CCF2B80BAF2197D70 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B30ABB9E9C8F3B1279BDD15 /* RootView.swift */; };
+		4820298A08D5614AA38C4CCE /* StatusBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 955F16F4E358C675F7944157 /* StatusBanner.swift */; };
+		4BE18B3136289FD5B0FF9A7C /* WarpCoreiOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B57FACFA551C9C66532826DE /* WarpCoreiOSApp.swift */; };
+		7973BD9CCED10FD193BC2557 /* WarpCore in Frameworks */ = {isa = PBXBuildFile; productRef = A39D4A5098FAA61900ED8233 /* WarpCore */; };
+		799B531A93E0393975D2F9CB /* SettingsForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7B34B26D8207E4564F85A95 /* SettingsForm.swift */; };
+		7EEEC42387802FC583BA9E88 /* ManualConnectSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBBBAE098ED93C918DB92D85 /* ManualConnectSheet.swift */; };
+		88455AC7553F3661646CF10F /* TransferRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8A8ECFA8338F8F1BE56B03A /* TransferRow.swift */; };
+		88B58AA85E34352DF3549F65 /* Formatting.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8CD65921EFA7C30D51A8114 /* Formatting.swift */; };
+		88E070717D0F2E6DBDE11805 /* ManualConnectSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBBBAE098ED93C918DB92D85 /* ManualConnectSheet.swift */; };
+		A010D158A25733ECF1E378A2 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = F34A62006746B0B85BC02168 /* Keychain.swift */; };
+		C0B27F0F2BA54656B1A7266C /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B8E5968C11F13705B372A98 /* AppModel.swift */; };
+		C525F3BE6A3D3941B97B67D4 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B8E5968C11F13705B372A98 /* AppModel.swift */; };
+		CB8645FB846257B6B8E6F044 /* StatusBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 955F16F4E358C675F7944157 /* StatusBanner.swift */; };
+		CCC671DDDE2814FFF18DC153 /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1296BA7F9C162E8219B3EB1 /* AppSettings.swift */; };
+		D34F0EA77799F8B195869BA6 /* SettingsForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7B34B26D8207E4564F85A95 /* SettingsForm.swift */; };
+		D78C1FF51218BEFF1A23295B /* WarpCoreMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B21544F52E8B177F480DC31 /* WarpCoreMacApp.swift */; };
+		E0BB8C2E818DF30A97B90A06 /* OutgoingFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA9E7D519160A0C040062D81 /* OutgoingFiles.swift */; };
+		EEDC93EF6AA8ECB40950DA3B /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B30ABB9E9C8F3B1279BDD15 /* RootView.swift */; };
+		F0A36791A7F61EE186DBE90F /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1296BA7F9C162E8219B3EB1 /* AppSettings.swift */; };
+		F31E1512F235DDF18F46C8D2 /* OutgoingFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA9E7D519160A0C040062D81 /* OutgoingFiles.swift */; };
+		FA5EBEFDC69DF259CC9313ED /* WarpCore in Frameworks */ = {isa = PBXBuildFile; productRef = 8525142979FF97172BAB264D /* WarpCore */; };
+		FB552CCF6F8A458BB55D0EF1 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = F34A62006746B0B85BC02168 /* Keychain.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		11DE8039F8C923ABB984D5C0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		24B0DE02D835EC8668A3DB9C /* WarpCoreiOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = WarpCoreiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4B8E5968C11F13705B372A98 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		5B30ABB9E9C8F3B1279BDD15 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
+		737CCCFBC32198C1C7356603 /* WarpCoreMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WarpCoreMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		823C5D58607BB27B1712B7E5 /* WarpCoreMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = WarpCoreMac.entitlements; sourceTree = "<group>"; };
+		8B21544F52E8B177F480DC31 /* WarpCoreMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WarpCoreMacApp.swift; sourceTree = "<group>"; };
+		916A433C54476BE478C7D5EA /* PeerDetail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerDetail.swift; sourceTree = "<group>"; };
+		955F16F4E358C675F7944157 /* StatusBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBanner.swift; sourceTree = "<group>"; };
+		A069D838334690968532E67D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		B57FACFA551C9C66532826DE /* WarpCoreiOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WarpCoreiOSApp.swift; sourceTree = "<group>"; };
+		BA9E7D519160A0C040062D81 /* OutgoingFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutgoingFiles.swift; sourceTree = "<group>"; };
+		C7B34B26D8207E4564F85A95 /* SettingsForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsForm.swift; sourceTree = "<group>"; };
+		CE5553077D3FEBCD98BD82AD /* warp-core-apps */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "warp-core-apps"; path = ..; sourceTree = SOURCE_ROOT; };
+		DBBBAE098ED93C918DB92D85 /* ManualConnectSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualConnectSheet.swift; sourceTree = "<group>"; };
+		DD8E7E1346654A31E1994A25 /* PeerList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerList.swift; sourceTree = "<group>"; };
+		E1296BA7F9C162E8219B3EB1 /* AppSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettings.swift; sourceTree = "<group>"; };
+		E8A8ECFA8338F8F1BE56B03A /* TransferRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferRow.swift; sourceTree = "<group>"; };
+		E8CD65921EFA7C30D51A8114 /* Formatting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Formatting.swift; sourceTree = "<group>"; };
+		F34A62006746B0B85BC02168 /* Keychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Keychain.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		5A181B3265478138E3EBFCF7 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FA5EBEFDC69DF259CC9313ED /* WarpCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EAE9688735CD491C57B2E28A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7973BD9CCED10FD193BC2557 /* WarpCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		6E94C498AFCB8094B02DEAD8 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				24B0DE02D835EC8668A3DB9C /* WarpCoreiOS.app */,
+				737CCCFBC32198C1C7356603 /* WarpCoreMac.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A7BA561E47A39B5893324BBB /* macOS */ = {
+			isa = PBXGroup;
+			children = (
+				A069D838334690968532E67D /* Info.plist */,
+				823C5D58607BB27B1712B7E5 /* WarpCoreMac.entitlements */,
+				8B21544F52E8B177F480DC31 /* WarpCoreMacApp.swift */,
+			);
+			path = macOS;
+			sourceTree = "<group>";
+		};
+		AF70CFB04E0F0D5F7C7FE42F = {
+			isa = PBXGroup;
+			children = (
+				DA79098F9CA9A38FE66F4F73 /* iOS */,
+				A7BA561E47A39B5893324BBB /* macOS */,
+				FC9B9AED6BD27AC00E7D112D /* Packages */,
+				CC7799F28B198DCCB80B9CEF /* Shared */,
+				6E94C498AFCB8094B02DEAD8 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		BFC5BB1118D5D436A0F57385 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				DBBBAE098ED93C918DB92D85 /* ManualConnectSheet.swift */,
+				916A433C54476BE478C7D5EA /* PeerDetail.swift */,
+				DD8E7E1346654A31E1994A25 /* PeerList.swift */,
+				5B30ABB9E9C8F3B1279BDD15 /* RootView.swift */,
+				C7B34B26D8207E4564F85A95 /* SettingsForm.swift */,
+				955F16F4E358C675F7944157 /* StatusBanner.swift */,
+				E8A8ECFA8338F8F1BE56B03A /* TransferRow.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		CC7799F28B198DCCB80B9CEF /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				BFC5BB1118D5D436A0F57385 /* Views */,
+				4B8E5968C11F13705B372A98 /* AppModel.swift */,
+				E1296BA7F9C162E8219B3EB1 /* AppSettings.swift */,
+				E8CD65921EFA7C30D51A8114 /* Formatting.swift */,
+				F34A62006746B0B85BC02168 /* Keychain.swift */,
+				BA9E7D519160A0C040062D81 /* OutgoingFiles.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		DA79098F9CA9A38FE66F4F73 /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				11DE8039F8C923ABB984D5C0 /* Info.plist */,
+				B57FACFA551C9C66532826DE /* WarpCoreiOSApp.swift */,
+			);
+			path = iOS;
+			sourceTree = "<group>";
+		};
+		FC9B9AED6BD27AC00E7D112D /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				CE5553077D3FEBCD98BD82AD /* warp-core-apps */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		78663BD41CF51E8D4A04CCE2 /* WarpCoreMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C237CFE4322D594244A98CBD /* Build configuration list for PBXNativeTarget "WarpCoreMac" */;
+			buildPhases = (
+				7117D080E59102AAD69AA930 /* Sources */,
+				5A181B3265478138E3EBFCF7 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = WarpCoreMac;
+			packageProductDependencies = (
+				8525142979FF97172BAB264D /* WarpCore */,
+			);
+			productName = WarpCoreMac;
+			productReference = 737CCCFBC32198C1C7356603 /* WarpCoreMac.app */;
+			productType = "com.apple.product-type.application";
+		};
+		FD93FF4D5D07EF8E5D770700 /* WarpCoreiOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F08371338B25536F7BB5E179 /* Build configuration list for PBXNativeTarget "WarpCoreiOS" */;
+			buildPhases = (
+				DAE637895B641D768720B1A9 /* Sources */,
+				EAE9688735CD491C57B2E28A /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = WarpCoreiOS;
+			packageProductDependencies = (
+				A39D4A5098FAA61900ED8233 /* WarpCore */,
+			);
+			productName = WarpCoreiOS;
+			productReference = 24B0DE02D835EC8668A3DB9C /* WarpCoreiOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		212C8F76B1F1915D99F2E7FF /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					78663BD41CF51E8D4A04CCE2 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					FD93FF4D5D07EF8E5D770700 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = FB65B1C63D3A7E3DBD1618E2 /* Build configuration list for PBXProject "WarpCore" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = AF70CFB04E0F0D5F7C7FE42F;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				9A55FC271A8E3C8B08E54FA6 /* XCLocalSwiftPackageReference ".." */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 6E94C498AFCB8094B02DEAD8 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				78663BD41CF51E8D4A04CCE2 /* WarpCoreMac */,
+				FD93FF4D5D07EF8E5D770700 /* WarpCoreiOS */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		7117D080E59102AAD69AA930 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C525F3BE6A3D3941B97B67D4 /* AppModel.swift in Sources */,
+				F0A36791A7F61EE186DBE90F /* AppSettings.swift in Sources */,
+				88B58AA85E34352DF3549F65 /* Formatting.swift in Sources */,
+				FB552CCF6F8A458BB55D0EF1 /* Keychain.swift in Sources */,
+				7EEEC42387802FC583BA9E88 /* ManualConnectSheet.swift in Sources */,
+				E0BB8C2E818DF30A97B90A06 /* OutgoingFiles.swift in Sources */,
+				254C432A94652330D59CD1CF /* PeerDetail.swift in Sources */,
+				1F473E6F68E9F44F1D349213 /* PeerList.swift in Sources */,
+				EEDC93EF6AA8ECB40950DA3B /* RootView.swift in Sources */,
+				799B531A93E0393975D2F9CB /* SettingsForm.swift in Sources */,
+				CB8645FB846257B6B8E6F044 /* StatusBanner.swift in Sources */,
+				88455AC7553F3661646CF10F /* TransferRow.swift in Sources */,
+				D78C1FF51218BEFF1A23295B /* WarpCoreMacApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DAE637895B641D768720B1A9 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C0B27F0F2BA54656B1A7266C /* AppModel.swift in Sources */,
+				CCC671DDDE2814FFF18DC153 /* AppSettings.swift in Sources */,
+				0ED030E1506F091FAA5570D9 /* Formatting.swift in Sources */,
+				A010D158A25733ECF1E378A2 /* Keychain.swift in Sources */,
+				88E070717D0F2E6DBDE11805 /* ManualConnectSheet.swift in Sources */,
+				F31E1512F235DDF18F46C8D2 /* OutgoingFiles.swift in Sources */,
+				136297DFDF2D87FCB22E6CD4 /* PeerDetail.swift in Sources */,
+				1F582B435C005F936B1DC9F9 /* PeerList.swift in Sources */,
+				37956A5CCF2B80BAF2197D70 /* RootView.swift in Sources */,
+				D34F0EA77799F8B195869BA6 /* SettingsForm.swift in Sources */,
+				4820298A08D5614AA38C4CCE /* StatusBanner.swift in Sources */,
+				24DD748E90D3426601F25A52 /* TransferRow.swift in Sources */,
+				4BE18B3136289FD5B0FF9A7C /* WarpCoreiOSApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		3F9D9F017107BAD5084CCDC4 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = macOS/WarpCoreMac.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = macOS/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warpcore.mac;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		88D508C79B82B9BF2336542F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = macOS/WarpCoreMac.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = macOS/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warpcore.mac;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		8B3899F98A3548F7058BDCD6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				INFOPLIST_FILE = iOS/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warpcore.ios;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		968D8DD9FAC79A11F07C72EA /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_MODULE_NAME = WarpCoreApp;
+				PRODUCT_NAME = "Warp Core (dev)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		9DACF7C21C58411B9BC1EA38 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				INFOPLIST_FILE = iOS/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warpcore.ios;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		C98A61FDCD91AFFC0329EE10 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_MODULE_NAME = WarpCoreApp;
+				PRODUCT_NAME = "Warp Core (dev)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		C237CFE4322D594244A98CBD /* Build configuration list for PBXNativeTarget "WarpCoreMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				88D508C79B82B9BF2336542F /* Debug */,
+				3F9D9F017107BAD5084CCDC4 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F08371338B25536F7BB5E179 /* Build configuration list for PBXNativeTarget "WarpCoreiOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				8B3899F98A3548F7058BDCD6 /* Debug */,
+				9DACF7C21C58411B9BC1EA38 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		FB65B1C63D3A7E3DBD1618E2 /* Build configuration list for PBXProject "WarpCore" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				968D8DD9FAC79A11F07C72EA /* Debug */,
+				C98A61FDCD91AFFC0329EE10 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		9A55FC271A8E3C8B08E54FA6 /* XCLocalSwiftPackageReference ".." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ..;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		8525142979FF97172BAB264D /* WarpCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = WarpCore;
+		};
+		A39D4A5098FAA61900ED8233 /* WarpCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = WarpCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 212C8F76B1F1915D99F2E7FF /* Project object */;
+}
