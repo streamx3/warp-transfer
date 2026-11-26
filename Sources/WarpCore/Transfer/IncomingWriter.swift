@@ -76,6 +76,7 @@ final class IncomingWriter {
     private(set) var bytesWritten: UInt64 = 0
     private var warnings: [String] = []
     private var skippedLinks = 0
+    private var lastTopLevel: String?
 
     init(destination: URL, opKey: UInt64, topLevelNames: [String], expectedCount: UInt64,
          offeredBytes: UInt64, decompress: Bool, overwrite: Bool) throws(Rejection) {
@@ -134,6 +135,7 @@ final class IncomingWriter {
         guard let kind = ItemKind(rawValue: piece.kind) else { throw .unknownKind(piece.kind) }
         let parts = try PathRules.components(of: path)
         guard topLevel.contains(parts[0]) else { throw .notUnderOfferedItem(path) }
+        lastTopLevel = parts[0]
         guard !seen.contains(path) else { throw .duplicatePath(path) }
         seen.insert(path)
         itemsReceived += 1
@@ -194,8 +196,15 @@ final class IncomingWriter {
         for entry in deferredDirAttrs.reversed() {
             applyAttributes(staging.appendingPathComponent(entry.path), mode: (entry.mode & 0o777) | 0o700, mtime: entry.mtime)
         }
-        var saved: [URL] = []
         let fm = FileManager.default
+        var discarded = false
+        if itemsReceived < expectedCount, let last = lastTopLevel {
+            // The stream stopped early. The item in progress may be cut off, and the protocol
+            // carries no sizes to tell, so drop it rather than save a damaged copy.
+            try? fm.removeItem(at: staging.appendingPathComponent(last))
+            discarded = true
+        }
+        var saved: [URL] = []
         for name in topLevelOrder {
             let source = staging.appendingPathComponent(name)
             var st = stat()
@@ -224,7 +233,8 @@ final class IncomingWriter {
         }
         try? fm.removeItem(at: staging)
         if itemsReceived < expectedCount {
-            warnings.append("Received \(itemsReceived) of \(expectedCount) items; the sender stopped early.")
+            warnings.append("Received \(itemsReceived) of \(expectedCount) items; the sender stopped early"
+                            + (discarded ? " and the incomplete item was discarded." : "."))
         }
         if skippedLinks > 0 {
             warnings.append("Skipped \(skippedLinks) link(s) pointing outside the transfer.")

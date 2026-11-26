@@ -127,9 +127,17 @@ func piece(_ path: String, _ kind: Int32 = 1, data: Data = Data(), link: String 
         let w = try IncomingWriter(destination: s.url("dest"), opKey: 3, topLevelNames: ["a", "b"],
                                    expectedCount: 2, offeredBytes: 10, decompress: false, overwrite: false)
         try w.receive(piece("a", data: Data("x".utf8)))
-        let out = try w.finish()
+        try w.receive(piece("b", data: Data("partial".utf8)))
+        let w2 = try IncomingWriter(destination: s.url("dest2"), opKey: 3, topLevelNames: ["a", "b", "c"],
+                                    expectedCount: 3, offeredBytes: 100, decompress: false, overwrite: false)
+        try w2.receive(piece("a", data: Data("x".utf8)))
+        try w2.receive(piece("b", data: Data("partial".utf8)))
+        let out = try w2.finish()
         #expect(out.warnings.count == 1)
-        #expect(FileManager.default.fileExists(atPath: s.url("dest/a").path))
+        // "a" completed before "b" began; "b" was in progress when the stream ended.
+        #expect(FileManager.default.fileExists(atPath: s.url("dest2/a").path))
+        #expect(!FileManager.default.fileExists(atPath: s.url("dest2/b").path))
+        w.abort()
     }
 
     @Test func abortLeavesDestinationUntouched() throws {

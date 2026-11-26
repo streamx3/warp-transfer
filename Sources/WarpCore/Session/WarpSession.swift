@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import Foundation
+import GRPCCore
+import GRPCNIOTransportHTTP2
+import Network
+import WarpWire
 
 /// The whole protocol engine behind one object: servers, discovery, peer connections and
 /// transfers. Apps and the CLI drive it through these methods and observe `events`.
@@ -13,12 +17,32 @@ public actor WarpSession {
     var configuration: WarpConfiguration
     let store: WarpStateStore
 
+    // Running state
+    var status: ServiceStatus = .stopped
+    var groupKey: GroupKey
+    var identity: LocalIdentity?
+    var localAddresses: [LocalAddress] = []
+    var servers: [any ServerHandle] = []
+    var discovery: DNSSDDiscovery?
+    var discoveryTask: Task<Void, Never>?
+    var pathMonitor: NWPathMonitor?
+    var pathDebounce: Task<Void, Never>?
+    var suspended = false
+    var announceVariant = false
+
+    // Peers and transfers
+    var peerTable: [ConnectID: PeerRecord] = [:]
+    var transferTable: [TransferID: TransferRecord] = [:]
+    var notes: [TextNote] = []
+    var lastOpKey: UInt64 = 0
+
     public init(configuration: WarpConfiguration, store: WarpStateStore = DefaultsStateStore()) {
         var sink: AsyncStream<WarpEvent>.Continuation!
         events = AsyncStream(bufferingPolicy: .unbounded) { sink = $0 }
         eventSink = sink
         self.configuration = configuration
         self.store = store
+        groupKey = GroupKey(code: configuration.groupCode)
         if let saved = store.loadConnectID() {
             connectID = saved
         } else {
@@ -28,59 +52,296 @@ public actor WarpSession {
         }
     }
 
+    func emit(_ event: WarpEvent) { eventSink.yield(event) }
+    func log(_ line: String) { eventSink.yield(.log(line)) }
+
+    // MARK: Lifecycle
+
     /// Starts both servers and discovery. Safe to call again after `stop()`.
-    public func start() async {}
+    public func start() async {
+        switch status {
+        case .running, .starting: return
+        default: break
+        }
+        setStatus(.starting)
+        groupKey = GroupKey(code: configuration.groupCode)
+        if groupKey.isInsecureDefault {
+            log("Using the default group code: the network is not protected and auto-accept is off.")
+        }
+        do {
+            try await startServers()
+        } catch {
+            await stopServers()
+            setStatus(.failed(describe(error)))
+            return
+        }
+        setStatus(.running(addresses: localAddresses.map { $0.address.description }))
+        if configuration.useDiscovery { startDiscovery() }
+        startPathMonitor()
+        // Peers known from before (manual ones, or a restart) reconnect with the new identity.
+        for id in peerTable.keys { restartConnection(id) }
+    }
 
     /// Stops everything. Active transfers fail.
-    public func stop() async {}
+    public func stop() async {
+        pathMonitor?.cancel(); pathMonitor = nil
+        pathDebounce?.cancel(); pathDebounce = nil
+        stopDiscovery()
+        for id in peerTable.keys { dropConnection(id, reason: nil) }
+        failActiveTransfers(reason: "Stopped")
+        await stopServers()
+        identity = nil
+        setStatus(.stopped)
+    }
 
     /// Mobile lifecycle: withdraw from the network but keep transfer records.
-    public func suspend() async {}
+    public func suspend() async {
+        guard !suspended else { return }
+        suspended = true
+        await stop()
+    }
 
     /// Mobile lifecycle: come back after `suspend()`.
-    public func resume() async {}
+    public func resume() async {
+        guard suspended else { return }
+        suspended = false
+        await start()
+    }
 
-    /// Applies new settings; restarts the servers when ports, group code or name change.
-    public func update(configuration: WarpConfiguration) async {}
+    /// Applies new settings; restarts the servers when anything on the wire changes.
+    public func update(configuration new: WarpConfiguration) async {
+        let old = configuration
+        configuration = new
+        let needsRestart = old.groupCode != new.groupCode || old.port != new.port || old.authPort != new.authPort
+            || old.hostname != new.hostname || old.useDiscovery != new.useDiscovery
+            || old.addressOverride != new.addressOverride || old.bindAddress != new.bindAddress
+        if needsRestart, case .running = status {
+            await stop()
+            await start()
+        }
+    }
 
     public func currentConfiguration() -> WarpConfiguration { configuration }
 
-    public func peers() -> [PeerSnapshot] { [] }
+    public func peers() -> [PeerSnapshot] { peerTable.values.map(\.snapshot).sorted { $0.title < $1.title } }
 
-    public func transfers() -> [TransferSnapshot] { [] }
+    public func transfers() -> [TransferSnapshot] { transferTable.values.map(\.snapshot).sorted { $0.startedAt < $1.startedAt } }
 
-    /// Offers files and folders to a connected peer. Returns once the offer is delivered.
-    @discardableResult
-    public func send(_ urls: [URL], to peer: ConnectID) async throws -> TransferID {
-        throw WarpError.notRunning
+    public func textNotes() -> [TextNote] { notes }
+
+    func setStatus(_ s: ServiceStatus) {
+        status = s
+        emit(.status(s))
     }
 
-    public func sendText(_ text: String, to peer: ConnectID) async throws {
-        throw WarpError.notRunning
+    // MARK: Servers
+
+    private func startServers() async throws {
+        localAddresses = configuration.addressOverride.map { list in
+            list.map { LocalAddress(interface: "override", address: $0, prefixLength: $0.isV4 ? 24 : 64) }
+        } ?? NetworkInterfaces.usableAddresses()
+        let hostname = configuration.hostname
+        let addresses = localAddresses.map(\.address)
+        let id = try await Task.detached { try LocalIdentity.generate(hostname: hostname, addresses: addresses) }.value
+        identity = id
+        announceVariant = store.nextAnnouncementVariant()
+
+        let bind = configuration.bindAddress ?? "0.0.0.0"
+        let bindIsV6 = bind.contains(":")
+        func address(_ port: UInt16) -> GRPCNIOTransportCore.SocketAddress {
+            bindIsV6 ? .ipv6(host: bind, port: Int(port)) : .ipv4(host: bind, port: Int(port))
+        }
+
+        let warpTransport = PosixServer(
+            address: address(configuration.port),
+            transportSecurity: .tls(
+                certificateChain: [.bytes(Array(id.certificatePEM.utf8), format: .pem)],
+                privateKey: .bytes(Array(id.privateKeyPEM.utf8), format: .pem)),
+            config: .defaults { $0.connection.keepalive = Keepalive.server })
+        let warp = RunningServer(transport: warpTransport, services: [WarpService(session: self)])
+        servers.append(warp)
+
+        let regTransport = PosixServer(address: address(configuration.authPort), transportSecurity: .plaintext)
+        let reg = RunningServer(transport: regTransport, services: [RegistrationService(session: self)])
+        servers.append(reg)
+
+        let boundWarp = try await warp.bound()
+        let boundReg = try await reg.bound()
+        log("Listening: TLS \(boundWarp), registration \(boundReg); certificate covers \(addresses.map(\.description).joined(separator: ", "))")
     }
 
-    /// Accepts an incoming offer and starts pulling the data.
-    public func accept(_ id: TransferID) async {}
+    private func stopServers() async {
+        let running = servers
+        servers = []
+        for s in running { s.shutdown() }
+        for s in running { await s.finished() }
+    }
 
-    /// Declines an incoming offer.
-    public func decline(_ id: TransferID) async {}
+    /// The certificate sealed with the group key, for RequestCertificate.
+    func sealedCertificate() -> String? {
+        identity?.sealedCertificate(for: groupKey)
+    }
 
-    /// Withdraws an outgoing offer, or stops a running transfer in either direction.
-    public func cancel(_ id: TransferID) async {}
+    // MARK: Discovery
 
-    /// Re-offers a failed or stopped outgoing transfer under the same key.
-    public func retry(_ id: TransferID) async throws {}
+    private func startDiscovery() {
+        let d = DNSSDDiscovery()
+        discovery = d
+        d.advertise(.init(ident: connectID, hostname: configuration.hostname, port: configuration.port,
+                          authPort: configuration.authPort, alternateKeyOrder: announceVariant,
+                          flushDelay: configuration.flushDelay))
+        d.startBrowsing()
+        discoveryTask = Task { [weak self] in
+            for await event in d.events {
+                guard let self else { return }
+                await self.handleDiscovery(event)
+            }
+        }
+    }
 
-    /// Forgets a finished transfer.
-    public func remove(_ id: TransferID) {}
+    private func stopDiscovery() {
+        discovery?.stopAdvertising()
+        discovery?.stopBrowsing()
+        discovery = nil
+        discoveryTask?.cancel()
+        discoveryTask = nil
+    }
 
-    /// Forgets every transfer that is no longer active.
-    public func clearFinished() {}
+    private func handleDiscovery(_ event: DiscoveryEvent) {
+        switch event {
+        case .updated(let service):
+            discovered(service)
+        case .removed(let ident):
+            lostFromDiscovery(ident)
+        case .advertised(let ident):
+            log("Announced as \(ident)")
+        case .nameConflict:
+            log("Another device announces our identifier; this installation needs a new one. Restart to apply.")
+            store.saveConnectID(ConnectID.generate(hostname: configuration.hostname))
+        case .failed(let code, let what):
+            // -65570 is kDNSServiceErr_PolicyDenied: local network access refused.
+            if code == -65570 {
+                log("Local network access was denied; allow it in Settings > Privacy > Local Network.")
+                setStatus(.failed("Local network access denied"))
+            } else {
+                log("DNS-SD \(what) failed: \(code)")
+            }
+        }
+    }
 
-    /// Adds a peer by address, for networks where discovery does not reach.
-    /// Accepts "ip", "ip:authPort", "[v6]:authPort" or a "warpinator://" URL.
-    public func connect(toAddress address: String) async throws {}
+    // MARK: Network changes
 
-    /// Drops and re-establishes the connection to a peer.
-    public func reconnect(_ peer: ConnectID) async {}
+    private func startPathMonitor() {
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self] _ in
+            guard let self else { return }
+            Task { await self.networkChanged() }
+        }
+        monitor.start(queue: DispatchQueue(label: "warpcore.path"))
+    }
+
+    /// Addresses changed: the certificate must name the new ones, so restart (debounced).
+    private func networkChanged() {
+        guard configuration.addressOverride == nil, case .running = status else { return }
+        pathDebounce?.cancel()
+        pathDebounce = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            await self.restartIfAddressesChanged()
+        }
+    }
+
+    private func restartIfAddressesChanged() async {
+        let now = Set(NetworkInterfaces.usableAddresses().map(\.address))
+        guard now != Set(localAddresses.map(\.address)) else { return }
+        log("Network addresses changed; restarting with a new certificate.")
+        await stop()
+        await start()
+    }
+
+    // MARK: Helpers
+
+    /// Operation keys only need to be unique per sender; microseconds of uptime, forced
+    /// strictly increasing, match what deployed peers use.
+    func nextOpKey() -> UInt64 {
+        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000
+        lastOpKey = max(lastOpKey + 1, now)
+        return lastOpKey
+    }
+
+    func caller() -> WireCaller {
+        var c = WireCaller()
+        c.ident = connectID.rawValue
+        c.hostname = configuration.hostname
+        return c
+    }
+
+    func opRef(_ key: UInt64, zlib: Bool = false) -> WireOpRef {
+        var r = WireOpRef()
+        r.ident = connectID.rawValue
+        r.opKey = key
+        r.hostname = configuration.hostname
+        r.zlib = zlib
+        return r
+    }
+
+    /// What we tell a peer about ourselves in RegisterService.
+    func ourPresence(towards peer: IPAddress?) -> WirePresence {
+        var p = WirePresence()
+        p.ident = connectID.rawValue
+        let mine = NetworkInterfaces.bestLocalAddress(towards: peer, among: localAddresses)
+        p.ip = mine?.isV4 == true ? mine!.description : ""
+        p.ipv6 = mine?.isV4 == false ? mine!.description : ""
+        p.port = UInt32(configuration.port)
+        p.hostname = configuration.hostname
+        p.apiVersion = 2
+        p.authPort = UInt32(configuration.authPort)
+        return p
+    }
+}
+
+func describe(_ error: any Error) -> String {
+    if let e = error as? RPCError { return "\(e.code): \(e.message)" }
+    if let e = error as? LocalizedError, let d = e.errorDescription { return d }
+    return String(describing: error)
+}
+
+/// A gRPC server running in its own task.
+protocol ServerHandle: Sendable {
+    func shutdown()
+    func finished() async
+}
+
+final class RunningServer: ServerHandle, Sendable {
+    let server: GRPCServer<PosixServer>
+    let transport: PosixServer
+    let task: Task<Void, Never>
+
+    init(transport: PosixServer, services: [any RegistrableRPCService]) {
+        self.transport = transport
+        let server = GRPCServer(transport: transport, services: services)
+        self.server = server
+        task = Task { try? await server.serve() }
+    }
+
+    /// Waits until the listener is bound; throws if binding failed (e.g. port in use).
+    func bound() async throws -> String {
+        let address = try await transport.listeningAddress
+        return String(describing: address)
+    }
+
+    func shutdown() { server.beginGracefulShutdown() }
+
+    func finished() async {
+        // Streams in flight (a long transfer) would hold a graceful shutdown open; give them a
+        // moment, then cut them.
+        let t = task
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await t.value; return true }
+            group.addTask { (try? await Task.sleep(for: .seconds(2))) != nil ? false : true }
+            if await group.next() == false { t.cancel() }
+            group.cancelAll()
+        }
+    }
 }
