@@ -7,3 +7,12 @@ compile_commands.json
 # Upstream Warpinator's GPL-3.0+ schema, used by the early spike. Never commit it: it is being
 # replaced by our own wire-compatible schema written from the specification.
 proto/warp.proto
+
+# SwiftPM / Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+
+# The retired C++ spike, kept locally for reference only (it includes upstream's GPL schema).
+.attic/

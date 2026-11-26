@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Wire schema for warp-core: a third-party implementation that interoperates with
+// Warpinator (by Linux Mint). Not affiliated with Linux Mint or the Warpinator developers.
+//
+// Written from the warp-core protocol specification. What has to match the deployed
+// protocol is fixed: service names, method names, streaming shape, and for every field
+// its number, scalar type, label and message reference. Names of messages and fields, and
+// all commentary, are ours: names never travel on the wire.
+//
+// Keep this file without a `package` line. The deployed protocol addresses methods as
+// "/Warp/<Method>" and "/WarpRegistration/<Method>", and a package would prefix them.
+
+syntax = "proto3";
+
+option swift_prefix = "Wire";
+
+// ---------------------------------------------------------------------------------------
+// Peer-to-peer service (TLS, default TCP 42000).
+// Every request names the CALLER in its ident field, never the callee.
+// ---------------------------------------------------------------------------------------
+service Warp {
+  // v1 duplex probe. True when the server is waiting for, or already has, its own channel
+  // back to the caller.
+  rpc CheckDuplexConnection (Caller) returns (DuplexState) {}
+  // v2 duplex probe. Same answer, but the server may hold the call for a few seconds
+  // before answering.
+  rpc WaitingForDuplex (Caller) returns (DuplexState) {}
+  rpc GetRemoteMachineInfo (Caller) returns (PeerInfo) {}
+  // Raw image bytes in pieces; NOT_FOUND when the peer has no picture.
+  rpc GetRemoteMachineAvatar (Caller) returns (stream AvatarPiece) {}
+  // Sender -> receiver: "may I send you this?" The answer comes later, out of band.
+  rpc ProcessTransferOpRequest (Offer) returns (Nothing) {}
+  // Declared by the protocol, never implemented by anyone. Answer UNIMPLEMENTED.
+  rpc PauseTransferOp (OpRef) returns (Nothing) {}
+  rpc SendTextMessage (Note) returns (Nothing) {}
+  // Receiver -> sender, after the user accepts. Served by the machine that HAS the files.
+  rpc StartTransfer (OpRef) returns (stream Piece) {}
+  rpc CancelTransferOpRequest (OpRef) returns (Nothing) {}
+  rpc StopTransfer (Halt) returns (Nothing) {}
+  // v1 keepalive. Always succeeds.
+  rpc Ping (Caller) returns (Nothing) {}
+}
+
+// ---------------------------------------------------------------------------------------
+// Bootstrap service (plaintext gRPC, default TCP 42001). Hands out the group-sealed
+// certificate, and lets a peer announce itself when multicast discovery cannot reach.
+// ---------------------------------------------------------------------------------------
+service WarpRegistration {
+  rpc RequestCertificate (CertQuery) returns (SealedCert) {}
+  rpc RegisterService (Presence) returns (Presence) {}
+}
+
+// Identifies whoever is calling.
+message Caller {
+  string ident = 1;      // the caller's connect-id
+  string hostname = 2;   // human-readable host name; informational only
+}
+
+message DuplexState {
+  // Field 1 has never been used by the deployed protocol. Do not reuse it.
+  reserved 1;
+  bool ready = 2;
+}
+
+message PeerInfo {
+  string display_name = 1;
+  string account_name = 2;
+  uint32 capabilities = 3;  // bit 0: accepts text notes
+}
+
+message AvatarPiece {
+  bytes data = 1;
+}
+
+// The protocol's empty reply. Its single field is never set, so it encodes to zero bytes.
+message Nothing {
+  int32 unused = 1;
+}
+
+// Names one operation. `op_key` is the operation's key on both machines; it only needs to
+// be unique per sender and is compared for equality, never read as a time.
+message OpRef {
+  string ident = 1;      // the caller's connect-id
+  uint64 op_key = 2;
+  string hostname = 3;
+  bool zlib = 4;         // meaning depends on the method; see the specification
+}
+
+message Halt {
+  OpRef op = 1;
+  bool failed = 2;
+}
+
+message Offer {
+  OpRef op = 1;
+  string sender_display_name = 2;
+  string receiver_display_name = 3;  // always sent empty
+  string receiver_ident = 4;
+  uint64 byte_total = 5;             // an estimate; may exceed what is sent
+  uint64 item_total = 6;
+  string single_item_name = 7;
+  string single_item_mime = 8;
+  repeated string top_level_names = 9;
+}
+
+// One frame of a StartTransfer stream. A change of `path` starts a new item; there is no
+// end-of-file marker.
+message Piece {
+  string path = 1;
+  int32 kind = 2;           // 1 file, 2 directory, 3 symbolic link
+  string link_target = 3;
+  bytes data = 4;           // zlib-wrapped when the operation agreed on it
+  uint32 mode = 5;
+  Stamp stamp = 6;          // only on an item's first frame
+}
+
+message Stamp {
+  uint64 seconds = 1;
+  uint32 micros = 2;
+}
+
+message Note {
+  string ident = 1;
+  uint64 sent_at = 2;   // receivers ignore it
+  string text = 3;
+}
+
+message CertQuery {
+  string ip = 1;
+  string hostname = 2;
+  string ipv6 = 3;      // never filled in by deployed peers
+}
+
+message SealedCert {
+  string box = 1;       // MIME base64 of nonce || tag || ciphertext
+}
+
+message Presence {
+  string ident = 1;
+  string ip = 2;
+  uint32 port = 3;
+  string hostname = 4;
+  uint32 api_version = 5;
+  uint32 auth_port = 6;
+  string ipv6 = 7;
+}
