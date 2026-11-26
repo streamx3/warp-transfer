@@ -1,7 +1,8 @@
 # warp-core
 
-A **third-party**, **Warpinator-compatible** implementation of local-network file transfer:
-a portable C++17 core library with a stable C interface, a command-line tool, and desktop apps.
+A **third-party**, **Warpinator-compatible** implementation of local-network file transfer for
+**macOS and iOS**, written in Swift: a shared core package, a command-line tool, and two SwiftUI
+apps.
 
 > **Not affiliated with Linux Mint or the Warpinator project.**
 > This is an independent implementation by an unaffiliated developer. It is not endorsed by,
@@ -11,22 +12,44 @@ a portable C++17 core library with a stable C interface, a command-line tool, an
 
 ## Status
 
-Early development — not usable yet. The protocol has been specified and validated against a live
-Warpinator 2.0.4 peer (discovery, certificate exchange, and the file-transfer stream).
+Early development. The working name of the apps is **Warp Core (dev)**; it is a placeholder.
 
-## Planned
+| Piece | State |
+|---|---|
+| Wire schema (`Protos/warp_wire.proto`) | written from the spec; descriptor-identical to the deployed protocol |
+| Crypto: group key, sealed-certificate envelope, certificate, zlib | done, unit-tested against a certificate sealed by a real peer |
+| Discovery, registration, TLS RPC, transfers | in progress |
+| `warp` CLI | in progress |
+| macOS and iOS apps | in progress |
 
-- **Core library** — C++17 internally; a flat C interface plus a header-only C++ wrapper
-- **`warp` CLI** — for scripting, headless machines, and interoperability testing
-- **Qt app** for Windows and Linux
-- Native **SwiftUI** apps for macOS and iOS live in a separate repository
+## Layout
+
+```
+Protos/warp_wire.proto     our wire schema (MPL-2.0)
+Sources/WarpWire/          code generated from it (Scripts/generate-wire.sh)
+Sources/WarpCore/          the shared core: everything except UI
+Sources/warp/              command-line tool
+Tests/WarpCoreTests/       unit tests and golden fixtures
+Apps/                      SwiftUI apps for macOS and iOS (XcodeGen project)
+```
+
+## Building
+
+Requires Xcode 27 / Swift 6.1+. Minimum OS: macOS 15, iOS 18 (set by grpc-swift 2).
+
+```sh
+swift build
+swift test
+swift run warp --help
+```
 
 ## Provenance
 
 The code is written from a behavioural specification of the Warpinator 2.x network protocol.
 Only identifiers and constants that interoperability requires (service and method names, field
-numbers, ports, DNS-SD keys) match the original implementation; no upstream source code is used.
+numbers and types, ports, DNS-SD keys) match the original implementation; no upstream source
+code is used.
 
 ## License
 
-Not chosen yet.
+[Mozilla Public License 2.0](LICENSE).
