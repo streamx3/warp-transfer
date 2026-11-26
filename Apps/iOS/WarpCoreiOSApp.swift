@@ -34,7 +34,7 @@ struct SettingsSheet: View {
 
     var body: some View {
         NavigationStack {
-            SettingsForm(settings: model.settings)
+            SettingsScreen()
                 .navigationTitle("Settings")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {

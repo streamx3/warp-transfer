@@ -16,18 +16,44 @@ struct StatusBanner: View {
         // Re-evaluated every few seconds: the network hint depends on how long peers have been stuck.
         TimelineView(.periodic(from: .now, by: 5)) { context in
             VStack(spacing: 8) {
-                if model.settings.usesDefaultGroupCode {
-                    Banner(kind: .warning,
-                           title: "This network is not protected",
-                           message: "You are using the default group code, so anyone on this network can send you files. Auto-accept is disabled. Set your own group code in Settings, on every device.")
-                }
-                serviceBanner
-                if let hint = model.networkHint(at: context.date) {
-                    hintBanner(hint)
+                switch model.groupCodeStatus {
+                case .loading:
+                    Banner(kind: .info, title: "Waiting for the Keychain", message: Self.keychainWaitMessage)
+                case .unreadable(let reason):
+                    Banner(kind: .error,
+                           title: "Group code unavailable",
+                           message: "\(reason) The network service stays off rather than use the default code.") {
+                        Button("Try Again") { model.restart() }
+                    }
+                case .ready:
+                    if let error = model.groupCodeSaveError {
+                        Banner(kind: .error,
+                               title: "Group code not saved",
+                               message: "\(error) The previous code is still in use.") {
+                            Button("Dismiss") { model.dismissGroupCodeSaveError() }
+                        }
+                    }
+                    if model.showsDefaultCodeWarning {
+                        Banner(kind: .warning,
+                               title: "This network is not protected",
+                               message: "You are using the default group code, so anyone on this network can send you files. Auto-accept is disabled. Set your own group code in Settings, on every device.")
+                    }
+                    serviceBanner
+                    if let hint = model.networkHint(at: context.date) {
+                        hintBanner(hint)
+                    }
                 }
             }
             .padding(.vertical, 6)
         }
+    }
+
+    static var keychainWaitMessage: String {
+        #if os(macOS)
+        "Reading your group code. If macOS asks whether \(Platform.appName) may use it, choose Always Allow. The network service starts once it has been read."
+        #else
+        "Reading your group code. The network service starts once it has been read."
+        #endif
     }
 
     @ViewBuilder private var serviceBanner: some View {

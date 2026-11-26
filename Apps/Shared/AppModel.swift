@@ -43,6 +43,23 @@ struct NoteItem: Identifiable, Hashable {
     }
 }
 
+/// Where the group code stands. It lives in the Keychain, and reading it can wait on a system
+/// dialog, so the app starts without it and the network service waits for it.
+enum GroupCodeStatus: Equatable {
+    case loading
+    case ready
+    /// The Keychain refused (access denied, keychain locked...). The service stays off rather
+    /// than fall back to the default code.
+    case unreadable(String)
+}
+
+/// A settings change as the user made it: the fields where `edited` differs from `base`.
+struct SettingsPatch: Sendable {
+    let id = UUID()
+    let edited: AppSettings
+    let base: AppSettings
+}
+
 /// Why the app suspects the local network is out of reach.
 enum NetworkHint {
     /// Devices were discovered but none could be reached for a while.
@@ -69,6 +86,15 @@ final class AppModel {
     private(set) var unread: [ConnectID: Int] = [:]
     private(set) var logLines: [String] = []
     private(set) var settings: AppSettings
+    private(set) var groupCodeStatus: GroupCodeStatus = .loading
+    /// `settings` with every change still waiting in the command chain applied: what they will be
+    /// once those are saved. Settings forms show and edit this, so changes landing one by one in
+    /// the background do not move fields under the user. Recomputed when a save fails.
+    private(set) var pendingSettings: AppSettings
+    /// Why the last group-code change was not saved. Shown next to the code in the settings form
+    /// and, since the form may have been closed before the Keychain dialog was answered, in the
+    /// status banner. Cleared by the next attempt to change the code, or by the user.
+    private(set) var groupCodeSaveError: String?
     private(set) var downloadDirectory: URL
     private(set) var selectedPeer: ConnectID?
     var alert: AppAlert?
@@ -90,6 +116,8 @@ final class AppModel {
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     /// Serialises start/stop/suspend/resume/update so they reach the session in order.
     @ObservationIgnored private var commandChain: Task<Void, Never>?
+    /// Settings changes queued in `commandChain`, oldest first; see `pendingSettings`.
+    @ObservationIgnored private var queuedPatches: [SettingsPatch] = []
     @ObservationIgnored private var isStarted = false
     @ObservationIgnored private var isSuspended = false
     #if os(iOS)
@@ -101,11 +129,14 @@ final class AppModel {
     init(defaults: UserDefaults = .standard) {
         let store = SettingsStore(defaults: defaults)
         let downloads = DownloadLocation(defaults: defaults)
-        let settings = store.load()
+        // The session is created with the default code but not started until `start()` has read
+        // the real one; see `loadGroupCode()`.
+        let settings = store.loadWithoutGroupCode()
         let hostname = DeviceHostName.current()
         self.store = store
         self.downloads = downloads
         self.settings = settings
+        pendingSettings = settings
         self.hostname = hostname
         downloadDirectory = downloads.url
         session = WarpSession(configuration: settings.configuration(hostname: hostname,
@@ -116,7 +147,7 @@ final class AppModel {
 
     // MARK: Lifecycle
 
-    /// Starts consuming events and starts the session. Idempotent.
+    /// Starts consuming events, reads the group code and then starts the session. Idempotent.
     func start() {
         guard !isStarted else { return }
         isStarted = true
@@ -129,8 +160,41 @@ final class AppModel {
                 }
             }
         }
+        loadGroupCodeAndStart()
+    }
+
+    private func loadGroupCodeAndStart() {
+        groupCodeStatus = .loading
         let session = session
-        enqueue { await session.start() }
+        enqueue { [weak self] in
+            guard let self, let configuration = await self.loadGroupCode() else { return }
+            await session.update(configuration: configuration)
+            await session.start()
+        }
+    }
+
+    /// Reads the group code off the main thread (the Keychain may be showing the user a dialog
+    /// meanwhile). Returns the configuration to start with, or nil when the code is unavailable.
+    private func loadGroupCode() async -> WarpConfiguration? {
+        let item = store.groupCodeItem
+        appendLog("Reading the group code from the Keychain")
+        let outcome = await Task.detached { () -> Result<String?, KeychainError> in
+            do throws(KeychainError) { return .success(try item.read()) } catch { return .failure(error) }
+        }.value
+        switch outcome {
+        case .success(let code):
+            settings.groupCode = code ?? GroupKey.insecureDefaultCode
+            // A stored auto-accept is meaningless (and refused by the session) with the default code.
+            if settings.usesDefaultGroupCode { settings.autoAccept = false }
+            pendingSettings = settings
+            groupCodeStatus = .ready
+            appendLog(code == nil ? "No group code stored; using the default" : "Group code read")
+            return settings.configuration(hostname: hostname, downloadDirectory: downloadDirectory)
+        case .failure(let error):
+            groupCodeStatus = .unreadable(error.localizedDescription)
+            appendLog("Group code unavailable, not starting: \(error.localizedDescription)")
+            return nil
+        }
     }
 
     /// Stops the session and waits for it (app termination).
@@ -140,7 +204,13 @@ final class AppModel {
         await session.stop()
     }
 
+    /// Restarts the session, or tries reading the group code again if that is what stopped it.
     func restart() {
+        switch groupCodeStatus {
+        case .loading: return
+        case .unreadable: loadGroupCodeAndStart(); return
+        case .ready: break
+        }
         let session = session
         enqueue {
             await session.stop()
@@ -230,10 +300,14 @@ final class AppModel {
             receive(NoteItem(note))
 
         case .log(let line):
-            logLines.append(line)
-            if logLines.count > Self.maxLogLines {
-                logLines.removeFirst(logLines.count - Self.maxLogLines)
-            }
+            appendLog(line)
+        }
+    }
+
+    private func appendLog(_ line: String) {
+        logLines.append(line)
+        if logLines.count > Self.maxLogLines {
+            logLines.removeFirst(logLines.count - Self.maxLogLines)
         }
     }
 
@@ -275,6 +349,9 @@ final class AppModel {
     var pendingOfferCount: Int { transfers.values.count(where: \.isIncomingOffer) }
 
     var onlineCount: Int { peers.values.count { $0.state == .online } }
+
+    /// The default code is in use, as opposed to merely not having been read yet.
+    var showsDefaultCodeWarning: Bool { groupCodeStatus == .ready && settings.usesDefaultGroupCode }
 
     var hasFinishedTransfers: Bool { transfers.values.contains { !$0.state.isActive } }
 
@@ -389,16 +466,42 @@ final class AppModel {
 
     // MARK: Settings
 
-    func apply(_ new: AppSettings) {
-        guard new != settings else { return }
-        do {
-            try store.save(new, previous: settings)
-        } catch {
-            report(error, title: "Settings Not Saved")
-            return
+    /// Saves and applies what the user changed: the fields where `edited` differs from `base`, the
+    /// settings the edit started from. Runs in the command chain, one change at a time, because a
+    /// new group code goes to the Keychain first, which can wait on a system dialog; the change is
+    /// merged into the settings current at that point, not into `base`.
+    func apply(_ edited: AppSettings, since base: AppSettings) {
+        guard groupCodeStatus == .ready else { return }
+        if edited.groupCode != base.groupCode { groupCodeSaveError = nil }
+        let patch = SettingsPatch(edited: edited, base: base)
+        queuedPatches.append(patch)
+        pendingSettings = pendingSettings.merging(edited, since: base)
+        enqueue { [weak self] in await self?.commit(patch) }
+    }
+
+    private func commit(_ patch: SettingsPatch) async {
+        defer {
+            queuedPatches.removeAll { $0.id == patch.id }
+            // Normally unchanged; after a failure this drops the change that did not take.
+            pendingSettings = queuedPatches.reduce(settings) { $0.merging($1.edited, since: $1.base) }
         }
+        let new = settings.merging(patch.edited, since: patch.base)
+        guard new != settings else { return }
+        if new.groupCode != settings.groupCode {
+            let item = store.groupCodeItem
+            let code = new.groupCode
+            let failure = await Task.detached { () -> KeychainError? in
+                do throws(KeychainError) { try item.write(code); return nil } catch { return error }
+            }.value
+            if let failure {
+                groupCodeSaveError = failure.localizedDescription
+                return
+            }
+            groupCodeSaveError = nil
+        }
+        store.saveWithoutGroupCode(new)
         settings = new
-        pushConfiguration()
+        await updateSessionConfiguration()
     }
 
     #if os(macOS)
@@ -422,10 +525,22 @@ final class AppModel {
 
     var isDefaultDownloadDirectory: Bool { downloads.isDefault }
 
+    func dismissGroupCodeSaveError() {
+        groupCodeSaveError = nil
+    }
+
+    /// Queues a configuration update. The configuration is built when the command runs, not now:
+    /// a group-code change queued earlier may still be waiting on the Keychain, and a snapshot
+    /// taken now would put the session back on the old code once it lands.
     private func pushConfiguration() {
-        let configuration = settings.configuration(hostname: hostname, downloadDirectory: downloadDirectory)
-        let session = session
-        enqueue { await session.update(configuration: configuration) }
+        enqueue { [weak self] in await self?.updateSessionConfiguration() }
+    }
+
+    /// Runs inside the command chain.
+    private func updateSessionConfiguration() async {
+        guard groupCodeStatus == .ready else { return }
+        await session.update(configuration: settings.configuration(hostname: hostname,
+                                                                    downloadDirectory: downloadDirectory))
     }
 
     // MARK: Errors

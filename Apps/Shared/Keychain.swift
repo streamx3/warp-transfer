@@ -6,6 +6,10 @@ import Security
 /// One generic-password Keychain item holding a UTF-8 string.
 ///
 /// The value is a secret (the group code). Never log, print or interpolate it.
+///
+/// Every call can block for as long as the user takes to answer a system dialog: on macOS the
+/// login keychain asks before an app it does not recognise reads or changes an item, and an
+/// ad-hoc signed build is a new app after every rebuild. Call it off the main thread.
 struct KeychainItem: Sendable {
     let service: String
     let account: String
@@ -18,20 +22,32 @@ struct KeychainItem: Sendable {
     private static let useDataProtection = [true]
     #endif
 
-    func read() -> String? {
+    /// The stored value, or nil when there is none. Throws when an item may exist but could not
+    /// be read, for example because the user denied access or the keychain is locked: callers
+    /// must not treat that as "no value", or a denied dialog would silently become the default.
+    func read() throws(KeychainError) -> String? {
+        var failure: OSStatus?
         for dataProtection in Self.useDataProtection {
             var query = baseQuery(dataProtection: dataProtection)
             query[kSecReturnData as String] = true
             query[kSecMatchLimit as String] = kSecMatchLimitOne
             var result: CFTypeRef?
-            if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data {
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            switch status {
+            case errSecSuccess:
+                guard let data = result as? Data else { failure = errSecDecode; continue }
                 return String(decoding: data, as: UTF8.self)
+            case errSecItemNotFound, errSecMissingEntitlement:
+                continue
+            default:
+                failure = status
             }
         }
+        if let failure { throw KeychainError(status: failure, operation: .read) }
         return nil
     }
 
-    func write(_ value: String) throws {
+    func write(_ value: String) throws(KeychainError) {
         let data = Data(value.utf8)
         var lastStatus = errSecSuccess
         for dataProtection in Self.useDataProtection {
@@ -49,7 +65,7 @@ struct KeychainItem: Sendable {
             lastStatus = status
             if status != errSecMissingEntitlement { break }
         }
-        throw KeychainError(status: lastStatus)
+        throw KeychainError(status: lastStatus, operation: .save)
     }
 
     func delete() {
@@ -73,11 +89,21 @@ struct KeychainItem: Sendable {
     }
 }
 
-struct KeychainError: LocalizedError {
+struct KeychainError: LocalizedError, Equatable {
+    enum Operation: Sendable { case read, save }
+
     let status: OSStatus
+    let operation: Operation
 
     var errorDescription: String? {
-        let detail = SecCopyErrorMessageString(status, nil) as String? ?? "status \(status)"
-        return "The group code could not be saved in the Keychain (\(detail))."
+        let detail = switch status {
+        // What the login keychain returns when the user clicks Deny in its dialog.
+        case errSecAuthFailed, errSecUserCanceled: "access was denied"
+        default: SecCopyErrorMessageString(status, nil) as String? ?? "status \(status)"
+        }
+        return switch operation {
+        case .read: "The group code could not be read from the Keychain (\(detail))."
+        case .save: "The group code could not be saved in the Keychain (\(detail))."
+        }
     }
 }

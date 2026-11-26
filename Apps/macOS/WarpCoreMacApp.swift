@@ -72,7 +72,7 @@ struct MacSettingsView: View {
     var body: some View {
         TabView {
             Tab("General", systemImage: "gearshape") {
-                SettingsForm(settings: model.settings)
+                SettingsScreen()
             }
             Tab("Log", systemImage: "text.alignleft") {
                 NavigationStack { LogView() }
@@ -96,8 +96,11 @@ struct MenuBarContent: View {
                 showWindow()
             }
         }
-        if model.settings.usesDefaultGroupCode {
+        if model.showsDefaultCodeWarning {
             Text("Default group code: network not protected")
+        }
+        if model.groupCodeSaveError != nil {
+            Text("New group code not saved: previous one still in use")
         }
         Divider()
         Button("Open Warp Core (dev)") { showWindow() }
@@ -110,6 +113,11 @@ struct MenuBarContent: View {
     }
 
     private var statusLine: String {
+        switch model.groupCodeStatus {
+        case .loading: return "Waiting for the Keychain…"
+        case .unreadable: return "Group code unavailable"
+        case .ready: break
+        }
         switch model.status {
         case .running:
             let online = model.onlineCount

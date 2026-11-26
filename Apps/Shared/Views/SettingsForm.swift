@@ -8,17 +8,49 @@ import AppKit
 import UIKit
 #endif
 
+/// The settings, once the group code has been read. Until then a form would be built from the
+/// placeholder code, and closing it would save that over the real one.
+struct SettingsScreen: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        switch model.groupCodeStatus {
+        case .ready:
+            SettingsForm(settings: model.pendingSettings)
+        case .loading:
+            ContentUnavailableView {
+                Label("Waiting for the Keychain", systemImage: "key")
+            } description: {
+                Text(StatusBanner.keychainWaitMessage)
+            }
+        case .unreadable(let reason):
+            ContentUnavailableView {
+                Label("Group code unavailable", systemImage: "key.slash")
+            } description: {
+                Text(reason)
+            } actions: {
+                Button("Try Again") { model.restart() }
+            }
+        }
+    }
+}
+
 /// Every user setting. Edits go into a draft; toggles apply at once, text fields on Return, on
 /// Apply, or when the form closes. Applying calls `WarpSession.update(configuration:)`.
 struct SettingsForm: View {
     @Environment(AppModel.self) private var model
     @State private var draft: AppSettings
+    /// What the draft is measured against: `model.pendingSettings` as the form last saw it, plus
+    /// whatever this form has applied since. Only differences from it are the user's edits, and
+    /// only those are ever applied, as a patch.
+    @State private var base: AppSettings
     @State private var portText: String
     @State private var authPortText: String
     @State private var revealCode = false
 
     init(settings: AppSettings) {
         _draft = State(initialValue: settings)
+        _base = State(initialValue: settings)
         _portText = State(initialValue: String(settings.port))
         _authPortText = State(initialValue: String(settings.authPort))
     }
@@ -53,8 +85,10 @@ struct SettingsForm: View {
             #endif
         }
         .formStyle(.grouped)
-        .onChange(of: [draft.autoAccept, draft.overwriteExisting, draft.preferCompression]) {
-            commit()
+        // Changes from elsewhere (another settings window) or a save that failed show up in the
+        // fields the user has not touched; fields being edited keep the user's value.
+        .onChange(of: model.pendingSettings) { _, latest in
+            rebase(onto: latest)
         }
         .onDisappear(perform: commit)
     }
@@ -65,7 +99,7 @@ struct SettingsForm: View {
         Section {
             // Keyed on the applied settings, not the draft: removing this row mid-typing would
             // re-lay out the form and take focus away from the field below.
-            if model.settings.usesDefaultGroupCode {
+            if model.pendingSettings.usesDefaultGroupCode {
                 Label {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("This network is not protected")
@@ -100,6 +134,12 @@ struct SettingsForm: View {
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
                 .help(revealCode ? "Hide the code" : "Show the code")
+            }
+            if let error = model.groupCodeSaveError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         } header: {
             Text("Group Code")
@@ -144,14 +184,16 @@ struct SettingsForm: View {
                 Button("Change…", action: chooseFolder)
             }
             #endif
-            Toggle("Accept transfers automatically", isOn: $draft.autoAccept)
-                .disabled(draft.usesDefaultGroupCode)
-            Toggle("Replace files with the same name", isOn: $draft.overwriteExisting)
+            Toggle("Accept transfers automatically", isOn: autoAcceptBinding)
+                .disabled(autoAcceptBlocked)
+            Toggle("Replace files with the same name", isOn: toggleBinding(\.overwriteExisting))
         } header: {
             Text("Receiving")
         } footer: {
             if draft.usesDefaultGroupCode {
                 Text("Auto-accept stays off while the default group code is in use.")
+            } else if base.usesDefaultGroupCode {
+                Text("Save the new group code (press Return) before turning on auto-accept.")
             } else {
                 Text("When replacing is off, an incoming item whose name is taken is saved under a new name.")
             }
@@ -160,7 +202,7 @@ struct SettingsForm: View {
 
     private var networkSection: some View {
         Section {
-            Toggle("Use compression", isOn: $draft.preferCompression)
+            Toggle("Use compression", isOn: toggleBinding(\.preferCompression))
             TextField("Transfer port", text: $portText)
                 .onSubmit(commit)
                 #if os(iOS)
@@ -217,19 +259,76 @@ struct SettingsForm: View {
     }
 
     private var hasChanges: Bool {
-        candidate.map { $0 != model.settings }
+        candidate.map { $0 != base }
             ?? true
     }
 
+    /// Applies the fields the user changed in this form (not the whole draft).
     private func commit() {
-        guard let candidate else { return }
-        model.apply(candidate)
+        guard let candidate, candidate != base else { return }
+        let previous = base
+        base = candidate
+        // Show what is being saved: canonical port numbers, no auto-accept with the default code.
+        draft.autoAccept = candidate.autoAccept
+        portText = String(candidate.port)
+        authPortText = String(candidate.authPort)
+        // The group code goes in a change of its own, after the rest: it may wait on a Keychain
+        // dialog, and if that is denied the other fields should still be saved.
+        var rest = candidate
+        rest.groupCode = previous.groupCode
+        // Turning auto-accept off for the default code belongs to the code change: if that is
+        // denied, auto-accept stays as it was. (`merging` turns it off when the code lands.)
+        if candidate.usesDefaultGroupCode { rest.autoAccept = previous.autoAccept }
+        if rest != previous { model.apply(rest, since: previous) }
+        if candidate.groupCode != previous.groupCode { model.apply(candidate, since: rest) }
+    }
+
+    /// A toggle saves at once and only itself: never other fields that are mid-edit, and never
+    /// because the form updated it (only a user's change goes through this setter).
+    private func toggleBinding(_ key: WritableKeyPath<AppSettings, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { draft[keyPath: key] },
+            set: { value in
+                draft[keyPath: key] = value
+                let previous = base
+                var edited = base
+                edited[keyPath: key] = value
+                base[keyPath: key] = value
+                model.apply(edited, since: previous)
+            })
+    }
+
+    /// Auto-accept needs a real group code, both typed and saved: the toggle saves against the
+    /// saved settings, and with the default code there it would be stored as off whatever it shows.
+    private var autoAcceptBlocked: Bool { draft.usesDefaultGroupCode || base.usesDefaultGroupCode }
+
+    /// Shown off while it cannot be on, whatever is stored.
+    private var autoAcceptBinding: Binding<Bool> {
+        let stored = toggleBinding(\.autoAccept)
+        return Binding(get: { stored.wrappedValue && !autoAcceptBlocked },
+                       set: { stored.wrappedValue = $0 })
     }
 
     private func revert() {
-        draft = model.settings
-        portText = String(model.settings.port)
-        authPortText = String(model.settings.authPort)
+        model.dismissGroupCodeSaveError()
+        draft = model.pendingSettings
+        base = model.pendingSettings
+        portText = String(model.pendingSettings.port)
+        authPortText = String(model.pendingSettings.authPort)
+    }
+
+    /// Takes `latest` into every field whose draft value is still the one it started from.
+    private func rebase(onto latest: AppSettings) {
+        var next = draft
+        if draft.groupCode == base.groupCode { next.groupCode = latest.groupCode }
+        if draft.displayName == base.displayName { next.displayName = latest.displayName }
+        if draft.autoAccept == base.autoAccept { next.autoAccept = latest.autoAccept }
+        if draft.overwriteExisting == base.overwriteExisting { next.overwriteExisting = latest.overwriteExisting }
+        if draft.preferCompression == base.preferCompression { next.preferCompression = latest.preferCompression }
+        if portText == String(base.port) { portText = String(latest.port) }
+        if authPortText == String(base.authPort) { authPortText = String(latest.authPort) }
+        draft = next
+        base = latest
     }
 
     #if os(macOS)

@@ -66,13 +66,33 @@ struct AppSettings: Equatable, Sendable {
                           overwriteExisting: overwriteExisting,
                           preferCompression: preferCompression)
     }
+
+    /// These settings with every field that `edited` changed relative to `base` taken from
+    /// `edited`, and every other field left alone. Settings are saved as such patches, so an edit
+    /// made against an out-of-date copy cannot put that copy's other values back.
+    func merging(_ edited: AppSettings, since base: AppSettings) -> AppSettings {
+        var out = self
+        if edited.groupCode != base.groupCode { out.groupCode = edited.groupCode }
+        if edited.displayName != base.displayName { out.displayName = edited.displayName }
+        if edited.autoAccept != base.autoAccept { out.autoAccept = edited.autoAccept }
+        if edited.overwriteExisting != base.overwriteExisting { out.overwriteExisting = edited.overwriteExisting }
+        if edited.preferCompression != base.preferCompression { out.preferCompression = edited.preferCompression }
+        if edited.port != base.port { out.port = edited.port }
+        if edited.authPort != base.authPort { out.authPort = edited.authPort }
+        // The default code protects nothing, so the session refuses auto-accept with it anyway.
+        if out.usesDefaultGroupCode { out.autoAccept = false }
+        return out
+    }
 }
 
 /// Persists `AppSettings`: the group code in the Keychain, everything else in `UserDefaults`.
+///
+/// The Keychain half is not touched here: reading or writing it can wait on a system dialog, so
+/// `AppModel` does that off the main thread through `groupCodeItem`.
 @MainActor
 struct SettingsStore {
     let defaults: UserDefaults
-    private let groupCodeItem = KeychainItem(service: "com.streamx3.warpcore.group-code", account: "group-code")
+    let groupCodeItem = KeychainItem(service: "com.streamx3.warpcore.group-code", account: "group-code")
 
     private enum Key {
         static let displayName = "app.displayName"
@@ -87,10 +107,11 @@ struct SettingsStore {
         self.defaults = defaults
     }
 
-    func load() -> AppSettings {
+    /// Everything but the group code, which is left at the default until the Keychain is read.
+    func loadWithoutGroupCode() -> AppSettings {
         let name = defaults.string(forKey: Key.displayName) ?? ""
         return AppSettings(
-            groupCode: groupCodeItem.read() ?? GroupKey.insecureDefaultCode,
+            groupCode: GroupKey.insecureDefaultCode,
             displayName: name.isEmpty ? AppSettings.defaultDisplayName : name,
             autoAccept: defaults.object(forKey: Key.autoAccept) as? Bool ?? false,
             overwriteExisting: defaults.object(forKey: Key.overwriteExisting) as? Bool ?? false,
@@ -99,11 +120,8 @@ struct SettingsStore {
             authPort: port(Key.authPort) ?? AppSettings.defaultAuthPort)
     }
 
-    /// Writes what changed. Throws only when the Keychain refuses the group code.
-    func save(_ new: AppSettings, previous: AppSettings) throws {
-        if new.groupCode != previous.groupCode {
-            try groupCodeItem.write(new.groupCode)
-        }
+    /// Writes everything but the group code.
+    func saveWithoutGroupCode(_ new: AppSettings) {
         defaults.set(new.displayName, forKey: Key.displayName)
         defaults.set(new.autoAccept, forKey: Key.autoAccept)
         defaults.set(new.overwriteExisting, forKey: Key.overwriteExisting)
