@@ -2,9 +2,30 @@
 
 import Foundation
 import WarpCore
-#if os(iOS)
+#if os(macOS)
+import SystemConfiguration
+#else
 import UIKit
 #endif
+
+/// The host name to advertise.
+///
+/// `HostName.current()` reads `ProcessInfo.hostName`, which on macOS does a blocking `NSHost`
+/// resolve. Inside the sandbox, with the Local Network prompt unanswered, that froze the main thread
+/// at launch for about 35 seconds. The Bonjour local host name from System Configuration is the
+/// same kind of label and needs no lookup, so use it on macOS. See API-NOTES.md.
+enum DeviceHostName {
+    static func current() -> String {
+        #if os(macOS)
+        if let local = SCDynamicStoreCopyLocalHostName(nil) as String?,
+           !local.isEmpty,
+           local.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) {
+            return String(local.prefix(63))
+        }
+        #endif
+        return HostName.current()
+    }
+}
 
 /// The user-editable settings. The download folder lives in `DownloadLocation`, because on macOS
 /// it carries a security scope rather than being a plain value.

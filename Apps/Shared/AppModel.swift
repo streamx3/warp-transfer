@@ -102,7 +102,7 @@ final class AppModel {
         let store = SettingsStore(defaults: defaults)
         let downloads = DownloadLocation(defaults: defaults)
         let settings = store.load()
-        let hostname = HostName.current()
+        let hostname = DeviceHostName.current()
         self.store = store
         self.downloads = downloads
         self.settings = settings
