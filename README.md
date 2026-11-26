@@ -17,10 +17,11 @@ Early development. The working name of the apps is **Warp Core (dev)**; it is a 
 | Piece | State |
 |---|---|
 | Wire schema (`Protos/warp_wire.proto`) | written from the spec; descriptor-identical to the deployed protocol |
-| Crypto: group key, sealed-certificate envelope, certificate, zlib | done, unit-tested against a certificate sealed by a real peer |
-| Discovery, registration, TLS RPC, transfers | in progress |
-| `warp` CLI | in progress |
-| macOS and iOS apps | in progress |
+| Crypto: group key, sealed-certificate envelope, certificate, zlib | done; tested against a certificate sealed by a real peer |
+| Discovery (Bonjour), registration, TLS RPC, transfers | done; **interoperates with Warpinator 2.0.4** both ways (files, folders, symlinks, zlib on/off, text) |
+| Receiver hardening | staged writes, path/symlink/mode/size checks; hostile-peer test suite |
+| `warp` CLI | `run`, `send`, `text`, `peers`, `cert`, `identity` |
+| macOS and iOS apps | first version; iOS app verified against a live peer in the Simulator |
 
 ## Layout
 
@@ -41,7 +42,12 @@ Requires Xcode 27 / Swift 6.1+. Minimum OS: macOS 15, iOS 18 (set by grpc-swift 
 swift build
 swift test
 swift run warp --help
+open Apps/WarpCore.xcodeproj     # schemes WarpCoreMac, WarpCoreiOS
 ```
+
+The apps need Local Network access (macOS and iOS ask on first launch). For a device build, pick
+your team under Signing & Capabilities. Interop testing against a real Warpinator: see
+`Scripts/interop/README.md`.
 
 ## Provenance
 
