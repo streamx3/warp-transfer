@@ -20,7 +20,8 @@ autostart=false
 
 KEYS
 pkill -u "$USER" -x broadwayd 2>/dev/null
-broadwayd :7 > "$T/broadway.log" 2>&1 &
+# Localhost only: the window is reachable through an SSH tunnel (ssh -L 8087:127.0.0.1:8087), not from the LAN.
+broadwayd --address 127.0.0.1 :7 > "$T/broadway.log" 2>&1 &
 sleep 1
 unset DISPLAY WAYLAND_DISPLAY
 export GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 GSETTINGS_BACKEND=keyfile
