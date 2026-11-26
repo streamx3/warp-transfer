@@ -163,6 +163,8 @@ struct NoteComposer: View {
     @Environment(AppModel.self) private var model
     let peer: ConnectID
     let enabled: Bool
+    /// Lets the enclosing view react when the user starts typing.
+    var focus: FocusState<Bool>.Binding
     @State private var text = ""
     @State private var sending = false
 
@@ -174,6 +176,7 @@ struct NoteComposer: View {
         HStack(alignment: .bottom, spacing: 8) {
             TextField("Message", text: $text, prompt: Text(enabled ? "Send a message" : "Available when online"), axis: .vertical)
                 .lineLimit(1...5)
+                .focused(focus)
                 .onSubmit(send)
                 .disabled(!enabled)
             Button("Send", systemImage: "arrow.up.circle.fill", action: send)

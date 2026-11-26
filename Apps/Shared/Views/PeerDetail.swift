@@ -22,42 +22,92 @@ struct PeerDetail: View {
     @State private var preparingPhotos = false
     #endif
 
+    /// The composer's text field has focus.
+    @FocusState private var composing: Bool
+    /// Note rows currently on screen, to tell whether a new note can be seen.
+    @State private var visibleNotes: Set<UUID> = []
+    /// An incoming note arrived below the visible area while the user was not composing.
+    @State private var newNoteBelow = false
+
     private var canSend: Bool { peer.state == .online }
 
     var body: some View {
-        List {
-            Section {
-                PeerHeader(peer: peer)
-            }
-
-            Section("Transfers") {
-                let transfers = model.transfers(with: peer.id)
-                if transfers.isEmpty {
-                    Text(canSend ? emptyTransfersHint : "Nothing sent or received yet.")
-                        .foregroundStyle(.secondary)
+        let notes = model.notes(with: peer.id)
+        ScrollViewReader { proxy in
+            List {
+                Section {
+                    PeerHeader(peer: peer)
                 }
-                ForEach(transfers) { transfer in
-                    TransferRow(transfer: transfer)
-                }
-            }
 
-            let notes = model.notes(with: peer.id)
-            if peer.acceptsText || !notes.isEmpty {
-                Section("Messages") {
-                    ForEach(notes) { note in
-                        NoteRow(note: note)
+                Section("Transfers") {
+                    let transfers = model.transfers(with: peer.id)
+                    if transfers.isEmpty {
+                        Text(canSend ? emptyTransfersHint : "Nothing sent or received yet.")
+                            .foregroundStyle(.secondary)
                     }
-                    if peer.acceptsText {
-                        NoteComposer(peer: peer.id, enabled: canSend)
+                    ForEach(transfers) { transfer in
+                        TransferRow(transfer: transfer)
                     }
                 }
+
+                if !notes.isEmpty {
+                    Section("Messages") {
+                        ForEach(notes) { note in
+                            NoteRow(note: note)
+                                .onAppear {
+                                    visibleNotes.insert(note.id)
+                                    if note.id == notes.last?.id { newNoteBelow = false }
+                                }
+                                .onDisappear { visibleNotes.remove(note.id) }
+                        }
+                    }
+                }
+            }
+            #if os(macOS)
+            .listStyle(.inset)
+            #else
+            .listStyle(.insetGrouped)
+            #endif
+            // Pinned under the list rather than inside it, so it stays reachable however many
+            // transfers and notes pile up above.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if peer.acceptsText || newNoteBelow {
+                    VStack(spacing: 0) {
+                        Divider()
+                        if newNoteBelow {
+                            Button("New message", systemImage: "arrow.down.circle") {
+                                scrollToNewestNote(notes, proxy)
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.callout)
+                            .padding(.top, 6)
+                        }
+                        if peer.acceptsText {
+                            NoteComposer(peer: peer.id, enabled: canSend, focus: $composing)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                        }
+                    }
+                    .background(.bar)
+                }
+            }
+            // Bring the conversation into view when the user takes part in it. An incoming note
+            // while they are elsewhere in the list only raises "New message": jumping the list
+            // could move an Accept or Decline button out from under the pointer.
+            .onChange(of: notes.last?.id) { _, newest in
+                guard let newest, let note = notes.last, note.id == newest else { return }
+                if note.direction == .outgoing || composing {
+                    scrollToNewestNote(notes, proxy)
+                } else {
+                    DispatchQueue.main.async {
+                        if !visibleNotes.contains(newest) { newNoteBelow = true }
+                    }
+                }
+            }
+            .onChange(of: composing) { _, focused in
+                if focused { scrollToNewestNote(notes, proxy) }
             }
         }
-        #if os(macOS)
-        .listStyle(.inset)
-        #else
-        .listStyle(.insetGrouped)
-        #endif
         .navigationTitle(peer.title)
         .toolbar { toolbar }
         .fileImporter(isPresented: $importing,
@@ -88,6 +138,15 @@ struct PeerDetail: View {
                       matching: .any(of: [.images, .videos]))
         .onChange(of: photoItems) { _, items in sendPhotos(items) }
         #endif
+    }
+
+    /// Scrolls after the current update, so a row added in this update is laid out first.
+    private func scrollToNewestNote(_ notes: [NoteItem], _ proxy: ScrollViewProxy) {
+        newNoteBelow = false
+        guard let newest = notes.last?.id else { return }
+        DispatchQueue.main.async {
+            withAnimation { proxy.scrollTo(newest, anchor: .bottom) }
+        }
     }
 
     private var emptyTransfersHint: String {
