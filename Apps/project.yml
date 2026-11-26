@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# XcodeGen spec for the Warp Core (dev) apps (macOS + iOS).
+# Third-party, Warpinator-compatible. Not affiliated with Linux Mint or the Warpinator developers.
+#
+# Regenerate the project after editing this file:
+#     cd Apps && xcodegen generate
+
+name: WarpCore
+
+options:
+  bundleIdPrefix: com.streamx3.warpcore
+  deploymentTarget:
+    macOS: "15.0"
+    iOS: "18.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    # Placeholder name; never "Warpinator".
+    PRODUCT_NAME: "Warp Core (dev)"
+    PRODUCT_MODULE_NAME: WarpCoreApp
+    # Signing: automatic, no team yet. Pick a team in Xcode (Signing & Capabilities).
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    DEAD_CODE_STRIPPING: YES
+
+packages:
+  WarpCore:
+    path: ..
+
+targets:
+  WarpCoreMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Shared
+      - path: macOS
+    dependencies:
+      - package: WarpCore
+        product: WarpCore
+    info:
+      path: macOS/Info.plist
+      properties:
+        CFBundleDisplayName: "Warp Core (dev)"
+        CFBundleName: "Warp Core (dev)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSApplicationCategoryType: public.app-category.utilities
+        NSHumanReadableCopyright: "Third-party, Warpinator-compatible. Not affiliated with Linux Mint or the Warpinator developers. MPL-2.0."
+        NSLocalNetworkUsageDescription: "Warp Core (dev) uses the local network to find nearby computers and exchange files with them."
+        NSBonjourServices:
+          - _warpinator._tcp
+    entitlements:
+      path: macOS/WarpCoreMac.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true
+        com.apple.security.files.user-selected.read-write: true
+        com.apple.security.files.downloads.read-write: true
+        # Lets the chosen download folder survive relaunches (security-scoped bookmark).
+        com.apple.security.files.bookmarks.app-scope: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warpcore.mac
+        # Ad-hoc ("Sign to Run Locally") until a team is chosen.
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: YES
+        COMBINE_HIDPI_IMAGES: YES
+    scheme: {}
+
+  WarpCoreiOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Shared
+      - path: iOS
+    dependencies:
+      - package: WarpCore
+        product: WarpCore
+    info:
+      path: iOS/Info.plist
+      properties:
+        CFBundleDisplayName: "Warp Core (dev)"
+        CFBundleName: "Warp Core (dev)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # Received files land in Documents; these make it visible in the Files app.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSLocalNetworkUsageDescription: "Warp Core (dev) uses the local network to find nearby computers and exchange files with them."
+        NSBonjourServices:
+          - _warpinator._tcp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warpcore.ios
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    scheme: {}
