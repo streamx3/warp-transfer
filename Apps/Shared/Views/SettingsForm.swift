@@ -63,7 +63,9 @@ struct SettingsForm: View {
 
     private var groupCodeSection: some View {
         Section {
-            if draft.usesDefaultGroupCode {
+            // Keyed on the applied settings, not the draft: removing this row mid-typing would
+            // re-lay out the form and take focus away from the field below.
+            if model.settings.usesDefaultGroupCode {
                 Label {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("This network is not protected")
