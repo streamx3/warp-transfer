@@ -203,6 +203,24 @@ extension WarpSession {
         await b.stop()
     }
 
+    /// An app that has not started its session (still waiting for its group code) must not have
+    /// it started by a background/foreground cycle; a running session must come back.
+    @Test func resumeOnlyRestartsWhatSuspendStopped() async throws {
+        let (never, _, _) = try Self.makeSession("Hotel")
+        await never.suspend()
+        await never.resume()
+        #expect(await never.status == .stopped)
+
+        let (running, _, _) = try Self.makeSession("India")
+        await running.start()
+        guard case .running = await running.status else { Issue.record("did not start"); return }
+        await running.suspend()
+        #expect(await running.status == .stopped)
+        await running.resume()
+        guard case .running = await running.status else { Issue.record("did not resume"); return }
+        await running.stop()
+    }
+
     @Test func manualAddressParsing() {
         #expect(WarpSession.parseManualAddress("192.168.1.92")?.1 == 42001)
         #expect(WarpSession.parseManualAddress("192.168.1.92:5000")?.1 == 5000)

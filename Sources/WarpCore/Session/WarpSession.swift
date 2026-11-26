@@ -28,6 +28,8 @@ public actor WarpSession {
     var pathMonitor: NWPathMonitor?
     var pathDebounce: Task<Void, Never>?
     var suspended = false
+    /// Whether `resume()` restarts the service: set by `suspend()` when it stopped a running one.
+    var resumeStarts = false
     var announceVariant = false
     /// When our real (post-flush) DNS-SD record went out; nil while the flush dance runs.
     var announcedAt: Date?
@@ -100,14 +102,21 @@ public actor WarpSession {
     public func suspend() async {
         guard !suspended else { return }
         suspended = true
+        if case .stopped = status {
+            resumeStarts = false
+            return
+        }
+        resumeStarts = true
         await stop()
     }
 
-    /// Mobile lifecycle: come back after `suspend()`.
+    /// Mobile lifecycle: come back after `suspend()`. Starts the service again only if `suspend()`
+    /// stopped a running one: a session the caller never started (an app still waiting for its
+    /// group code, say) must not go on the network with whatever configuration it was created with.
     public func resume() async {
         guard suspended else { return }
         suspended = false
-        await start()
+        if resumeStarts { await start() }
     }
 
     /// Applies new settings; restarts the servers when anything on the wire changes.
