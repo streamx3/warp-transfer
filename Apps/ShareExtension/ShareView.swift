@@ -195,7 +195,10 @@ private struct PeerChoiceRow: View {
 
     var body: some View {
         let usable = peer.lastState != .wrongGroupCode
-        ChoiceRow(symbol: usable ? "desktopcomputer" : "lock.slash", title: peer.title, detail: status.text,
+        // The title is what the device calls itself, upstream's being its user's full name; the
+        // host name says which machine it is.
+        ChoiceRow(symbol: usable ? "desktopcomputer" : "lock.slash", title: peer.title,
+                  host: ShareModel.host(of: peer), detail: status.text,
                   detailTint: status.isOnline ? .green : .secondary, isSelected: isSelected, choose: choose)
             .disabled(!usable)
     }
@@ -204,6 +207,8 @@ private struct PeerChoiceRow: View {
 private struct ChoiceRow: View {
     let symbol: String
     let title: String
+    /// Shown before the detail, in the secondary colour.
+    var host: String? = nil
     let detail: String?
     var detailTint: Color = .secondary
     let isSelected: Bool
@@ -223,10 +228,19 @@ private struct ChoiceRow: View {
                     Text(title)
                         .foregroundStyle(isEnabled ? .primary : .secondary)
                         .lineLimit(1)
-                    if let detail {
-                        Text(detail)
-                            .font(.caption)
-                            .foregroundStyle(detailTint)
+                    if host != nil || detail != nil {
+                        HStack(spacing: 0) {
+                            if let host {
+                                Text(detail == nil ? host : "\(host) · ")
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let detail {
+                                Text(detail)
+                                    .foregroundStyle(detailTint)
+                            }
+                        }
+                        .font(.caption)
+                        .lineLimit(1)
                     }
                 }
                 Spacer(minLength: 0)

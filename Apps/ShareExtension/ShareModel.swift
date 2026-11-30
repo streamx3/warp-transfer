@@ -377,7 +377,7 @@ final class ShareModel {
     /// Tells the sheet's last screen apart: taken or sent by the app, listed by the app in front,
     /// announced by the app's notification, or waiting for the app to be opened.
     private func handOff(_ job: OutboxJob, outbox: Outbox, committedAt: Date) async {
-        let device = job.target?.title
+        let device = deviceName(job.target)
         // Read again: the app may have come or gone since the sheet opened. A lease that ran out
         // (a frozen or killed app) counts as not there.
         let presence = root.flatMap { PresenceFile(root: $0).read() }
@@ -415,7 +415,7 @@ final class ShareModel {
 
     /// The app is not there to act: the sheet posts its own notification, if the app has not.
     private func queue(_ job: OutboxJob, outbox: Outbox) async {
-        let device = job.target?.title
+        let device = deviceName(job.target)
         if !outbox.isNoticed(jobID) {
             await ShareNotice.post(job: jobID, summary: noticeSummary(for: job), device: device)
             // The app may have sent the job, and withdrawn its notification, while this one was
@@ -624,6 +624,22 @@ final class ShareModel {
         return pending.count == 1
             ? "1 share (\(size)) waiting in \(Self.appName)"
             : "\(pending.count) shares (\(size)) waiting in \(Self.appName)"
+    }
+
+    /// The device's host name, when it says something its title does not. Upstream's title is its
+    /// user's full name, the same for every machine that user has.
+    static func host(of peer: PeerEntry) -> String? {
+        let host = peer.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, host.caseInsensitiveCompare(peer.title) != .orderedSame else { return nil }
+        return host
+    }
+
+    /// How the sheet's sentences and notification name a job's device: by host name, which says
+    /// which machine it is, else by its title.
+    func deviceName(_ target: OutboxJob.Target?) -> String? {
+        guard let target else { return nil }
+        if let peer = peers.first(where: { $0.id == target.peer }), let host = Self.host(of: peer) { return host }
+        return target.title
     }
 
     /// "Online" only when the app is reachable and saw the device online; otherwise when it was
