@@ -33,6 +33,9 @@ settings:
 packages:
   WarpCore:
     path: ..
+  # Shared by the iOS app and its share extension; Foundation only, extension-safe.
+  OutboxKit:
+    path: OutboxKit
 
 # Listed here so the file gets a stable object ID (as a config file alone it gets a random one).
 fileGroups:
@@ -96,6 +99,9 @@ targets:
     dependencies:
       - package: WarpCore
         product: WarpCore
+      - package: OutboxKit
+      # Embedded into PlugIns by the "Embed Foundation Extensions" phase.
+      - target: WarpCoreShare
     info:
       path: iOS/Info.plist
       properties:
@@ -121,6 +127,14 @@ targets:
         NSLocalNetworkUsageDescription: "Warp Core (dev) uses the local network to find nearby computers and exchange files with them."
         NSBonjourServices:
           - _warpinator._tcp
+    # Only the App Group. Never add keychain-access-groups here: it would change the app's default
+    # keychain access group (today its application identifier), and the stored group code would
+    # no longer be found.
+    entitlements:
+      path: iOS/WarpCoreiOS.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.streamx3.warpcore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warpcore.ios
@@ -128,4 +142,55 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    scheme: {}
+
+  # The share sheet target. It writes each share into the App Group outbox and closes; the app
+  # sends it. No network, no WarpCore, no Keychain (vault ch.18 §18.10).
+  WarpCoreShare:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    configFiles:
+      Debug: Config/Signing.xcconfig
+      Release: Config/Signing.xcconfig
+    sources:
+      - path: ShareExtension
+    dependencies:
+      - package: OutboxKit
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: "Warp Core (dev)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSHumanReadableCopyright: "Third-party, Warpinator-compatible. Not affiliated with Linux Mint or the Warpinator developers. MPL-2.0."
+        # No NSLocalNetworkUsageDescription or NSBonjourServices: the extension never uses the network.
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"
+          NSExtensionAttributes:
+            # A dictionary, not a predicate: TRUEPREDICATE is rejected at review.
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsImageWithMaxCount: 100
+              NSExtensionActivationSupportsMovieWithMaxCount: 20
+              NSExtensionActivationSupportsFileWithMaxCount: 100
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsText: true
+    entitlements:
+      path: ShareExtension/WarpCoreShare.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.streamx3.warpcore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warpcore.ios.share
+        # Both are set project-wide for the apps; the extension needs its own.
+        PRODUCT_NAME: WarpCoreShare
+        PRODUCT_MODULE_NAME: WarpCoreShare
+        # XcodeGen does not set this for app extensions.
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGN_IDENTITY: "Apple Development"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+    # Its own scheme, for debugging the extension on a device.
     scheme: {}

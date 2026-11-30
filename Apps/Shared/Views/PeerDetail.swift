@@ -39,6 +39,12 @@ struct PeerDetail: View {
                     PeerHeader(peer: peer)
                 }
 
+                #if os(iOS)
+                if let outbox = model.outbox {
+                    OutboxSection(outbox: outbox, peer: peer.id)
+                }
+                #endif
+
                 Section("Transfers") {
                     let transfers = model.transfers(with: peer.id)
                     if transfers.isEmpty {

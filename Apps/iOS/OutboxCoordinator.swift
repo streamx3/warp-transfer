@@ -1,0 +1,942 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import Foundation
+import Observation
+import OutboxKit
+import os
+import UIKit
+import UniformTypeIdentifiers
+import WarpCore
+
+/// Sends what the share extension queued (vault ch.18 §18.10).
+///
+/// The extension never uses the network. It writes each share as a job into the App Group
+/// outbox's ready/ folder and posts `OutboxSignal`; this sends the job with the app's session.
+/// What goes out depends on `AppModel.backgroundPhase`:
+/// - in front: any job whose device is online;
+/// - in the grace period: texts only, one short call. A file job gets a "Ready to send"
+///   notification instead, because suspension would kill its offer before anyone accepts it;
+/// - suspended: nothing.
+///
+/// A job is claimed by renaming ready/<job> to sending/<job>. It stays in sending/ while this
+/// process holds its transfer, because Retry reads the files from there, and goes back to ready/
+/// when that record is removed. Drains and taps run one at a time, in `chain`.
+///
+/// It also writes peers.json and presence.json, which the sheet reads.
+@Observable
+@MainActor
+final class OutboxCoordinator {
+    /// A committed job and the folder it is in.
+    struct Entry: Equatable, Identifiable {
+        var job: OutboxJob
+        var folder: Outbox.Folder
+        var id: UUID { job.id }
+    }
+
+    /// Jobs in ready/ and sending/, oldest first, without finished or declined ones.
+    private(set) var entries: [Entry] = []
+    /// Devices that came online since the session last started. Not `AppModel.peers`: a stopped
+    /// session leaves each peer's last state in place, online included.
+    private(set) var onlinePeers: Set<ConnectID> = []
+    /// Jobs being claimed or offered, or waiting their turn after a tap.
+    private(set) var busy: Set<UUID> = []
+    /// Each job's transfer in this process.
+    private(set) var transferOf: [UUID: TransferID] = [:]
+    /// Shown under the shares until dismissed.
+    private(set) var interruptedNotice: String?
+    /// Jobs whose "Ready to send" notification was tapped. That tap is the user's: the job goes
+    /// out as a tap, past the 24 h and attempt limits, once its device is online.
+    private var tapped: Set<UUID> = []
+
+    @ObservationIgnored private weak var model: AppModel?
+    private let store: Outbox?
+    private let root: URL?
+    /// Op keys are uptime microseconds, so a stored key is reused only within its boot.
+    private let boot = currentBootID()
+    @ObservationIgnored private var observer: OutboxSignalObserver?
+    @ObservationIgnored private var chain: Task<Void, Never>?
+    @ObservationIgnored private var drainQueued = false
+    @ObservationIgnored private var jobOf: [TransferID: UUID] = [:]
+    /// The last transfer state written for each job, so progress events write nothing.
+    @ObservationIgnored private var applied: [UUID: TransferState] = [:]
+    /// Jobs listed while the app was in front. Their cards were on screen, so leaving the app
+    /// posts no notification for them.
+    @ObservationIgnored private var seenInFront: Set<UUID> = []
+    /// Jobs this process posted a notification for, or tried to.
+    @ObservationIgnored private var noticed: Set<UUID> = []
+    @ObservationIgnored private var reportedUnreadable: Set<String> = []
+    /// What peers.json holds, by ConnectID string.
+    @ObservationIgnored private var directory: [String: PeerEntry] = [:]
+    @ObservationIgnored private var directorySave: Task<Void, Never>?
+    @ObservationIgnored private var leaseRefresh: Task<Void, Never>?
+
+    static let interruptedText = "A share was interrupted; share it again."
+    private static let log = Logger(subsystem: "com.streamx3.warpcore.ios", category: "outbox")
+
+    /// Opens the outbox and sweeps what the last run left. Runs before launch finishes, so
+    /// before anything can claim a job.
+    init(model: AppModel) {
+        self.model = model
+        var opened: (Outbox, URL)?
+        do {
+            let root = try AppGroup.root()
+            opened = (try Outbox(root: root), root)
+        } catch {
+            Self.log.error("outbox unavailable: \(String(describing: error), privacy: .public)")
+        }
+        store = opened?.0
+        root = opened?.1
+        guard let store, let root else { return }
+        let report = store.sweepAtLaunch()
+        Self.log.notice("""
+            sweep: \(report.requeued.count) requeued, \(report.discarded.count) discarded, \
+            \(report.interrupted) interrupted
+            """)
+        if report.interrupted > 0 { interruptedNotice = Self.interruptedText }
+        // A new process has no connections yet, whatever the last one wrote.
+        var stale = false
+        for var entry in PeerDirectory(root: root).load() {
+            if entry.lastState == .online {
+                entry.lastState = .other
+                stale = true
+            }
+            directory[entry.id] = entry
+        }
+        if stale { scheduleDirectorySave() }
+        reload()
+    }
+
+    /// Drains whenever the extension commits a job. A suspended app gets the signal when it
+    /// resumes, and a killed one never does, so launch and every foreground drain as well.
+    func startObserving() {
+        guard store != nil, observer == nil else { return }
+        do {
+            observer = try OutboxSignalObserver(queue: .main) { [weak self] in
+                MainActor.assumeIsolated { self?.signalled() }
+            }
+        } catch {
+            Self.log.error("\(error.description, privacy: .public)")
+        }
+    }
+
+    /// The sheet committed a job.
+    private func signalled() {
+        if isInFront {
+            // Renewed now: the sheet takes a lease not renewed since its commit for an app that
+            // died in front (its lease says foreground for up to a minute) and posts its own
+            // notification.
+            writePresence(.foreground())
+            listNow()
+        }
+        drain()
+    }
+
+    /// Lists the jobs now, not when the drain gets to them: a drain may wait up to 15 s on each
+    /// offer to a device that does not answer, and the sheet has said "Waiting in Warp Core".
+    private func listNow() {
+        reload()
+        if isInFront { seenInFront.formUnion(entries.map(\.id)) }
+    }
+
+    // MARK: App phases
+
+    /// The scene started the session. A launch in the background (to answer a notification)
+    /// is not in front, so it holds no lease.
+    func appStarted() {
+        guard store != nil, UIApplication.shared.applicationState != .background else { return }
+        holdLease()
+    }
+
+    func appEnteredForeground() {
+        guard let store else { return }
+        holdLease()
+        // On an iPad the sheet can be interrupted while the app runs.
+        if store.removeAbandonedStaging() > 0 { interruptedNotice = Self.interruptedText }
+        listNow()
+        drain()
+    }
+
+    /// The sheet may hand a job over until the grace period ends.
+    func appEnteredBackground(graceEnds: Date) {
+        guard store != nil else { return }
+        stopLease()
+        writePresence(.grace(until: graceEnds))
+    }
+
+    /// Written at once: the process may be frozen before any later write.
+    func networkSuspended() {
+        guard store != nil else { return }
+        stopLease()
+        writePresence(.suspended())
+        wentOffline(onlinePeers)
+        saveDirectoryNow()
+    }
+
+    private func holdLease() {
+        writePresence(.foreground())
+        guard leaseRefresh == nil else { return }
+        leaseRefresh = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Presence.refreshInterval))
+                guard !Task.isCancelled, let self else { return }
+                if self.model?.backgroundPhase == .foreground { self.writePresence(.foreground()) }
+            }
+        }
+    }
+
+    private func stopLease() {
+        leaseRefresh?.cancel()
+        leaseRefresh = nil
+    }
+
+    private func writePresence(_ presence: Presence) {
+        guard let root else { return }
+        do {
+            try PresenceFile(root: root).write(presence)
+        } catch {
+            Self.log.error("presence: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    // MARK: Session events
+
+    /// Every session event, before `AppModel` folds it in.
+    func handle(_ event: WarpEvent) {
+        guard store != nil else { return }
+        switch event {
+        case .status(let status):
+            if case .running = status {
+                drain()
+            } else {
+                wentOffline(onlinePeers)
+            }
+        case .peer(let peer):
+            record(peer)
+            if peer.state == .online {
+                if onlinePeers.insert(peer.id).inserted { drain() }
+            } else if onlinePeers.contains(peer.id) {
+                wentOffline([peer.id])
+            }
+        case .peerRemoved(let id):
+            // Kept in peers.json: it lists devices seen, not devices present.
+            if onlinePeers.contains(id) { wentOffline([id]) }
+        case .transfer(let transfer):
+            if let id = jobOf[transfer.id] { apply(transfer, to: id) }
+        case .transferRemoved(let tid):
+            released(tid)
+        case .text, .log:
+            break
+        }
+    }
+
+    /// Follows a job's transfer into its job.json.
+    private func apply(_ transfer: TransferSnapshot, to id: UUID) {
+        guard let store, applied[id] != transfer.state,
+              var job = try? store.readJob(id, in: .sending) else { return }
+        applied[id] = transfer.state
+        switch transfer.state {
+        case .calculating:
+            return
+        case .waitingForPermission:
+            job.lastKnownState = .waiting
+            job.lastError = nil   // offered again
+        case .transferring:
+            job.lastKnownState = .transferring
+            job.reachedTransfer = true
+        case .finished, .finishedWithWarning:
+            // Marked first, so a job whose deletion is cut short is never sent again.
+            job.lastKnownState = .finished
+            write(job, in: .sending)
+            finish(id)
+            return
+        case .cancelledByReceiver:
+            job.lastKnownState = .declined
+            write(job, in: .sending)
+            finish(id)
+            return
+        case .cancelledBySender:
+            // The user cancelled it in the app.
+            finish(id)
+            return
+        case .failed(let reason):
+            job.lastKnownState = .failed
+            job.lastError = reason
+        case .stoppedBySender:
+            job.lastKnownState = .stopped
+            job.lastError = "Stopped"
+        case .stoppedByReceiver:
+            job.lastKnownState = .stopped
+            job.lastError = "Stopped by \(transfer.peerName)"
+        }
+        // Failed and stopped jobs stay in sending/: Retry reads the files from there.
+        write(job, in: .sending)
+        reload()
+    }
+
+    /// The job is done with: its folder goes, and so does its notification.
+    private func finish(_ id: UUID) {
+        if let tid = transferOf[id] { unmap(tid) }
+        tapped.remove(id)
+        do {
+            try store?.remove(id, from: .sending)
+        } catch {
+            Self.log.error("remove \(id, privacy: .public): \(String(describing: error), privacy: .public)")
+        }
+        model?.notifier.withdrawOutboxReady(id)
+        reload()
+    }
+
+    /// The record that Retry used is gone, so a failed or stopped job goes back to the queue.
+    private func released(_ tid: TransferID) {
+        guard let id = jobOf[tid] else { return }
+        unmap(tid)
+        requeue(id)
+    }
+
+    private func map(_ tid: TransferID, to id: UUID) {
+        transferOf[id] = tid
+        jobOf[tid] = id
+        applied[id] = nil
+    }
+
+    private func unmap(_ tid: TransferID) {
+        guard let id = jobOf.removeValue(forKey: tid) else { return }
+        transferOf[id] = nil
+        applied[id] = nil
+    }
+
+    // MARK: Draining
+
+    /// Sends what can go now. Idempotent, and never runs twice at once: calls made while a
+    /// drain waits to start add nothing.
+    func drain() {
+        guard store != nil, !drainQueued else { return }
+        drainQueued = true
+        enqueue { [weak self] in
+            guard let self else { return }
+            // Cleared first, so a signal during this pass queues one more.
+            self.drainQueued = false
+            await self.drainOnce()
+        }
+    }
+
+    private func enqueue(_ work: @escaping @MainActor @Sendable () async -> Void) {
+        let previous = chain
+        chain = Task {
+            await previous?.value
+            await work()
+        }
+    }
+
+    private func drainOnce() async {
+        guard let model, model.backgroundPhase != .suspended else { return }
+        reload()
+        if isInFront { seenInFront.formUnion(entries.map(\.id)) }
+        for id in entries.map(\.id) {
+            guard let model = self.model, model.backgroundPhase != .suspended else { break }
+            await act(on: id, trigger: tapped.contains(id) ? .userTap : .automatic)
+            if model.backgroundPhase == .grace { await noticeIfWaiting(id) }
+        }
+        reload()
+    }
+
+    /// Files are offered only in front. `backgroundPhase` alone says foreground during a launch
+    /// in the background, before any scene phase change.
+    private var isInFront: Bool {
+        model?.backgroundPhase == .foreground && UIApplication.shared.applicationState != .background
+    }
+
+    /// Sends the job if its device is online and the re-offer rules allow it.
+    private func act(on id: UUID, trigger: ReofferTrigger) async {
+        guard let model, let entry = locate(id), let target = entry.job.target else { return }
+        let peer = ConnectID(rawValue: target.peer)
+        // A device that is not online leaves the job as it is.
+        guard onlinePeers.contains(peer), let snapshot = model.peers[peer] else { return }
+        let goesAsText = if case .text(let text) = entry.job.payload {
+            !SharedText.sendsAsFile(text, acceptsText: snapshot.acceptsText)
+        } else {
+            false
+        }
+        // A text is one call with a 10 s deadline, so it may go from the grace period.
+        guard isInFront || (goesAsText && model.backgroundPhase == .grace) else { return }
+        // A removed record whose event has not arrived yet: wait for it to requeue the job.
+        if let tid = transferOf[id], model.transfers[tid] == nil { return }
+        // The device is online and the job may go now: a tap on its notification is used up.
+        if trigger == .userTap { tapped.remove(id) }
+        let decision = ReofferPolicy.decide(job: entry.job, currentBoot: boot, heldTransfer: heldTransfer(for: id),
+                                            now: .now, trigger: trigger)
+        switch decision {
+        case .never, .inProgress, .waitForTap:
+            return
+        case .retryExisting:
+            guard entry.folder == .sending, let tid = transferOf[id] else { return }
+            await retry(entry.job, as: tid, decision: decision, trigger: trigger)
+        case .offer(let key):
+            await offer(entry, to: snapshot, reuseKey: key, decision: decision, trigger: trigger)
+        }
+    }
+
+    private func heldTransfer(for id: UUID) -> HeldTransfer {
+        guard let tid = transferOf[id], let transfer = model?.transfers[tid] else { return HeldTransfer.none }
+        return transfer.state.isActive ? .active : .ended
+    }
+
+    private func offer(_ entry: Entry, to peer: PeerSnapshot, reuseKey: UInt64?, decision: ReofferDecision,
+                       trigger: ReofferTrigger) async {
+        guard let store, let model else { return }
+        let id = entry.id
+        if entry.folder == .ready {
+            // One rename: if the job has gone (removed, or claimed already), there is nothing to do.
+            do {
+                guard try store.claim(id) != nil else { return }
+            } catch {
+                Self.log.error("claim \(id, privacy: .public): \(String(describing: error), privacy: .public)")
+                return
+            }
+            model.notifier.withdrawOutboxReady(id)
+        }
+        busy.insert(id)
+        reload()
+        defer {
+            busy.remove(id)
+            reload()
+        }
+        var job = entry.job
+        // An ended record from an earlier offer: the new offer replaces it.
+        if let old = transferOf[id] {
+            unmap(old)
+            await model.forgetQueuedRecord(old)
+        }
+        job.autoAttempts = ReofferPolicy.autoAttempts(afterActingOn: decision, for: job, trigger: trigger)
+        peerUsed(peer.id)
+        switch job.payload {
+        case .text(let text) where !SharedText.sendsAsFile(text, acceptsText: peer.acceptsText):
+            await sendText(job, text, to: peer.id)
+        case .text(let text):
+            do {
+                job = try storeAsFile(job, text: text)
+            } catch {
+                job.lastKnownState = .failed
+                job.lastError = "Couldn't prepare the text: \(error.localizedDescription)"
+                write(job, in: .sending)
+                requeue(id)
+                return
+            }
+            await sendFiles(job, to: peer.id, reuseKey: nil)
+        case .files:
+            await sendFiles(job, to: peer.id, reuseKey: reuseKey)
+        }
+    }
+
+    private func sendText(_ job: OutboxJob, _ text: String, to peer: ConnectID) async {
+        guard let model else { return }
+        var job = job
+        // Recorded before the call: upstream stores a text as it arrives (src/server.py:721-735),
+        // so if this process dies during the call, the next launch must not send it again by
+        // itself. A failed text waits for a tap (`ReofferPolicy`).
+        var unconfirmed = job
+        unconfirmed.lastKnownState = .failed
+        unconfirmed.lastError = "Not confirmed; it may have arrived."
+        write(unconfirmed, in: .sending)
+        do {
+            try await model.sendQueuedText(text, to: peer)
+        } catch let error as WarpError where error.isPreflight {
+            // Nothing went out: the job goes back exactly as it was.
+            write(job, in: .sending)
+            requeue(job.id)
+            return
+        } catch {
+            // The call went out, so the text may have arrived. It now waits for a tap.
+            job.lastKnownState = .failed
+            job.lastError = error.localizedDescription
+            write(job, in: .sending)
+            requeue(job.id)
+            // Out of the front, the sheet may have closed on "Sending from …" while the call
+            // ran, and nobody else says that the text now needs a tap.
+            if model.backgroundPhase != .foreground, let entry = locate(job.id), entry.folder == .ready {
+                await postNotice(entry)
+            }
+            return
+        }
+        job.lastKnownState = .finished
+        write(job, in: .sending)
+        finish(job.id)
+    }
+
+    private func sendFiles(_ job: OutboxJob, to peer: ConnectID, reuseKey: UInt64?) async {
+        guard let store, let model, case .files(let files) = job.payload else { return }
+        var job = job
+        let items = store.itemsURL(job.id, in: .sending)
+        let urls = files.map { items.appending(path: $0.name, directoryHint: .inferFromPath) }
+        var key = reuseKey
+        while true {
+            do {
+                let tid = try await model.sendQueued(urls, to: peer,
+                                                     options: SendOptions(reuseKey: key, compress: job.compress))
+                map(tid, to: job.id)
+                setOffer(tid.key, on: &job)
+                job.lastKnownState = .waiting
+                job.lastError = nil
+                write(job, in: .sending)
+                // Events that came before the id was known were not applied.
+                if let transfer = model.transfers[tid] { apply(transfer, to: job.id) }
+                return
+            } catch {
+                let warp = error.underlying as? WarpError
+                if key != nil, warp == .keyNotReusable {
+                    // Held under that key already, or not handed out in this boot: use a new one.
+                    key = nil
+                    job.offer = nil
+                    continue
+                }
+                if error.key == nil, warp?.isPreflight == true {
+                    requeue(job.id)   // nothing went out
+                    return
+                }
+                // The offer may have reached the device under this key: the next one reuses it.
+                if let left = error.key { setOffer(left, on: &job) }
+                job.lastKnownState = .failed
+                job.lastError = error.underlying.localizedDescription
+                write(job, in: .sending)
+                requeue(job.id)
+                return
+            }
+        }
+    }
+
+    /// The job is now offered under `key`. `reachedTransfer` was about the row of the key before
+    /// (a tap re-sends under a new one, and the old key is never offered again); the new row has
+    /// not been pulled. Without this, a re-sent job would never get the same-key re-offer.
+    private func setOffer(_ key: UInt64, on job: inout OutboxJob) {
+        let offer = OutboxJob.Offer(key: key, boot: boot ?? "")
+        if job.offer != offer { job.reachedTransfer = false }
+        job.offer = offer
+    }
+
+    /// Offers the ended transfer again under its key.
+    private func retry(_ job: OutboxJob, as tid: TransferID, decision: ReofferDecision,
+                       trigger: ReofferTrigger) async {
+        guard let store, let model else { return }
+        let id = job.id
+        let attempts = ReofferPolicy.autoAttempts(afterActingOn: decision, for: job, trigger: trigger)
+        busy.insert(id)
+        defer {
+            busy.remove(id)
+            reload()
+        }
+        // Events during the call update job.json, so it is read again afterwards.
+        do {
+            try await model.retryQueued(tid)
+        } catch let error as WarpError where error.isPreflight {
+            return
+        } catch {
+            guard var current = try? store.readJob(id, in: .sending) else { return }
+            current.autoAttempts = attempts
+            current.lastError = error.localizedDescription
+            write(current, in: .sending)
+            return
+        }
+        guard var current = try? store.readJob(id, in: .sending) else { return }
+        current.autoAttempts = attempts
+        write(current, in: .sending)
+    }
+
+    /// A text the device cannot take as a message goes as "Shared text.txt", which needs an
+    /// Accept. Only for a job this process holds in sending/.
+    private func storeAsFile(_ job: OutboxJob, text: String) throws -> OutboxJob {
+        guard let store else { throw OutboxError.notFound(job.id) }
+        let items = store.itemsURL(job.id, in: .sending)
+        try FileManager.default.createDirectory(at: items, withIntermediateDirectories: true)
+        let data = Data(text.utf8)
+        try data.write(to: items.appending(path: SharedText.fileName, directoryHint: .notDirectory), options: .atomic)
+        var job = job
+        job.payload = .files([OutboxJob.File(name: SharedText.fileName, bytes: UInt64(data.count),
+                                             uti: UTType.utf8PlainText.identifier)])
+        job.compress = true
+        try store.writeJob(job, in: .sending)
+        return job
+    }
+
+    /// In the grace period, a new job that cannot go now gets the app's "Ready to send"
+    /// notification, once.
+    private func noticeIfWaiting(_ id: UUID) async {
+        guard let store, let entry = locate(id), entry.folder == .ready,
+              entry.job.lastKnownState == .new, !seenInFront.contains(id), !noticed.contains(id),
+              !store.isNoticed(id) else { return }
+        await postNotice(entry)
+    }
+
+    /// Posts the job's "Ready to send" and leaves the marker that tells the sheet not to post its
+    /// own.
+    private func postNotice(_ entry: Entry) async {
+        guard let store, let model else { return }
+        let id = entry.id
+        noticed.insert(id)
+        let posted = await model.notifier.postOutboxReady(job: id, summary: entry.job.summary,
+                                                          device: entry.job.target?.title)
+        guard posted else { return }
+        // Tells the sheet not to post its own.
+        do {
+            try store.markNoticed(id)
+        } catch {
+            Self.log.error("notice marker: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    // MARK: The user's actions
+
+    /// Send now: a tap, which may re-offer what the automatic rules hold back.
+    func sendNow(_ id: UUID) {
+        guard !busy.contains(id) else { return }
+        busy.insert(id)
+        enqueue { [weak self] in
+            guard let self else { return }
+            self.busy.remove(id)
+            await self.act(on: id, trigger: .userTap)
+        }
+    }
+
+    /// Points the job at another device, under a new key, and sends it.
+    func send(_ id: UUID, to peer: PeerSnapshot) {
+        guard !busy.contains(id) else { return }
+        busy.insert(id)
+        enqueue { [weak self] in
+            guard let self else { return }
+            // Busy until then, so Remove cannot run halfway through.
+            let moved = await self.retarget(id, to: peer)
+            self.busy.remove(id)
+            if moved { await self.act(on: id, trigger: .userTap) }
+        }
+    }
+
+    private func retarget(_ id: UUID, to peer: PeerSnapshot) async -> Bool {
+        guard let model, var entry = locate(id) else { return false }
+        if let tid = transferOf[id] {
+            guard model.transfers[tid]?.state.isActive != true else { return false }
+            unmap(tid)
+            await model.forgetQueuedRecord(tid)
+            requeue(id)
+            guard let moved = locate(id) else { return false }
+            entry = moved
+        }
+        var job = entry.job
+        job.target = OutboxJob.Target(peer: peer.id.rawValue, title: peer.title, address: peer.address)
+        // What the old key or device saw says nothing about this one.
+        job.offer = nil
+        job.lastKnownState = .new
+        job.reachedTransfer = false
+        job.autoAttempts = 0
+        job.lastError = nil
+        write(job, in: entry.folder)
+        peerUsed(peer.id)
+        reload()
+        return true
+    }
+
+    /// Deletes the job and its notification. Not while it is being offered or running.
+    func remove(_ id: UUID) {
+        guard let store, let model, !busy.contains(id) else { return }
+        if let tid = transferOf[id] {
+            guard model.transfers[tid]?.state.isActive != true else { return }
+            unmap(tid)
+            Task { await model.forgetQueuedRecord(tid) }
+        }
+        for folder in [Outbox.Folder.ready, .sending] {
+            do {
+                try store.remove(id, from: folder)
+            } catch {
+                Self.log.error("remove \(id, privacy: .public): \(String(describing: error), privacy: .public)")
+            }
+        }
+        model.notifier.withdrawOutboxReady(id)
+        tapped.remove(id)
+        reload()
+    }
+
+    /// Withdraws the offer, or stops the transfer.
+    func cancel(_ id: UUID) {
+        guard let tid = transferOf[id], mayCancel(tid) else { return }
+        model?.cancel(tid)
+    }
+
+    /// Not while a re-offer builds its plan: the core then still makes the offer after the cancel,
+    /// while the cancel's event has already deleted the share. Calculating is brief; the offer
+    /// that follows can be cancelled. True for a transfer that is not a share's.
+    func mayCancel(_ tid: TransferID) -> Bool {
+        guard jobOf[tid] != nil else { return true }
+        return model?.transfers[tid]?.state != .calculating
+    }
+
+    func dismissInterruptedNotice() {
+        interruptedNotice = nil
+    }
+
+    /// A "Ready to send" notification was tapped: the job's device page, or the device list
+    /// when it has no device yet. The notification says "Tap to send", so the job goes as a tap:
+    /// a drain alone would hold back one older than 24 h. Usually the device is not online yet
+    /// (the app has just launched or resumed), so the tap waits for it.
+    func open(_ id: UUID) {
+        guard let model else { return }
+        reload()
+        if let peer = entries.first(where: { $0.id == id })?.job.target?.peer {
+            tapped.insert(id)
+            model.show(ConnectID(rawValue: peer))
+        } else {
+            model.showDeviceList()
+        }
+        drain()
+    }
+
+    // MARK: Cards
+
+    var hasCards: Bool { !entries.isEmpty || interruptedNotice != nil }
+
+    /// Every job (nil), or the jobs for one device.
+    func cards(for peer: ConnectID?) -> [OutboxCard] {
+        entries.filter { peer == nil || $0.job.target?.peer == peer?.rawValue }.map(card)
+    }
+
+    private func card(_ entry: Entry) -> OutboxCard {
+        let job = entry.job
+        let peer = job.target.map { ConnectID(rawValue: $0.peer) }
+        let isOnline = peer.map { onlinePeers.contains($0) } ?? false
+        var active: TransferID?
+        let status: OutboxCard.Status
+        if let tid = transferOf[job.id], let transfer = model?.transfers[tid], transfer.state.isActive {
+            // No Cancel while it builds its plan (`mayCancel`).
+            active = mayCancel(tid) ? tid : nil
+            switch transfer.state {
+            case .waitingForPermission: status = .waitingForAccept
+            case .transferring: status = .sending(progress: transfer.progress)
+            default: status = .sending(progress: nil)
+            }
+        } else if busy.contains(job.id) {
+            status = .sending(progress: nil)
+        } else if job.target == nil {
+            status = .chooseDevice
+        } else if ReofferPolicy.decide(job: job, currentBoot: boot, heldTransfer: heldTransfer(for: job.id), now: .now,
+                                       trigger: tapped.contains(job.id) ? .userTap : .automatic) == .waitForTap {
+            let old = Date.now.timeIntervalSince(job.createdAt) >= ReofferPolicy.automaticWindow
+            status = .notSent(reason: job.lastError ?? (old ? "Shared more than a day ago." : nil))
+        } else if !isOnline {
+            status = .waitingForDevice
+        } else if job.lastKnownState == .new || job.lastKnownState == .waiting {
+            // About to go: the drain that the device coming online started is on its way.
+            status = .sending(progress: nil)
+        } else {
+            status = .notSent(reason: job.lastError)
+        }
+        return OutboxCard(id: job.id, title: job.summary, detail: job.detail, device: job.target?.title, peer: peer,
+                          address: job.target?.address, isOnline: isOnline, status: status, activeTransfer: active)
+    }
+
+    // MARK: peers.json
+
+    /// The user sent something to this device: the sheet lists it first next time.
+    func peerUsed(_ peer: ConnectID) {
+        guard store != nil else { return }
+        if directory[peer.rawValue] == nil, let snapshot = model?.peers[peer] { record(snapshot) }
+        directory[peer.rawValue]?.lastUsedAt = .now
+        scheduleDirectorySave()
+    }
+
+    private func record(_ peer: PeerSnapshot) {
+        let key = peer.id.rawValue
+        var entry = directory[key] ?? PeerEntry(id: key, title: peer.title, hostname: "")
+        entry.title = peer.title
+        entry.hostname = TerminalText.sanitized(peer.hostname)
+        if let address = peer.address { entry.address = address }
+        entry.isManual = peer.isManual
+        entry.acceptsText = peer.acceptsText
+        switch peer.state {
+        case .online:
+            entry.lastState = .online
+            entry.lastOnlineAt = .now
+        case .wrongGroupCode:
+            entry.lastState = .wrongGroupCode
+        default:
+            // Retrying after a different group code is still a different group code.
+            if entry.lastState == .online { entry.lastState = .other }
+        }
+        guard entry != directory[key] else { return }
+        directory[key] = entry
+        scheduleDirectorySave()
+    }
+
+    /// They were online until now.
+    private func wentOffline(_ ids: Set<ConnectID>) {
+        guard !ids.isEmpty else { return }
+        let now = Date.now
+        for id in ids {
+            onlinePeers.remove(id)
+            guard var entry = directory[id.rawValue] else { continue }
+            entry.lastOnlineAt = now
+            if entry.lastState == .online { entry.lastState = .other }
+            directory[id.rawValue] = entry
+        }
+        scheduleDirectorySave()
+    }
+
+    /// A job's device was chosen in the sheet: that counts as using it.
+    private func noteTargetsUsed() {
+        var changed = false
+        for entry in entries {
+            guard let target = entry.job.target, var peer = directory[target.peer],
+                  (peer.lastUsedAt ?? .distantPast) < entry.job.createdAt else { continue }
+            peer.lastUsedAt = entry.job.createdAt
+            directory[target.peer] = peer
+            changed = true
+        }
+        if changed { scheduleDirectorySave() }
+    }
+
+    /// At most one write a second.
+    private func scheduleDirectorySave() {
+        guard directorySave == nil else { return }
+        directorySave = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            self?.saveDirectoryNow()
+        }
+    }
+
+    private func saveDirectoryNow() {
+        directorySave?.cancel()
+        directorySave = nil
+        guard let root else { return }
+        let kept = PeerDirectory.arranged(Array(directory.values))
+        do {
+            try PeerDirectory(root: root).save(kept)
+        } catch {
+            Self.log.error("peers: \(String(describing: error), privacy: .public)")
+        }
+        directory = Dictionary(kept.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    // MARK: Details
+
+    private func reload() {
+        guard let store else { return }
+        let ready = store.jobs(in: .ready)
+        let sending = store.jobs(in: .sending)
+        for bad in ready.unreadable + sending.unreadable where reportedUnreadable.insert(bad.folderName).inserted {
+            Self.log.error("unreadable job \(bad.folderName, privacy: .public): \(bad.reason, privacy: .public)")
+        }
+        let listed = (ready.jobs.map { Entry(job: $0, folder: .ready) } + sending.jobs.map { Entry(job: $0, folder: .sending) })
+            .filter { !$0.job.lastKnownState.isFinal }
+            .sorted { ($0.job.createdAt, $0.id.uuidString) < ($1.job.createdAt, $1.id.uuidString) }
+        if listed != entries { entries = listed }
+        noteTargetsUsed()
+    }
+
+    /// The job as it is on disk now.
+    private func locate(_ id: UUID) -> Entry? {
+        guard let store else { return nil }
+        for folder in [Outbox.Folder.ready, .sending] {
+            if let job = try? store.readJob(id, in: folder), job.id == id { return Entry(job: job, folder: folder) }
+        }
+        return nil
+    }
+
+    private func write(_ job: OutboxJob, in folder: Outbox.Folder) {
+        do {
+            try store?.writeJob(job, in: folder)
+        } catch {
+            Self.log.error("write \(job.id, privacy: .public): \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    private func requeue(_ id: UUID) {
+        do {
+            try store?.requeue(id)
+        } catch {
+            Self.log.error("requeue \(id, privacy: .public): \(String(describing: error), privacy: .public)")
+        }
+        reload()
+    }
+}
+
+/// One "From Share" card, as `OutboxSection` shows it.
+struct OutboxCard: Identifiable, Equatable {
+    enum Status: Equatable {
+        case chooseDevice
+        case waitingForDevice
+        case waitingForAccept
+        case sending(progress: Double?)
+        case notSent(reason: String?)
+    }
+
+    let id: UUID
+    /// "3 photos", "report.pdf", "Message".
+    let title: String
+    /// The size, or a message's first line.
+    let detail: String
+    /// The device's name; nil when none was chosen.
+    let device: String?
+    let peer: ConnectID?
+    let address: String?
+    let isOnline: Bool
+    let status: Status
+    /// The transfer to cancel while it is offered or running.
+    let activeTransfer: TransferID?
+}
+
+extension OutboxJob {
+    /// "Photo", "3 photos", "1 photo, 2 videos", "report.pdf", "3 files", "5 items", "Message"
+    /// or "Link": what the sheet called it.
+    var summary: String {
+        switch payload {
+        case .text:
+            return isLink ? "Link" : "Message"
+        case .files(let files):
+            let types = files.map { $0.uti.flatMap(UTType.init) }
+            let photos = types.count { $0?.conforms(to: .image) == true }
+            let videos = types.count { $0?.conforms(to: .image) != true && $0?.conforms(to: .movie) == true }
+            if !files.isEmpty, photos + videos == files.count {
+                switch (photos, videos) {
+                case (1, 0): return "Photo"
+                case (_, 0): return "\(photos) photos"
+                case (0, 1): return "Video"
+                case (0, _): return "\(videos) videos"
+                default: return "\(Self.counted(photos, "photo")), \(Self.counted(videos, "video"))"
+                }
+            }
+            if files.count == 1 { return TerminalText.sanitized(files[0].name) }
+            return photos + videos == 0 ? "\(files.count) files" : "\(files.count) items"
+        }
+    }
+
+    /// The size, or the first line of a message.
+    var detail: String {
+        switch payload {
+        case .files: totalBytes.byteCount
+        case .text(let text):
+            TerminalText.sanitized(text.split(whereSeparator: \.isNewline).first.map(String.init) ?? "")
+        }
+    }
+
+    /// A link travels as "title\nURL", or the URL alone (`SharedText.linkMessage`).
+    private var isLink: Bool {
+        guard case .text(let text) = payload else { return false }
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard lines.count <= 2, let last = lines.last,
+              let url = URL(string: last.trimmingCharacters(in: .whitespaces)),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https", url.host != nil
+        else { return false }
+        return true
+    }
+
+    private static func counted(_ count: Int, _ noun: String) -> String {
+        count == 1 ? "1 \(noun)" : "\(count) \(noun)s"
+    }
+}
+
+private extension WarpError {
+    /// Refused before anything went out.
+    var isPreflight: Bool {
+        switch self {
+        case .notRunning, .unknownPeer, .peerNotOnline: true
+        default: false
+        }
+    }
+}

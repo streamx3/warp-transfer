@@ -12,6 +12,11 @@ struct PeerList: View {
     var body: some View {
         let selection = Binding(get: { model.selectedPeer }, set: { model.select($0) })
         List(selection: selection) {
+            #if os(iOS)
+            if let outbox = model.outbox {
+                OutboxSection(outbox: outbox, peer: nil)
+            }
+            #endif
             ForEach(model.sortedPeers) { peer in
                 PeerRow(peer: peer, badge: model.attentionCount(for: peer.id))
                     .tag(Optional(peer.id))
@@ -31,7 +36,7 @@ struct PeerList: View {
             }
         }
         .overlay {
-            if model.peers.isEmpty {
+            if model.peers.isEmpty, !showsShares {
                 ContentUnavailableView {
                     Label("No Devices Yet", systemImage: "network")
                 } description: {
@@ -45,6 +50,16 @@ struct PeerList: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             StatusFooter()
         }
+    }
+
+    /// iOS: shares from the share sheet are listed even before any device is found, and the
+    /// empty-list message would cover them.
+    private var showsShares: Bool {
+        #if os(iOS)
+        model.outbox?.hasCards ?? false
+        #else
+        false
+        #endif
     }
 }
 

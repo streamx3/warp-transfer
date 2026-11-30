@@ -11,6 +11,11 @@ is a placeholder name.
 |---|---|---|
 | `WarpCoreMac` | macOS 15.0+ | `com.streamx3.warpcore.mac` |
 | `WarpCoreiOS` | iOS / iPadOS 18.0+ (iPhone and iPad) | `com.streamx3.warpcore.ios` |
+| `WarpCoreShare` | share extension, embedded in `WarpCoreiOS` | `com.streamx3.warpcore.ios.share` |
+
+The iOS app and its share extension share the App Group `group.com.streamx3.warpcore` (the
+outbox, see `OutboxKit/`). Signing for a device registers both App IDs and the group on your
+team (`-allowProvisioningUpdates`, with Xcode signed in to the account).
 
 ## Layout
 
@@ -27,7 +32,11 @@ Apps/
     Formatting.swift       labels, colours and formatting for the core's types
     Views/                 device list, device detail, transfer rows, settings, banners...
   macOS/                   app entry, Settings scene, menu-bar extra, Info.plist, entitlements
-  iOS/                     app entry + delegate (scene phase → grace/suspend/resume), settings sheet
+  iOS/                     app entry + delegate (scene phase → grace/suspend/resume), settings sheet,
+                           OutboxCoordinator (sends what the share extension queued)
+  ShareExtension/          the share sheet target: stages shares into the outbox, no network
+  OutboxKit/               Foundation-only package shared by the app and the extension
+  Icon/                    the app icon: the owner's original, and the Icon Composer document
   Config/                  Signing*.xcconfig: include your git-ignored Signing.local.xcconfig
   API-NOTES.md             gaps and questions found while building against WarpCore
 ```

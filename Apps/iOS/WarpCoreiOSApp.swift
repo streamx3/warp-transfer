@@ -46,6 +46,11 @@ final class IOSAppDelegate: NSObject, UIApplicationDelegate {
         UNUserNotificationCenter.current().delegate = notificationResponder
         Notifier.registerCategories()
         Notifier.removeStaleOffers()
+        // Before anything can claim a share: sweeps what the last run left, then listens for
+        // the share extension's signal.
+        let outbox = OutboxCoordinator(model: model)
+        model.attachOutbox(outbox)
+        outbox.startObserving()
         return true
     }
 }

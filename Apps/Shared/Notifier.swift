@@ -3,6 +3,9 @@
 import Foundation
 import UserNotifications
 import WarpCore
+#if os(iOS)
+import OutboxKit
+#endif
 
 /// The app's local notifications: an offer waiting for an answer, an item received (or a receive
 /// that failed) and a text message. Each is posted only when the user cannot already see it, that
@@ -61,7 +64,16 @@ final class Notifier {
             UNNotificationCategory(identifier: Category.text, actions: [], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "New message", options: []),
         ]
+        #if os(iOS)
+        // A queued share's "Ready to send", posted by the app or the share extension. No buttons:
+        // a tap opens the app, which sends it.
+        let outboxReady = UNNotificationCategory(identifier: NoticeKeys.category, actions: [], intentIdentifiers: [],
+                                                 hiddenPreviewsBodyPlaceholder: "A share is ready to send",
+                                                 options: [])
+        UNUserNotificationCenter.current().setNotificationCategories(categories.union([outboxReady]))
+        #else
         UNUserNotificationCenter.current().setNotificationCategories(categories)
+        #endif
     }
 
     /// Removes offer notifications left by an earlier run. Offers live only in memory, so their
@@ -171,21 +183,68 @@ final class Notifier {
 
     private static func offerID(_ id: TransferID) -> String { "offer.\(id)" }
     private static func resultID(_ id: TransferID) -> String { "result.\(id)" }
+
+    #if os(iOS)
+    // MARK: Shares (iOS)
+
+    /// "Ready to send …" for a share the app cannot send now. The same id as the share
+    /// extension's, so either replaces the other. Returns whether the system took it.
+    func postOutboxReady(job: UUID, summary: String, device: String?) async -> Bool {
+        let body = if let device { "\(summary) to \(device). Tap to send." } else { "\(summary). Tap to choose a device." }
+        return await Self.addOutboxReady(job: job, body: body)
+    }
+
+    /// The share was sent or removed.
+    func withdrawOutboxReady(_ job: UUID) {
+        let id = NoticeKeys.requestID(for: job)
+        center.removeDeliveredNotifications(withIdentifiers: [id])
+        center.removePendingNotificationRequests(withIdentifiers: [id])
+    }
+
+    /// Off the main actor, with the center fetched here: it is not Sendable.
+    private nonisolated static func addOutboxReady(job: UUID, body: String) async -> Bool {
+        let content = UNMutableNotificationContent()
+        content.title = "Ready to send"
+        content.body = body
+        content.categoryIdentifier = NoticeKeys.category
+        content.userInfo = [NoticeKeys.jobKey: job.uuidString]
+        let request = UNNotificationRequest(identifier: NoticeKeys.requestID(for: job), content: content, trigger: nil)
+        do {
+            try await UNUserNotificationCenter.current().add(request)
+            return true
+        } catch {
+            return false   // notifications not allowed, for one
+        }
+    }
+    #endif
 }
 
 /// What the user did with a notification, reduced to plain values.
 struct NotificationAnswer: Sendable {
     enum Kind: Sendable { case open, accept, decline }
     let kind: Kind
-    let peer: ConnectID
+    /// nil only for a share's "Ready to send", which names its job instead.
+    let peer: ConnectID?
     let transfer: TransferID?
+    #if os(iOS)
+    /// The queued share a "Ready to send" notification is about.
+    let outboxJob: UUID?
+    #endif
 
     init?(actionIdentifier: String, userInfo: [AnyHashable: Any]) {
-        guard let peer = userInfo[Notifier.Key.peer] as? String else { return nil }
-        self.peer = ConnectID(rawValue: peer)
-        transfer = (userInfo[Notifier.Key.transferKey] as? String)
-            .flatMap(UInt64.init)
-            .map { TransferID(peer: ConnectID(rawValue: peer), key: $0) }
+        let peer = (userInfo[Notifier.Key.peer] as? String).map(ConnectID.init(rawValue:))
+        #if os(iOS)
+        outboxJob = NoticeKeys.job(in: userInfo)
+        guard peer != nil || outboxJob != nil else { return nil }
+        #else
+        guard peer != nil else { return nil }
+        #endif
+        self.peer = peer
+        transfer = peer.flatMap { peer in
+            (userInfo[Notifier.Key.transferKey] as? String)
+                .flatMap(UInt64.init)
+                .map { TransferID(peer: peer, key: $0) }
+        }
         switch actionIdentifier {
         case Notifier.Action.accept: kind = .accept
         case Notifier.Action.decline: kind = .decline
@@ -204,6 +263,14 @@ final class NotificationResponder: NSObject, UNUserNotificationCenterDelegate, S
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping @Sendable (UNNotificationPresentationOptions) -> Void) {
+        #if os(iOS)
+        // A share's "Ready to send" while the app is in front: its "From Share" cards list the
+        // share already, and a banner would only drop over them.
+        if NoticeKeys.job(in: notification.request.content.userInfo) != nil {
+            completionHandler([])
+            return
+        }
+        #endif
         let peer = (notification.request.content.userInfo[Notifier.Key.peer] as? String).map(ConnectID.init(rawValue:))
         Task { @MainActor in
             // Banners for everything except the page the user is looking at.

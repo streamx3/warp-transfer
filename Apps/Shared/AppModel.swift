@@ -62,6 +62,22 @@ struct SettingsPatch: Sendable {
     let base: AppSettings
 }
 
+#if os(iOS)
+/// Why `AppModel.sendQueued` failed.
+struct QueuedSendError: Error {
+    let underlying: any Error
+    /// The key of the record the failed call made, if it made one. The record is gone, but the
+    /// offer may have reached the device under this key.
+    let key: UInt64?
+}
+
+private extension TransferState {
+    var isFailed: Bool {
+        if case .failed = self { true } else { false }
+    }
+}
+#endif
+
 /// Where the app stands between the foreground and iOS freezing it.
 enum BackgroundPhase {
     case foreground
@@ -140,6 +156,9 @@ final class AppModel {
     @ObservationIgnored private var graceTask: Task<Void, Never>?
     #if os(iOS)
     @ObservationIgnored private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+    /// Sends what the share extension queued. Set by the app delegate before launch finishes,
+    /// so before any view reads it.
+    @ObservationIgnored private(set) var outbox: OutboxCoordinator?
     #endif
     @ObservationIgnored let notifier = Notifier()
     /// macOS: brings the main window back (set by a view that has `openWindow`).
@@ -188,6 +207,9 @@ final class AppModel {
     func start() {
         guard !isStarted else { return }
         isStarted = true
+        #if os(iOS)
+        outbox?.appStarted()
+        #endif
         if eventTask == nil {
             let events = session.events
             eventTask = Task { [weak self] in
@@ -274,6 +296,8 @@ final class AppModel {
             self?.suspendNetwork(reason: "Background time ran out")
             self?.endBackgroundTask()
         }
+        updateIdleTimer()
+        outbox?.appEnteredBackground(graceEnds: .now + TimeInterval(Self.backgroundGrace.components.seconds))
         #endif
         appendLog("In the background: staying reachable for \(Self.backgroundGrace.components.seconds) seconds")
         graceTask = Task { [weak self] in
@@ -286,6 +310,14 @@ final class AppModel {
     /// iOS: back in the foreground after `enterBackground()`.
     func enterForeground() {
         guard isStarted else { return }
+        #if os(iOS)
+        // Whatever the phase was: every return to the front renews the share sheet's lease on
+        // the app and sends what waits.
+        defer {
+            updateIdleTimer()
+            outbox?.appEnteredForeground()
+        }
+        #endif
         switch backgroundPhase {
         case .foreground:
             return
@@ -314,6 +346,9 @@ final class AppModel {
         graceTask = nil
         backgroundPhase = .suspended
         appendLog("\(reason): leaving the network")
+        #if os(iOS)
+        outbox?.networkSuspended()
+        #endif
         // Offers die with the session (it fails them on suspend), and their buttons with them.
         // Withdrawn here rather than from the resulting events: on the expiration path those are
         // handled only after the next thaw, if the app is not evicted first.
@@ -354,6 +389,9 @@ final class AppModel {
         guard active != isAppActive else { return }
         isAppActive = active
         markSelectedSeenIfVisible()
+        #if os(iOS)
+        updateIdleTimer()
+        #endif
     }
 
     /// macOS: the device window was shown, hidden, minimised, covered or closed.
@@ -376,6 +414,16 @@ final class AppModel {
     // MARK: Events
 
     private func handle(_ event: WarpEvent) {
+        #if os(iOS)
+        // First: a shared job's folder must be settled before its grant is released below.
+        outbox?.handle(event)
+        defer {
+            switch event {
+            case .transfer, .transferRemoved: updateIdleTimer()
+            default: break
+            }
+        }
+        #endif
         switch event {
         case .status(let newStatus):
             status = newStatus
@@ -595,12 +643,19 @@ final class AppModel {
 
     /// The user answered a notification.
     func handle(_ answer: NotificationAnswer) async {
+        #if os(iOS)
+        if let job = answer.outboxJob {
+            outbox?.open(job)
+            return
+        }
+        #endif
+        guard let peer = answer.peer else { return }
         switch answer.kind {
         case .open:
-            show(answer.peer)
+            show(peer)
         case .accept:
             if let id = answer.transfer { await session.accept(id) }
-            show(answer.peer)
+            show(peer)
         case .decline:
             // May run with the app in the background: finish before telling the system we are done.
             if let id = answer.transfer { await session.decline(id) }
@@ -610,6 +665,9 @@ final class AppModel {
     /// Offers files to a peer. See `OutgoingFiles` for how their security scope is kept open.
     func send(_ urls: [URL], to peer: ConnectID, temporaryItems: [URL] = []) {
         guard !urls.isEmpty else { return }
+        #if os(iOS)
+        outbox?.peerUsed(peer)
+        #endif
         let grant = OutgoingFiles.Grant.begin(urls, temporaryItems: temporaryItems)
         let session = session
         Task {
@@ -640,6 +698,9 @@ final class AppModel {
             $0.direction == .outgoing && $0.peer == peer && $0.text == text && $0.date >= sentAt.addingTimeInterval(-1)
         }
         if !echoed { keep(NoteItem(sent: text, to: peer)) }
+        #if os(iOS)
+        outbox?.peerUsed(peer)
+        #endif
         return true
     }
 
@@ -666,6 +727,10 @@ final class AppModel {
     }
 
     func cancel(_ id: TransferID) {
+        #if os(iOS)
+        // A share's re-offer that is still building its plan (`OutboxCoordinator.mayCancel`).
+        guard outbox?.mayCancel(id) != false else { return }
+        #endif
         let session = session
         Task { await session.cancel(id) }
     }
@@ -710,6 +775,108 @@ final class AppModel {
         notes.removeAll { $0.peer == peer }
         unread[peer] = nil
     }
+
+    #if os(iOS)
+    // MARK: Shares (iOS)
+
+    /// Once, by the app delegate, before launch finishes.
+    func attachOutbox(_ coordinator: OutboxCoordinator) {
+        outbox = coordinator
+    }
+
+    /// Offers a queued share's items and returns the transfer's id. Like `send`, but the outbox
+    /// coordinator needs the id and the error. The grant has no temporary items: the job folder
+    /// belongs to the outbox, and the coordinator deletes it when the job is done.
+    func sendQueued(_ urls: [URL], to peer: ConnectID,
+                    options: SendOptions) async throws(QueuedSendError) -> TransferID {
+        let grant = OutgoingFiles.Grant.begin(urls)
+        let calledAt = Date.now
+        do {
+            let id = try await session.send(urls, to: peer, options: options)
+            hold(grant, for: id)
+            return id
+        } catch {
+            // `send` can fail after making the record: a file it cannot read, or an offer the
+            // device did not answer. The job goes back to the queue, so its record goes too
+            // (Retry on it would read files that moved), but its key is kept: the offer may
+            // have reached the device under it.
+            //
+            // The core does not say which record it made, and a picker send to the same device
+            // may have started and ended meanwhile. So the names must match as well, and the
+            // earliest match is taken: this call made its record before any send started after
+            // it. (String equality ignores the core's NFC rewrite of the names.)
+            //
+            // Only a failed offer call can leave a record the device has acted on: an
+            // auto-accepting receiver may start pulling before the call returns, and the call
+            // then marks nothing. A record it did not mark failed is pulling, or was pulled,
+            // declined or stopped: it is this job's transfer, as after a successful call, and
+            // requeueing the job would move its files from under the pull.
+            let offerCallFailed = if case .rpcFailed? = error as? WarpError { true } else { false }
+            let names = urls.map(\.lastPathComponent)
+            let left = await session.transfers().first {
+                $0.direction == .outgoing && $0.id.peer == peer && (offerCallFailed || !$0.state.isActive)
+                    && $0.startedAt >= calledAt && $0.topLevelNames == names
+                    && (options.reuseKey == nil || $0.id.key == options.reuseKey)
+            }
+            if let left, offerCallFailed, !left.state.isFailed {
+                hold(grant, for: left.id)
+                return left.id
+            }
+            grant.end()
+            if let left { await forgetQueuedRecord(left.id) }
+            throw QueuedSendError(underlying: error, key: left?.id.key)
+        }
+    }
+
+    /// The grant of a queued share's transfer, released at once if it has ended already.
+    private func hold(_ grant: OutgoingFiles.Grant, for id: TransferID) {
+        outgoing.hold(grant, for: id)
+        // The transfer may already have ended while `send` was returning.
+        if let state = transfers[id]?.state, OutgoingFiles.isDone(state) {
+            outgoing.release(id)
+        }
+    }
+
+    /// Offers a queued share's ended transfer again, under its key.
+    func retryQueued(_ id: TransferID) async throws {
+        try await session.retry(id)
+    }
+
+    /// A queued share's text: like `sendText`, but the error goes to the caller, which tells a
+    /// refusal before the call from a failure after it.
+    func sendQueuedText(_ text: String, to peer: ConnectID) async throws {
+        let sentAt = Date.now
+        try await session.sendText(text, to: peer)
+        let echoed = notes.contains {
+            $0.direction == .outgoing && $0.peer == peer && $0.text == text && $0.date >= sentAt.addingTimeInterval(-1)
+        }
+        if !echoed { keep(NoteItem(sent: text, to: peer)) }
+    }
+
+    /// Drops the record of a share whose job left sending/, and waits for the session to.
+    func forgetQueuedRecord(_ id: TransferID) async {
+        transfers[id] = nil
+        outgoing.release(id)
+        forgetUnseen(id)
+        await session.remove(id)
+    }
+
+    /// Shows the device list, where waiting shares are listed first (a notification was tapped).
+    func showDeviceList() {
+        revealRequest += 1
+        select(nil)
+    }
+
+    /// Keeps the screen on while the app is in front and an outgoing transfer is being prepared,
+    /// waits for Accept or runs: the phone locking suspends the app, and that kills the offer.
+    private func updateIdleTimer() {
+        let keepAwake = isAppActive && backgroundPhase == .foreground
+            && transfers.values.contains { $0.direction == .outgoing && $0.state.isActive }
+        if UIApplication.shared.isIdleTimerDisabled != keepAwake {
+            UIApplication.shared.isIdleTimerDisabled = keepAwake
+        }
+    }
+    #endif
 
     // MARK: Settings
 
