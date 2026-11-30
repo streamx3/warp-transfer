@@ -11,13 +11,16 @@ struct PeerList: View {
 
     var body: some View {
         let selection = Binding(get: { model.selectedPeer }, set: { model.select($0) })
+        let peers = model.visiblePeers
+        let hidden = model.peers.count - peers.count
+        let showsEmptyState = peers.isEmpty && !showsShares
         List(selection: selection) {
             #if os(iOS)
             if let outbox = model.outbox {
                 OutboxSection(outbox: outbox, peer: nil)
             }
             #endif
-            ForEach(model.sortedPeers) { peer in
+            ForEach(peers) { peer in
                 PeerRow(peer: peer, badge: model.attentionCount(for: peer.id))
                     .tag(Optional(peer.id))
                     .contextMenu {
@@ -34,13 +37,29 @@ struct PeerList: View {
                     .listRowBackground(dropTarget == peer.id ? Color.accentColor.opacity(0.25) : nil)
                     #endif
             }
+            // Where the others went, and the way back to their history. The empty state says it
+            // when nothing else is listed (on iOS, share cards keep the empty state away).
+            if hidden > 0, !showsEmptyState {
+                HiddenDevicesRow(count: hidden) { model.setShowsOfflineDevices(true) }
+            }
         }
         .overlay {
-            if model.peers.isEmpty, !showsShares {
-                ContentUnavailableView {
-                    Label("No Devices Yet", systemImage: "network")
-                } description: {
-                    Text("Computers and phones running a Warpinator-compatible app on this network, with the same group code, appear here.")
+            if showsEmptyState {
+                if hidden == 0 {
+                    ContentUnavailableView {
+                        Label("No Devices Yet", systemImage: "network")
+                    } description: {
+                        Text("Computers and phones running a Warpinator-compatible app on this network, with the same group code, appear here.")
+                    }
+                } else {
+                    // Every known device left the network, and the setting hides them all.
+                    ContentUnavailableView {
+                        Label("No Devices Online", systemImage: "moon.zzz")
+                    } description: {
+                        Text(HiddenDevicesRow.message(hidden))
+                    } actions: {
+                        Button("Show Offline Devices") { model.setShowsOfflineDevices(true) }
+                    }
                 }
             }
         }
@@ -60,6 +79,27 @@ struct PeerList: View {
         #else
         false
         #endif
+    }
+}
+
+/// The last line of the device list while devices that left the network are hidden.
+private struct HiddenDevicesRow: View {
+    let count: Int
+    let show: () -> Void
+
+    static func message(_ count: Int) -> String {
+        count == 1 ? "1 device that left the network is hidden." : "\(count) devices that left the network are hidden."
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(Self.message(count))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Button("Show", action: show)
+                .buttonStyle(.borderless)
+        }
+        .font(.footnote)
     }
 }
 

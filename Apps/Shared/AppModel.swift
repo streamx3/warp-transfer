@@ -113,6 +113,15 @@ final class AppModel {
     private(set) var unread: [ConnectID: Int] = [:]
     /// Incoming transfers that ended while their device's page was not on screen.
     private(set) var unseenReceived: [ConnectID: Set<TransferID>] = [:]
+    /// Sends that ended undelivered (`endedUndelivered`) while their device's page was not on
+    /// screen. Not counted in badges, but they keep a device that left the network listed
+    /// (`visiblePeers`) until the user has seen how the send ended.
+    private(set) var unseenUndelivered: [ConnectID: Set<TransferID>] = [:]
+    /// Devices that had left the network when the session last started, with how many attempts
+    /// on each have failed since. A start tries every known device again (`WarpSession.start`),
+    /// and one still gone shows as connecting and unreachable for several seconds before it is
+    /// offline again; the device list keeps hiding it meanwhile (`recheck`).
+    private(set) var rechecking: [ConnectID: Int] = [:]
     /// The app is frontmost (scene active on iOS, app active on macOS).
     private(set) var isAppActive = true
     /// Bumped when a notification asks to show a device, so views can close what covers it.
@@ -427,6 +436,12 @@ final class AppModel {
         switch event {
         case .status(let newStatus):
             status = newStatus
+            if case .starting = newStatus {
+                // Once running, the session tries every device it knows again, gone ones too.
+                rechecking = Dictionary(uniqueKeysWithValues: peers.values
+                    .filter { $0.state == .offline || rechecking[$0.id] != nil }
+                    .map { ($0.id, 0) })
+            }
             if case .running = newStatus {
                 if runningSince == nil { runningSince = .now }
             } else {
@@ -434,8 +449,10 @@ final class AppModel {
             }
 
         case .peer(let peer):
-            let isNew = peers[peer.id] == nil
+            let old = peers[peer.id]
+            let isNew = old == nil
             peers[peer.id] = peer
+            recheck(peer, from: old?.state)
             if peer.state.isStruggling {
                 if strugglingSince[peer.id] == nil { strugglingSince[peer.id] = .now }
             } else {
@@ -450,12 +467,18 @@ final class AppModel {
             strugglingSince[id] = nil
             unread[id] = nil
             unseenReceived[id] = nil
+            unseenUndelivered[id] = nil
+            rechecking[id] = nil
 
         case .transfer(let transfer):
             let old = transfers[transfer.id]?.state
             transfers[transfer.id] = transfer
             if transfer.direction == .outgoing, OutgoingFiles.isDone(transfer.state) {
                 outgoing.release(transfer.id)
+            }
+            if transfer.direction == .outgoing, old?.isActive ?? true, Self.endedUndelivered(transfer.state),
+               !isOnScreen(transfer.id.peer) {
+                unseenUndelivered[transfer.id.peer, default: []].insert(transfer.id)
             }
             if transfer.direction == .incoming {
                 incomingChanged(from: old, to: transfer)
@@ -537,13 +560,41 @@ final class AppModel {
     private func forgetUnseen(_ id: TransferID) {
         unseenReceived[id.peer]?.remove(id)
         if unseenReceived[id.peer]?.isEmpty == true { unseenReceived[id.peer] = nil }
+        unseenUndelivered[id.peer]?.remove(id)
+        if unseenUndelivered[id.peer]?.isEmpty == true { unseenUndelivered[id.peer] = nil }
     }
 
     /// The user is looking at this device's page.
     private func markSeen(_ peer: ConnectID) {
         unread[peer] = nil
         unseenReceived[peer] = nil
+        unseenUndelivered[peer] = nil
         notifier.withdrawAll(from: peer)
+    }
+
+    /// A send that ended without its files arriving, other than by the user's own hand: the user
+    /// may think it went through.
+    private static func endedUndelivered(_ state: TransferState) -> Bool {
+        switch state {
+        case .failed, .cancelledByReceiver, .stoppedByReceiver: true
+        default: false
+        }
+    }
+
+    /// Follows a device in `rechecking` through the session's new attempts on it. It leaves the set
+    /// once it settles, or once the session goes on trying it after two failures: by then a device
+    /// that discovery no longer lists is offline again (`runConnection`), so this one is back.
+    private func recheck(_ peer: PeerSnapshot, from old: PeerState?) {
+        guard let failures = rechecking[peer.id] else { return }
+        switch peer.state {
+        case .unreachable:
+            if case .unreachable? = old { return }
+            rechecking[peer.id] = failures + 1
+        case .connecting:
+            if failures >= 2 { rechecking[peer.id] = nil }
+        default:
+            rechecking[peer.id] = nil
+        }
     }
 
     // MARK: Queries
@@ -553,6 +604,20 @@ final class AppModel {
         peers.values.sorted {
             ($0.state.sortRank, $0.title.localizedLowercase, $0.id.rawValue)
                 < ($1.state.sortRank, $1.title.localizedLowercase, $1.id.rawValue)
+        }
+    }
+
+    /// The devices the device list shows: `sortedPeers` without the ones that left the network
+    /// (nothing can be sent to them), unless the user wants those. One that left stays while
+    /// something on its page is new to the user, and while it is selected, so the page being read
+    /// is not pulled away. Hidden devices keep their notes and transfers.
+    var visiblePeers: [PeerSnapshot] {
+        // The pending value: the toggle shows at once, not when its save comes up in the chain.
+        guard !pendingSettings.showOfflineDevices else { return sortedPeers }
+        return sortedPeers.filter { peer in
+            // Tried again only because the session started: still gone until shown otherwise.
+            guard peer.state == .offline || rechecking[peer.id] != nil else { return true }
+            return peer.id == selectedPeer || attentionCount(for: peer.id) > 0 || unseenUndelivered[peer.id] != nil
         }
     }
 
@@ -893,6 +958,14 @@ final class AppModel {
         enqueue { [weak self] in await self?.commit(patch) }
     }
 
+    /// Sets "Show offline devices" from outside the settings form (the device list), as a patch
+    /// like the form's toggle. The session does not use it, so it is not restarted.
+    func setShowsOfflineDevices(_ show: Bool) {
+        var edited = pendingSettings
+        edited.showOfflineDevices = show
+        apply(edited, since: pendingSettings)
+    }
+
     private func commit(_ patch: SettingsPatch) async {
         defer {
             queuedPatches.removeAll { $0.id == patch.id }
@@ -935,6 +1008,7 @@ final class AppModel {
         downloadDirectory = downloads.url
         pushConfiguration()
     }
+
     #endif
 
     var isDefaultDownloadDirectory: Bool { downloads.isDefault }

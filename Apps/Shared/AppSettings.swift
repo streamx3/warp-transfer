@@ -37,6 +37,9 @@ struct AppSettings: Equatable, Sendable {
     var preferCompression: Bool
     var port: UInt16
     var authPort: UInt16
+    /// App only, not part of the session's configuration: whether the device list keeps devices
+    /// that left the network (`AppModel.visiblePeers`).
+    var showOfflineDevices: Bool
 
     static let defaultPort: UInt16 = 42000
     static let defaultAuthPort: UInt16 = 42001
@@ -79,6 +82,7 @@ struct AppSettings: Equatable, Sendable {
         if edited.preferCompression != base.preferCompression { out.preferCompression = edited.preferCompression }
         if edited.port != base.port { out.port = edited.port }
         if edited.authPort != base.authPort { out.authPort = edited.authPort }
+        if edited.showOfflineDevices != base.showOfflineDevices { out.showOfflineDevices = edited.showOfflineDevices }
         // The default code protects nothing, so the session refuses auto-accept with it anyway.
         if out.usesDefaultGroupCode { out.autoAccept = false }
         return out
@@ -101,6 +105,7 @@ struct SettingsStore {
         static let preferCompression = "app.preferCompression"
         static let port = "app.port"
         static let authPort = "app.authPort"
+        static let showOfflineDevices = "app.showOfflineDevices"
     }
 
     init(defaults: UserDefaults) {
@@ -117,7 +122,8 @@ struct SettingsStore {
             overwriteExisting: defaults.object(forKey: Key.overwriteExisting) as? Bool ?? false,
             preferCompression: defaults.object(forKey: Key.preferCompression) as? Bool ?? true,
             port: port(Key.port) ?? AppSettings.defaultPort,
-            authPort: port(Key.authPort) ?? AppSettings.defaultAuthPort)
+            authPort: port(Key.authPort) ?? AppSettings.defaultAuthPort,
+            showOfflineDevices: defaults.object(forKey: Key.showOfflineDevices) as? Bool ?? false)
     }
 
     /// Writes everything but the group code.
@@ -128,6 +134,7 @@ struct SettingsStore {
         defaults.set(new.preferCompression, forKey: Key.preferCompression)
         defaults.set(Int(new.port), forKey: Key.port)
         defaults.set(Int(new.authPort), forKey: Key.authPort)
+        defaults.set(new.showOfflineDevices, forKey: Key.showOfflineDevices)
     }
 
     private func port(_ key: String) -> UInt16? {

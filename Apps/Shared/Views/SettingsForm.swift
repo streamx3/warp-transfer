@@ -60,6 +60,7 @@ struct SettingsForm: View {
             groupCodeSection
             deviceSection
             receivingSection
+            deviceListSection
             networkSection
             if hasChanges {
                 Section {
@@ -197,6 +198,16 @@ struct SettingsForm: View {
             } else {
                 Text("When replacing is off, an incoming item whose name is taken is saved under a new name.")
             }
+        }
+    }
+
+    private var deviceListSection: some View {
+        Section {
+            Toggle("Show offline devices", isOn: toggleBinding(\.showOfflineDevices))
+        } header: {
+            Text("Device List")
+        } footer: {
+            Text("When this is off, devices that left the network are hidden unless there is something new on their page.")
         }
     }
 
@@ -339,6 +350,7 @@ struct SettingsForm: View {
         if draft.autoAccept == base.autoAccept { next.autoAccept = latest.autoAccept }
         if draft.overwriteExisting == base.overwriteExisting { next.overwriteExisting = latest.overwriteExisting }
         if draft.preferCompression == base.preferCompression { next.preferCompression = latest.preferCompression }
+        if draft.showOfflineDevices == base.showOfflineDevices { next.showOfflineDevices = latest.showOfflineDevices }
         if portText == String(base.port) { portText = String(latest.port) }
         if authPortText == String(base.authPort) { authPortText = String(latest.authPort) }
         draft = next
