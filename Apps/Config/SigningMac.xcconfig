@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Signing for the macOS app. Ad hoc ("Sign to Run Locally") unless Signing.local.xcconfig, next
+// to this file and git-ignored, opts in to your team:
+//
+//     MAC_CODE_SIGN_IDENTITY = Apple Development
+//
+// (its DEVELOPMENT_TEAM is then used as well). A team-signed build keeps one identity across
+// rebuilds, so the Keychain stops asking about the group code after every build. Note that items
+// the ad-hoc build saved may ask once more after switching.
+
+MAC_CODE_SIGN_IDENTITY = -
+#include? "Signing.local.xcconfig"
+CODE_SIGN_IDENTITY = $(MAC_CODE_SIGN_IDENTITY)

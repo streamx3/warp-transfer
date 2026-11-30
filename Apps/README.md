@@ -20,13 +20,15 @@ Apps/
   WarpCore.xcodeproj       generated from project.yml and committed, so you can just open it
   Shared/                  SwiftUI code used by both targets
     AppModel.swift         owns the WarpSession and the single event-consuming task
+    Notifier.swift         local notifications (offers with Accept/Decline, received, messages)
     AppSettings.swift      settings, persistence (Keychain + UserDefaults), download folder
     OutgoingFiles.swift    keeps outgoing files readable until the transfer is done
     Keychain.swift         generic-password item for the group code
     Formatting.swift       labels, colours and formatting for the core's types
     Views/                 device list, device detail, transfer rows, settings, banners...
   macOS/                   app entry, Settings scene, menu-bar extra, Info.plist, entitlements
-  iOS/                     app entry (scene phase → suspend/resume), settings sheet, Info.plist
+  iOS/                     app entry + delegate (scene phase → grace/suspend/resume), settings sheet
+  Config/                  Signing*.xcconfig: include your git-ignored Signing.local.xcconfig
   API-NOTES.md             gaps and questions found while building against WarpCore
 ```
 
@@ -58,26 +60,28 @@ takes a few minutes.
 
 ## Signing
 
-Both targets use **automatic signing with no team** (`DEVELOPMENT_TEAM = ""`).
+Automatic signing. Personal settings go in `Apps/Config/Signing.local.xcconfig`, which is
+git-ignored and included (when present) by the committed `Config/Signing.xcconfig` (iOS) and
+`Config/SigningMac.xcconfig` (macOS), so they survive `xcodegen generate` and never land in a
+commit:
 
-- **macOS** is signed ad-hoc (`CODE_SIGN_IDENTITY = "-"`, "Sign to Run Locally"), so it builds
-  and runs on this Mac without a team. It still runs inside the App Sandbox.
+```
+DEVELOPMENT_TEAM = ABCDE12345
+// optional: sign the Mac app with your team too instead of ad hoc
+MAC_CODE_SIGN_IDENTITY = Apple Development
+```
+
+- **macOS** is signed ad hoc by default ("Sign to Run Locally"), so it builds and runs on this Mac
+  without a team. It still runs inside the App Sandbox.
 - **iOS** needs a team to run on a device. The simulator and `CODE_SIGNING_ALLOWED=NO` builds work
   without one.
-
-To pick a team, either:
-
-1. set `DEVELOPMENT_TEAM: ABCDE12345` under `settings.base` in `project.yml`, delete the macOS
-   target's `CODE_SIGN_IDENTITY: "-"` line, and run `xcodegen generate` again (this survives
-   regeneration), or
-2. choose the team in Xcode under *Signing & Capabilities* for each target, and for the Mac
-   target change *Signing Certificate* from "Sign to Run Locally" to "Development". The next
-   `xcodegen generate` overwrites this.
 
 **Keychain on ad-hoc builds.** The group code lives in the Keychain. The data-protection keychain
 needs a signing team, so ad-hoc macOS builds fall back to the login keychain. Each rebuild changes
 the ad-hoc signature, so macOS may ask once per build whether "Warp Core (dev)" may read its own
-item. Click *Always Allow*. This goes away once a team is set.
+item. Click *Always Allow*. Signing the Mac app with a team (`MAC_CODE_SIGN_IDENTITY` above)
+gives it one identity across builds; the item the ad-hoc build saved may ask once more after the
+switch.
 
 ## Behaviour notes
 
@@ -97,9 +101,35 @@ item. Click *Always Allow*. This goes away once a team is set.
   (`NSLocalNetworkUsageDescription`, `NSBonjourServices = _warpinator._tcp`). If devices stay at
   "Connecting…", or none appear after a while, or the service fails, a banner points at the
   Local Network setting. This is a guess: the core does not report a denial directly.
-- **iOS lifecycle.** The app-level `scenePhase` drives the session: `background` calls
-  `suspend()` (inside a short background task so the goodbyes go out), and `active` calls
-  `resume()`. Transfers running when the app is backgrounded are not kept alive.
+- **iOS lifecycle.** The app-level `scenePhase` drives the session. On `background` the app
+  stays reachable for a **20-second grace period** (`AppModel.backgroundGrace`) inside a
+  `UIApplication` background task, so a transfer or message that arrives just after the user
+  switched apps still lands and is announced. Then it calls `suspend()` (goodbyes go out, servers
+  stop) and ends the task. iOS grants roughly 30 seconds in all, with no guarantee; if it runs
+  out early, the expiration handler queues the suspend and ends the task at once. Each grace
+  period owns its own task; a queued end only ends the task it was queued for. `active` during
+  the grace period just cancels it; after a suspend it calls `resume()`. At the suspend, offer
+  notifications are withdrawn (the offers die with the session) and a receive still running is
+  announced as stopped. (Keeping a user-started transfer alive for minutes would need iOS 26's
+  `BGContinuedProcessingTask`; not done yet.)
+- **Notifications** (`Notifier.swift`). Posted only when the user cannot already see the thing.
+  "On screen" means: that device is selected and known, the app is frontmost, and (macOS) the
+  device window is open, not minimised and not fully covered. It is **not** taken from the page's
+  `onAppear`/`onDisappear`: in a collapsed `NavigationSplitView` on iOS 27.2 every page opened
+  after the first Back gets both at once while it stays on screen, whereas the List selection
+  goes to nil on Back. An offer still waiting 0.75 s after it arrived (so not auto-accepted) gets
+  *Accept* / *Decline* buttons; on iOS *Accept* opens the app (the transfer runs only while the
+  app does). Received items, a failed receive and text messages get plain notifications; tapping
+  one opens that device (closing any sheet over it). Offer notifications are withdrawn as soon as
+  the offer is answered, withdrawn or dies with a suspend, and any left by an earlier run are
+  removed at launch. Opening a device removes what **this run** posted about it; text
+  notifications from an earlier run stay, since they are the only copy of those messages.
+  Permission is asked once, at launch; if it is denied the device list still shows everything.
+  Lock-screen previews fall back to generic text when previews are hidden. The delegate
+  (`NotificationResponder`) is installed by the app delegate before launch finishes.
+- **Device-list badge** counts offers waiting for an answer, unread messages, and transfers
+  received (or failed) while their device's page was not on screen. Opening the page clears the
+  last two. On macOS the menu-bar icon fills in while anything is waiting.
 - **macOS.** Closing the window keeps the app running in the menu bar, so it can still receive.
   Quitting stops the session, waiting at most two seconds.
 

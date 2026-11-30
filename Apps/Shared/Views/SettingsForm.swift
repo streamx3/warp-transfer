@@ -150,7 +150,7 @@ struct SettingsForm: View {
 
     private var deviceSection: some View {
         Section {
-            TextField("Display name", text: $draft.displayName)
+            labeledField("Display name", text: $draft.displayName)
                 .onSubmit(commit)
             LabeledContent("Host name", value: model.hostname)
         } header: {
@@ -203,12 +203,12 @@ struct SettingsForm: View {
     private var networkSection: some View {
         Section {
             Toggle("Use compression", isOn: toggleBinding(\.preferCompression))
-            TextField("Transfer port", text: $portText)
+            labeledField("Transfer port", text: $portText)
                 .onSubmit(commit)
                 #if os(iOS)
                 .keyboardType(.numberPad)
                 #endif
-            TextField("Registration port", text: $authPortText)
+            labeledField("Registration port", text: $authPortText)
                 .onSubmit(commit)
                 #if os(iOS)
                 .keyboardType(.numberPad)
@@ -225,6 +225,20 @@ struct SettingsForm: View {
         } footer: {
             Text("Compression is used only when both devices want it. Other devices expect ports \(String(AppSettings.defaultPort)) and \(String(AppSettings.defaultAuthPort)) unless they were changed there too.")
         }
+    }
+
+    /// A text field with a visible title. iOS forms show a `TextField`'s title only as its
+    /// placeholder, so a filled-in field would otherwise have no label at all.
+    @ViewBuilder
+    private func labeledField(_ title: String, text: Binding<String>) -> some View {
+        #if os(iOS)
+        LabeledContent(title) {
+            TextField(title, text: text)
+                .multilineTextAlignment(.trailing)
+        }
+        #else
+        TextField(title, text: text)
+        #endif
     }
 
     // MARK: Draft handling

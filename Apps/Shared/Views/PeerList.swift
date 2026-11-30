@@ -13,8 +13,7 @@ struct PeerList: View {
         let selection = Binding(get: { model.selectedPeer }, set: { model.select($0) })
         List(selection: selection) {
             ForEach(model.sortedPeers) { peer in
-                PeerRow(peer: peer,
-                        badge: (model.unread[peer.id] ?? 0) + model.pendingOffers(from: peer.id))
+                PeerRow(peer: peer, badge: model.attentionCount(for: peer.id))
                     .tag(Optional(peer.id))
                     .contextMenu {
                         Button("Reconnect", systemImage: "arrow.clockwise") { model.reconnect(peer.id) }

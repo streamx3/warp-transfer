@@ -16,3 +16,6 @@ xcuserdata/
 
 # The retired C++ spike, kept locally for reference only (it includes upstream's GPL schema).
 .attic/
+
+# Personal signing settings for the apps (development team); see Apps/Config/Signing.xcconfig.
+Apps/Config/Signing.local.xcconfig

@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Signing for the iOS app. Your development team goes in Signing.local.xcconfig next to this
+// file (git-ignored, so it survives `xcodegen generate` and never lands in a commit):
+//
+//     DEVELOPMENT_TEAM = ABCDE12345
+//
+// Without it, pick a team in Xcode (Signing & Capabilities) for a one-off device build.
+
+#include? "Signing.local.xcconfig"

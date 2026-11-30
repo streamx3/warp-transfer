@@ -5,6 +5,8 @@ import Observation
 import WarpCore
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 /// A message for the user, shown as an alert.
@@ -60,6 +62,15 @@ struct SettingsPatch: Sendable {
     let base: AppSettings
 }
 
+/// Where the app stands between the foreground and iOS freezing it.
+enum BackgroundPhase {
+    case foreground
+    /// In the background, still reachable for `AppModel.backgroundGrace`.
+    case grace
+    /// The session has been told to suspend (or has suspended).
+    case suspended
+}
+
 /// Why the app suspects the local network is out of reach.
 enum NetworkHint {
     /// Devices were discovered but none could be reached for a while.
@@ -84,6 +95,12 @@ final class AppModel {
     private(set) var notes: [NoteItem] = []
     /// Incoming notes not yet seen, per peer.
     private(set) var unread: [ConnectID: Int] = [:]
+    /// Incoming transfers that ended while their device's page was not on screen.
+    private(set) var unseenReceived: [ConnectID: Set<TransferID>] = [:]
+    /// The app is frontmost (scene active on iOS, app active on macOS).
+    private(set) var isAppActive = true
+    /// Bumped when a notification asks to show a device, so views can close what covers it.
+    private(set) var revealRequest = 0
     private(set) var logLines: [String] = []
     private(set) var settings: AppSettings
     private(set) var groupCodeStatus: GroupCodeStatus = .loading
@@ -119,12 +136,32 @@ final class AppModel {
     /// Settings changes queued in `commandChain`, oldest first; see `pendingSettings`.
     @ObservationIgnored private var queuedPatches: [SettingsPatch] = []
     @ObservationIgnored private var isStarted = false
-    @ObservationIgnored private var isSuspended = false
+    @ObservationIgnored private(set) var backgroundPhase = BackgroundPhase.foreground
+    @ObservationIgnored private var graceTask: Task<Void, Never>?
     #if os(iOS)
     @ObservationIgnored private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     #endif
+    @ObservationIgnored let notifier = Notifier()
+    /// macOS: brings the main window back (set by a view that has `openWindow`).
+    @ObservationIgnored var showMainWindow: (@MainActor () -> Void)?
+    #if os(macOS)
+    /// The device window, reported by `RootView`; nil once it is closed and released.
+    @ObservationIgnored weak var mainWindow: NSWindow?
+    #endif
 
     private static let maxLogLines = 500
+    /// Notes kept in memory, by count and by bytes of text. Anyone on the network can send notes
+    /// under a connected device's name (the TLS port authenticates no caller), so the list must
+    /// not grow without end. The same limits as the core's own copy.
+    private static let maxNotes = 1000
+    private static let maxNoteBytes = 16 << 20
+    /// How long the app stays reachable after it leaves the screen. iOS grants a background app
+    /// roughly 30 seconds in all, with no guarantee, and suspending takes a few more (goodbyes,
+    /// draining the servers), so this leaves a margin.
+    static let backgroundGrace: Duration = .seconds(20)
+    /// Auto-accept answers an offer within milliseconds; an offer still waiting this long after it
+    /// arrived needs the user.
+    private static let offerNotificationDelay: Duration = .milliseconds(750)
 
     init(defaults: UserDefaults = .standard) {
         let store = SettingsStore(defaults: defaults)
@@ -161,6 +198,7 @@ final class AppModel {
             }
         }
         loadGroupCodeAndStart()
+        notifier.requestPermissionIfNeeded()
     }
 
     private func loadGroupCodeAndStart() {
@@ -218,31 +256,82 @@ final class AppModel {
         }
     }
 
-    /// iOS: the app went to the background. Withdraw from the network, keep transfer records.
+    /// iOS: the app went to the background. It stays reachable for `backgroundGrace`, so a
+    /// transfer or message that arrives just after the user switched apps still lands (and is
+    /// announced by a notification), then withdraws from the network. Transfer records are kept.
     func enterBackground() {
-        guard isStarted, !isSuspended else { return }
-        isSuspended = true
+        guard isStarted, backgroundPhase == .foreground else { return }
+        backgroundPhase = .grace
         #if os(iOS)
-        // Give the session time to send its goodbyes before iOS freezes the process.
-        if backgroundTask == .invalid {
-            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Suspend network") { [weak self] in
-                self?.endBackgroundTask()
-            }
+        // Keeps iOS from freezing the process during the grace period and the goodbyes after it.
+        // Each grace period owns a fresh task: the foreground ends the previous one, and a queued
+        // end only ever ends the task it was queued for (see `suspendNetwork`).
+        endBackgroundTask()
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Stay reachable") { [weak self] in
+            // Out of background time early. iOS waits only a moment for this handler, so the
+            // suspend is queued (it finishes after the next thaw, before any resume) and the
+            // task ends now.
+            self?.suspendNetwork(reason: "Background time ran out")
+            self?.endBackgroundTask()
         }
         #endif
-        let session = session
-        enqueue { await session.suspend() }
-        #if os(iOS)
-        enqueue { [weak self] in await self?.endBackgroundTask() }
-        #endif
+        appendLog("In the background: staying reachable for \(Self.backgroundGrace.components.seconds) seconds")
+        graceTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.backgroundGrace)
+            guard !Task.isCancelled else { return }
+            self?.suspendNetwork(reason: "Grace period over")
+        }
     }
 
     /// iOS: back in the foreground after `enterBackground()`.
     func enterForeground() {
-        guard isStarted, isSuspended else { return }
-        isSuspended = false
+        guard isStarted else { return }
+        switch backgroundPhase {
+        case .foreground:
+            return
+        case .grace:
+            // Never suspended: nothing to resume.
+            graceTask?.cancel()
+            graceTask = nil
+            backgroundPhase = .foreground
+            #if os(iOS)
+            endBackgroundTask()
+            #endif
+        case .suspended:
+            backgroundPhase = .foreground
+            #if os(iOS)
+            // In front again: the suspend still draining in the chain needs no background time.
+            endBackgroundTask()
+            #endif
+            let session = session
+            enqueue { await session.resume() }
+        }
+    }
+
+    private func suspendNetwork(reason: String) {
+        guard backgroundPhase == .grace else { return }
+        graceTask?.cancel()
+        graceTask = nil
+        backgroundPhase = .suspended
+        appendLog("\(reason): leaving the network")
+        // Offers die with the session (it fails them on suspend), and their buttons with them.
+        // Withdrawn here rather than from the resulting events: on the expiration path those are
+        // handled only after the next thaw, if the app is not evicted first.
+        for transfer in transfers.values where transfer.isIncomingOffer {
+            notifier.withdrawOffer(transfer.id)
+        }
+        // A receive still running is about to be cut off; tell the user now, while we can.
+        for transfer in transfers.values where transfer.direction == .incoming && transfer.state == .transferring {
+            unseenReceived[transfer.id.peer, default: []].insert(transfer.id)
+            notifier.postFailed(transfer, reason: "Stopped when \(Platform.appName) went to the background. "
+                                + "Ask \(transfer.peerName) to send it again.")
+        }
         let session = session
-        enqueue { await session.resume() }
+        enqueue { await session.suspend() }
+        #if os(iOS)
+        let task = backgroundTask
+        enqueue { [weak self] in await self?.endBackgroundTask(ifStill: task) }
+        #endif
     }
 
     #if os(iOS)
@@ -251,7 +340,30 @@ final class AppModel {
         UIApplication.shared.endBackgroundTask(backgroundTask)
         backgroundTask = .invalid
     }
+
+    /// Ends `task` if it is still the one held: by the time a queued end runs, the app may have
+    /// come back and left again, and the task held then belongs to the new grace period.
+    private func endBackgroundTask(ifStill task: UIBackgroundTaskIdentifier) {
+        guard task != .invalid, backgroundTask == task else { return }
+        endBackgroundTask()
+    }
     #endif
+
+    /// The app came to the front or left it.
+    func setAppActive(_ active: Bool) {
+        guard active != isAppActive else { return }
+        isAppActive = active
+        markSelectedSeenIfVisible()
+    }
+
+    /// macOS: the device window was shown, hidden, minimised, covered or closed.
+    func mainWindowVisibilityChanged() {
+        markSelectedSeenIfVisible()
+    }
+
+    private func markSelectedSeenIfVisible() {
+        if let selectedPeer, isOnScreen(selectedPeer) { markSeen(selectedPeer) }
+    }
 
     private func enqueue(_ work: @escaping @Sendable () async -> Void) {
         let previous = commandChain
@@ -274,27 +386,38 @@ final class AppModel {
             }
 
         case .peer(let peer):
+            let isNew = peers[peer.id] == nil
             peers[peer.id] = peer
             if peer.state.isStruggling {
                 if strugglingSince[peer.id] == nil { strugglingSince[peer.id] = .now }
             } else {
                 strugglingSince[peer.id] = nil
             }
+            // A page selected before its device was known (a notification tapped at launch)
+            // shows the device now.
+            if isNew, peer.id == selectedPeer { markSelectedSeenIfVisible() }
 
         case .peerRemoved(let id):
             peers[id] = nil
             strugglingSince[id] = nil
             unread[id] = nil
+            unseenReceived[id] = nil
 
         case .transfer(let transfer):
+            let old = transfers[transfer.id]?.state
             transfers[transfer.id] = transfer
             if transfer.direction == .outgoing, OutgoingFiles.isDone(transfer.state) {
                 outgoing.release(transfer.id)
+            }
+            if transfer.direction == .incoming {
+                incomingChanged(from: old, to: transfer)
             }
 
         case .transferRemoved(let id):
             transfers[id] = nil
             outgoing.release(id)
+            forgetUnseen(id)
+            notifier.withdrawOffer(id)
 
         case .text(let note):
             receive(NoteItem(note))
@@ -317,10 +440,62 @@ final class AppModel {
             notes[index] = note
             return
         }
-        notes.append(note)
-        if note.direction == .incoming, note.peer != selectedPeer {
+        keep(note)
+        if note.direction == .incoming, !isOnScreen(note.peer) {
             unread[note.peer, default: 0] += 1
+            notifier.postText(note, from: peers[note.peer]?.title ?? "A nearby device")
         }
+    }
+
+    /// Notifications and the "new" count for an incoming transfer whose state changed.
+    private func incomingChanged(from old: TransferState?, to transfer: TransferSnapshot) {
+        let id = transfer.id
+        let wasWaiting = old == .waitingForPermission
+        switch transfer.state {
+        case .waitingForPermission:
+            guard !wasWaiting else { return }
+            if old != nil {
+                // The sender is offering a failed or stopped transfer again: its old result is
+                // no longer news, and the new offer is counted as an offer.
+                forgetUnseen(id)
+                notifier.withdrawResult(id)
+            }
+            Task { [weak self] in
+                try? await Task.sleep(for: Self.offerNotificationDelay)
+                guard let self, let current = self.transfers[id], current.state == .waitingForPermission,
+                      self.backgroundPhase != .suspended, !self.isOnScreen(id.peer) else { return }
+                self.notifier.postOffer(current)
+            }
+
+        case .finished, .finishedWithWarning:
+            if wasWaiting { notifier.withdrawOffer(id) }
+            guard old?.isActive ?? true, !isOnScreen(id.peer) else { return }
+            unseenReceived[id.peer, default: []].insert(id)
+            notifier.postReceived(transfer)
+
+        case .failed(let reason):
+            if wasWaiting { notifier.withdrawOffer(id) }
+            // A receive cut short by our own suspension was announced by `suspendNetwork`.
+            guard old == .transferring, backgroundPhase != .suspended, !isOnScreen(id.peer) else { return }
+            unseenReceived[id.peer, default: []].insert(id)
+            notifier.postFailed(transfer, reason: reason)
+
+        default:
+            // Accepted, declined, withdrawn or stopped: an offer notification would be stale.
+            if wasWaiting { notifier.withdrawOffer(id) }
+        }
+    }
+
+    private func forgetUnseen(_ id: TransferID) {
+        unseenReceived[id.peer]?.remove(id)
+        if unseenReceived[id.peer]?.isEmpty == true { unseenReceived[id.peer] = nil }
+    }
+
+    /// The user is looking at this device's page.
+    private func markSeen(_ peer: ConnectID) {
+        unread[peer] = nil
+        unseenReceived[peer] = nil
+        notifier.withdrawAll(from: peer)
     }
 
     // MARK: Queries
@@ -346,7 +521,43 @@ final class AppModel {
         transfers.values.count { $0.id.peer == peer && $0.isIncomingOffer }
     }
 
+    /// What a device row's badge counts: offers to answer, plus messages and received items
+    /// the user has not looked at yet.
+    func attentionCount(for peer: ConnectID) -> Int {
+        (unread[peer] ?? 0) + pendingOffers(from: peer) + (unseenReceived[peer]?.count ?? 0)
+    }
+
     var pendingOfferCount: Int { transfers.values.count(where: \.isIncomingOffer) }
+
+    var unseenReceivedCount: Int { unseenReceived.values.reduce(0) { $0 + $1.count } }
+
+    /// Something in the app wants the user: an offer, a message or a received item not seen yet.
+    var needsAttention: Bool {
+        pendingOfferCount > 0 || unseenReceivedCount > 0 || unread.values.contains { $0 > 0 }
+    }
+
+    /// The user can see this device's page right now: it is the selected device, it is known
+    /// (otherwise the detail shows a placeholder), the app is frontmost and its window is visible.
+    ///
+    /// Not derived from the page's onAppear/onDisappear: in a collapsed NavigationSplitView on
+    /// iOS 27.2 every page opened after the first Back gets both in the same millisecond while it
+    /// stays on screen. The List selection binding, though, goes to nil when the page is popped,
+    /// so on iPhone the selection tracks the page; on iPad and macOS the selected device's detail
+    /// is always shown.
+    func isOnScreen(_ peer: ConnectID) -> Bool {
+        isAppActive && isMainWindowVisible && selectedPeer == peer && peers[peer] != nil
+    }
+
+    /// macOS: the device window is open, not minimised, and at least partly uncovered. iOS has a
+    /// single scene, whose visibility `isAppActive` already covers.
+    var isMainWindowVisible: Bool {
+        #if os(macOS)
+        guard let mainWindow else { return false }
+        return mainWindow.isVisible && !mainWindow.isMiniaturized && mainWindow.occlusionState.contains(.visible)
+        #else
+        true
+        #endif
+    }
 
     var onlineCount: Int { peers.values.count { $0.state == .online } }
 
@@ -372,7 +583,28 @@ final class AppModel {
 
     func select(_ peer: ConnectID?) {
         selectedPeer = peer
-        if let peer { unread[peer] = nil }
+        markSelectedSeenIfVisible()
+    }
+
+    /// Opens a device's page (a notification was tapped), closing sheets that would cover it.
+    func show(_ peer: ConnectID) {
+        showMainWindow?()
+        revealRequest += 1
+        select(peer)
+    }
+
+    /// The user answered a notification.
+    func handle(_ answer: NotificationAnswer) async {
+        switch answer.kind {
+        case .open:
+            show(answer.peer)
+        case .accept:
+            if let id = answer.transfer { await session.accept(id) }
+            show(answer.peer)
+        case .decline:
+            // May run with the app in the background: finish before telling the system we are done.
+            if let id = answer.transfer { await session.decline(id) }
+        }
     }
 
     /// Offers files to a peer. See `OutgoingFiles` for how their security scope is kept open.
@@ -407,8 +639,20 @@ final class AppModel {
         let echoed = notes.contains {
             $0.direction == .outgoing && $0.peer == peer && $0.text == text && $0.date >= sentAt.addingTimeInterval(-1)
         }
-        if !echoed { notes.append(NoteItem(sent: text, to: peer)) }
+        if !echoed { keep(NoteItem(sent: text, to: peer)) }
         return true
+    }
+
+    /// Appends `note`, forgetting the oldest notes beyond `maxNotes` or `maxNoteBytes`.
+    private func keep(_ note: NoteItem) {
+        notes.append(note)
+        var bytes = notes.reduce(0) { $0 + $1.text.utf8.count }
+        var drop = 0
+        while drop < notes.count - 1, notes.count - drop > Self.maxNotes || bytes > Self.maxNoteBytes {
+            bytes -= notes[drop].text.utf8.count
+            drop += 1
+        }
+        notes.removeFirst(drop)
     }
 
     func accept(_ id: TransferID) {
@@ -436,6 +680,7 @@ final class AppModel {
     func remove(_ id: TransferID) {
         transfers[id] = nil
         outgoing.release(id)
+        forgetUnseen(id)
         let session = session
         Task { await session.remove(id) }
     }
@@ -444,6 +689,7 @@ final class AppModel {
         for (id, transfer) in transfers where !transfer.state.isActive {
             transfers[id] = nil
             outgoing.release(id)
+            forgetUnseen(id)
         }
         let session = session
         Task { await session.clearFinished() }
@@ -459,6 +705,7 @@ final class AppModel {
         Task { await session.reconnect(peer) }
     }
 
+    /// Clears the messages with a device (its received-items count is separate).
     func clearNotes(with peer: ConnectID) {
         notes.removeAll { $0.peer == peer }
         unread[peer] = nil

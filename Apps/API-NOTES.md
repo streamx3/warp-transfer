@@ -83,10 +83,17 @@ Questions:
 
 ## 6. iOS background behaviour
 
-`scenePhase == .background` calls `suspend()` inside a `UIApplication` background task, so the
-goodbyes can go out. Transfers running at that moment are lost. A cheap improvement: expose "has
-active transfers", or let `suspend()` take a grace period, so the app can request background time
-and finish (or cleanly stop) them before withdrawing.
+`scenePhase == .background` now starts a 20-second grace period inside a `UIApplication`
+background task; the app calls `suspend()` when it ends. The grace period lives in the app, so
+the core needs nothing new for it. Open items:
+
+- `suspend()` → `stop()` → `failActiveTransfers("Stopped")` reports our own suspension with the
+  same `.failed(String)` as any other failure. The app tells them apart by its own phase. A
+  distinct state (or reason enum) would be cleaner.
+- `stop()` drops connections without emitting peer events, so rows look online while suspended.
+- Finishing a *user-started* transfer in the background for minutes would need iOS 26's
+  `BGContinuedProcessingTask`, which wants real progress reports; the snapshot's
+  `bytesTransferred` is enough for that.
 
 ## 7. Smaller items
 

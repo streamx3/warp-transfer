@@ -52,8 +52,11 @@ struct TransferRow: View {
         #endif
     }
 
+    /// The names are the sender's, exactly as they will be written. Bidi overrides and line breaks
+    /// in them are shown as escapes, so a name cannot pass for another: "holiday", U+202E,
+    /// "gpj.app" would otherwise read as "holidayppa.jpg".
     private var namesPreview: String {
-        let shown = transfer.topLevelNames.prefix(4).joined(separator: ", ")
+        let shown = transfer.topLevelNames.prefix(4).map(TerminalText.sanitized).joined(separator: ", ")
         return transfer.topLevelNames.count > 4 ? shown + ", …" : shown
     }
 

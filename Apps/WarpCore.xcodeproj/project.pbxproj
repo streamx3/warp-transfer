@@ -14,6 +14,8 @@
 		24DD748E90D3426601F25A52 /* TransferRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8A8ECFA8338F8F1BE56B03A /* TransferRow.swift */; };
 		254C432A94652330D59CD1CF /* PeerDetail.swift in Sources */ = {isa = PBXBuildFile; fileRef = 916A433C54476BE478C7D5EA /* PeerDetail.swift */; };
 		37956A5CCF2B80BAF2197D70 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B30ABB9E9C8F3B1279BDD15 /* RootView.swift */; };
+		39145DD4CE5F2C8E121233A0 /* Notifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DF0421AEFCF545DE965C17C /* Notifier.swift */; };
+		460F7F9173BDC545E0224902 /* Notifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DF0421AEFCF545DE965C17C /* Notifier.swift */; };
 		4820298A08D5614AA38C4CCE /* StatusBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 955F16F4E358C675F7944157 /* StatusBanner.swift */; };
 		4BE18B3136289FD5B0FF9A7C /* WarpCoreiOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B57FACFA551C9C66532826DE /* WarpCoreiOSApp.swift */; };
 		7973BD9CCED10FD193BC2557 /* WarpCore in Frameworks */ = {isa = PBXBuildFile; productRef = A39D4A5098FAA61900ED8233 /* WarpCore */; };
@@ -40,6 +42,7 @@
 /* Begin PBXFileReference section */
 		11DE8039F8C923ABB984D5C0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		24B0DE02D835EC8668A3DB9C /* WarpCoreiOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = WarpCoreiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		2C2F10A750CD44C764636186 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		4B8E5968C11F13705B372A98 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		5B30ABB9E9C8F3B1279BDD15 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		737CCCFBC32198C1C7356603 /* WarpCoreMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WarpCoreMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -47,11 +50,13 @@
 		8B21544F52E8B177F480DC31 /* WarpCoreMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WarpCoreMacApp.swift; sourceTree = "<group>"; };
 		916A433C54476BE478C7D5EA /* PeerDetail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerDetail.swift; sourceTree = "<group>"; };
 		955F16F4E358C675F7944157 /* StatusBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBanner.swift; sourceTree = "<group>"; };
+		9DF0421AEFCF545DE965C17C /* Notifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Notifier.swift; sourceTree = "<group>"; };
 		A069D838334690968532E67D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		B57FACFA551C9C66532826DE /* WarpCoreiOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WarpCoreiOSApp.swift; sourceTree = "<group>"; };
+		B79566B8F23D74095AF2E3E4 /* SigningMac.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = SigningMac.xcconfig; sourceTree = "<group>"; };
 		BA9E7D519160A0C040062D81 /* OutgoingFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutgoingFiles.swift; sourceTree = "<group>"; };
+		C20806DFCB8074F87E1EFAD1 /* warpinator-cpp */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "warpinator-cpp"; path = ..; sourceTree = SOURCE_ROOT; };
 		C7B34B26D8207E4564F85A95 /* SettingsForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsForm.swift; sourceTree = "<group>"; };
-		CE5553077D3FEBCD98BD82AD /* warp-core-apps */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "warp-core-apps"; path = ..; sourceTree = SOURCE_ROOT; };
 		DBBBAE098ED93C918DB92D85 /* ManualConnectSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualConnectSheet.swift; sourceTree = "<group>"; };
 		DD8E7E1346654A31E1994A25 /* PeerList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerList.swift; sourceTree = "<group>"; };
 		E1296BA7F9C162E8219B3EB1 /* AppSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettings.swift; sourceTree = "<group>"; };
@@ -80,6 +85,15 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		06795EA9BDD78B631AA90B2D /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				2C2F10A750CD44C764636186 /* Signing.xcconfig */,
+				B79566B8F23D74095AF2E3E4 /* SigningMac.xcconfig */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
 		6E94C498AFCB8094B02DEAD8 /* Products */ = {
 			isa = PBXGroup;
 			children = (
@@ -102,6 +116,7 @@
 		AF70CFB04E0F0D5F7C7FE42F = {
 			isa = PBXGroup;
 			children = (
+				06795EA9BDD78B631AA90B2D /* Config */,
 				DA79098F9CA9A38FE66F4F73 /* iOS */,
 				A7BA561E47A39B5893324BBB /* macOS */,
 				FC9B9AED6BD27AC00E7D112D /* Packages */,
@@ -132,6 +147,7 @@
 				E1296BA7F9C162E8219B3EB1 /* AppSettings.swift */,
 				E8CD65921EFA7C30D51A8114 /* Formatting.swift */,
 				F34A62006746B0B85BC02168 /* Keychain.swift */,
+				9DF0421AEFCF545DE965C17C /* Notifier.swift */,
 				BA9E7D519160A0C040062D81 /* OutgoingFiles.swift */,
 			);
 			path = Shared;
@@ -149,7 +165,7 @@
 		FC9B9AED6BD27AC00E7D112D /* Packages */ = {
 			isa = PBXGroup;
 			children = (
-				CE5553077D3FEBCD98BD82AD /* warp-core-apps */,
+				C20806DFCB8074F87E1EFAD1 /* warpinator-cpp */,
 			);
 			name = Packages;
 			sourceTree = "<group>";
@@ -205,11 +221,9 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					78663BD41CF51E8D4A04CCE2 = {
-						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 					FD93FF4D5D07EF8E5D770700 = {
-						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -247,6 +261,7 @@
 				88B58AA85E34352DF3549F65 /* Formatting.swift in Sources */,
 				FB552CCF6F8A458BB55D0EF1 /* Keychain.swift in Sources */,
 				7EEEC42387802FC583BA9E88 /* ManualConnectSheet.swift in Sources */,
+				39145DD4CE5F2C8E121233A0 /* Notifier.swift in Sources */,
 				E0BB8C2E818DF30A97B90A06 /* OutgoingFiles.swift in Sources */,
 				254C432A94652330D59CD1CF /* PeerDetail.swift in Sources */,
 				1F473E6F68E9F44F1D349213 /* PeerList.swift in Sources */,
@@ -267,6 +282,7 @@
 				0ED030E1506F091FAA5570D9 /* Formatting.swift in Sources */,
 				A010D158A25733ECF1E378A2 /* Keychain.swift in Sources */,
 				88E070717D0F2E6DBDE11805 /* ManualConnectSheet.swift in Sources */,
+				460F7F9173BDC545E0224902 /* Notifier.swift in Sources */,
 				F31E1512F235DDF18F46C8D2 /* OutgoingFiles.swift in Sources */,
 				136297DFDF2D87FCB22E6CD4 /* PeerDetail.swift in Sources */,
 				1F582B435C005F936B1DC9F9 /* PeerList.swift in Sources */,
@@ -283,10 +299,10 @@
 /* Begin XCBuildConfiguration section */
 		3F9D9F017107BAD5084CCDC4 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = B79566B8F23D74095AF2E3E4 /* SigningMac.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = macOS/WarpCoreMac.entitlements;
-				CODE_SIGN_IDENTITY = "-";
 				COMBINE_HIDPI_IMAGES = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = macOS/Info.plist;
@@ -302,10 +318,10 @@
 		};
 		88D508C79B82B9BF2336542F /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = B79566B8F23D74095AF2E3E4 /* SigningMac.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = macOS/WarpCoreMac.entitlements;
-				CODE_SIGN_IDENTITY = "-";
 				COMBINE_HIDPI_IMAGES = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = macOS/Info.plist;
@@ -321,6 +337,7 @@
 		};
 		8B3899F98A3548F7058BDCD6 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 2C2F10A750CD44C764636186 /* Signing.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "Apple Development";
@@ -376,7 +393,6 @@
 				CURRENT_PROJECT_VERSION = 1;
 				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = dwarf;
-				DEVELOPMENT_TEAM = "";
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -410,6 +426,7 @@
 		};
 		9DACF7C21C58411B9BC1EA38 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 2C2F10A750CD44C764636186 /* Signing.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "Apple Development";
@@ -465,7 +482,6 @@
 				CURRENT_PROJECT_VERSION = 1;
 				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
-				DEVELOPMENT_TEAM = "";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;

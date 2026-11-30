@@ -37,6 +37,16 @@ struct RootView: View {
         } message: { alert in
             Text(alert.message)
         }
+        // A tapped notification opens a device: nothing may cover its page.
+        .onChange(of: model.revealRequest) {
+            showingConnect = false
+            #if os(iOS)
+            showingSettings = false
+            #endif
+        }
+        #if os(macOS)
+        .background(WindowReporter { model.mainWindow = $0 })
+        #endif
     }
 
     @ViewBuilder private var detail: some View {
@@ -62,3 +72,28 @@ struct RootView: View {
         }
     }
 }
+
+#if os(macOS)
+/// Hands the window that hosts it to `report`, once it is in one. The model needs the device
+/// window itself to tell whether it is visible (minimised, covered, closed).
+struct WindowReporter: NSViewRepresentable {
+    let report: @MainActor (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> ReportingView {
+        let view = ReportingView()
+        view.report = report
+        return view
+    }
+
+    func updateNSView(_ view: ReportingView, context: Context) {}
+
+    final class ReportingView: NSView {
+        var report: (@MainActor (NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            report?(window)
+        }
+    }
+}
+#endif

@@ -4,27 +4,49 @@
 // Not affiliated with Linux Mint or the Warpinator developers.
 
 import SwiftUI
+import UIKit
+import UserNotifications
 import WarpCore
 
 @main
 struct WarpCoreiOSApp: App {
-    @State private var model = AppModel()
+    @UIApplicationDelegateAdaptor(IOSAppDelegate.self) private var delegate
     /// Read at the App level, this is the phase across all scenes.
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             RootView()
-                .environment(model)
-                .task { model.start() }
+                .environment(delegate.model)
+                .task { delegate.model.start() }
         }
         .onChange(of: scenePhase) { _, phase in
+            let model = delegate.model
+            model.setAppActive(phase == .active)
             switch phase {
-            case .background: model.enterBackground()   // session.suspend()
-            case .active: model.enterForeground()       // session.resume()
+            case .background: model.enterBackground()   // grace period, then session.suspend()
+            case .active: model.enterForeground()       // session.resume() if it was suspended
             default: break
             }
         }
+    }
+}
+
+/// Owns the model, so that it exists before any scene does: the system can launch the app in the
+/// background to deliver a notification answer, and the delegate must be in place before launch
+/// finishes.
+@MainActor
+final class IOSAppDelegate: NSObject, UIApplicationDelegate {
+    let model = AppModel()
+    private let notificationResponder = NotificationResponder()
+
+    func application(_ application: UIApplication,
+                     willFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        NotificationResponder.model = model
+        UNUserNotificationCenter.current().delegate = notificationResponder
+        Notifier.registerCategories()
+        Notifier.removeStaleOffers()
+        return true
     }
 }
 

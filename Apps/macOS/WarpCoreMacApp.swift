@@ -5,6 +5,7 @@
 
 import AppKit
 import SwiftUI
+import UserNotifications
 import WarpCore
 
 @main
@@ -24,8 +25,11 @@ struct WarpCoreMacApp: App {
                 .environment(delegate.model)
         }
 
-        MenuBarExtra("Warp Core (dev)", systemImage: "arrow.left.arrow.right.circle") {
+        MenuBarExtra {
             MenuBarContent()
+                .environment(delegate.model)
+        } label: {
+            MenuBarLabel()
                 .environment(delegate.model)
         }
     }
@@ -35,9 +39,31 @@ struct WarpCoreMacApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
+    private let notificationResponder = NotificationResponder()
     private var terminationReplied = false
 
+    /// The notification delegate must be in place before launch finishes: a notification answer
+    /// can be what launched the app.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NotificationResponder.model = model
+        UNUserNotificationCenter.current().delegate = notificationResponder
+        Notifier.registerCategories()
+        Notifier.removeStaleOffers()
+        let center = NotificationCenter.default
+        center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [model] _ in
+            MainActor.assumeIsolated { model.setAppActive(true) }
+        }
+        center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [model] _ in
+            MainActor.assumeIsolated { model.setAppActive(false) }
+        }
+        // Minimised, restored, covered, uncovered, closed: whether the device page can be seen.
+        center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main) { [model] _ in
+            MainActor.assumeIsolated { model.mainWindowVisibilityChanged() }
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        model.setAppActive(NSApplication.shared.isActive)
         model.start()
     }
 
@@ -85,6 +111,27 @@ struct MacSettingsView: View {
     }
 }
 
+/// The menu bar icon. It is always on screen, so it also hands the model a way to reopen the main
+/// window (for a tapped notification), which only a view's environment can provide.
+struct MenuBarLabel: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        // A Label, not a bare Image: VoiceOver reads the status item's name from it.
+        Label("Warp Core (dev)",
+              systemImage: model.needsAttention ? "arrow.left.arrow.right.circle.fill" : "arrow.left.arrow.right.circle")
+            .accessibilityValue(model.needsAttention ? "Something is waiting for you" : "")
+            .onAppear {
+                let openWindow = openWindow
+                model.showMainWindow = {
+                    openWindow(id: "main")
+                    NSApplication.shared.activate()
+                }
+            }
+    }
+}
+
 struct MenuBarContent: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
@@ -93,6 +140,11 @@ struct MenuBarContent: View {
         Text(statusLine)
         if model.pendingOfferCount > 0 {
             Button(model.pendingOfferCount == 1 ? "1 transfer is waiting for you" : "\(model.pendingOfferCount) transfers are waiting for you") {
+                showWindow()
+            }
+        }
+        if model.unseenReceivedCount > 0 {
+            Button(model.unseenReceivedCount == 1 ? "1 new transfer received" : "\(model.unseenReceivedCount) new transfers received") {
                 showWindow()
             }
         }
