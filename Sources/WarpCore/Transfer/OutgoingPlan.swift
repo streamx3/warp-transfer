@@ -56,7 +56,7 @@ struct OutgoingPlan: Sendable {
         var items: [OutgoingItem] = []
         var topLevel: [String] = []
         for url in urls {
-            let name = url.standardizedFileURL.lastPathComponent
+            let name = wireName(url.standardizedFileURL.lastPathComponent)
             topLevel.append(name)
             var st = stat()
             guard stat(url.path, &st) == 0 else {
@@ -88,6 +88,21 @@ struct OutgoingPlan: Sendable {
     /// Desktop metadata that is never meant to travel with a folder.
     static let skippedInDirectories: Set<String> = [".DS_Store"]
 
+    /// The spelling a name takes on the wire: precomposed Unicode (NFC).
+    ///
+    /// Foundation hands us decomposed (NFD) names whatever the disk holds: `URL(fileURLWithPath:)`,
+    /// `appendingPathComponent`, `standardizedFileURL` and bookmark resolution all decompose,
+    /// while `contentsOfDirectory(atPath:)` and `readlink` return the stored bytes, which may be
+    /// either form. Linux peers send NFC and treat names as raw bytes: upstream checks each chunk
+    /// path with a plain string prefix test and creates it byte for byte, so an NFD "Ölçü.txt"
+    /// lands as a second, look-alike name. Every name and link target we send goes through here,
+    /// component by component, so the offer's names and each path's first component stay
+    /// identical byte for byte. Only what goes on the wire changes; disk access still starts
+    /// from the names as found.
+    static func wireName(_ name: String) -> String {
+        name.precomposedStringWithCanonicalMapping
+    }
+
     private static func walk(directory: URL, relative: String, into items: inout [OutgoingItem]) throws(BuildError) {
         let names: [String]
         do {
@@ -99,7 +114,7 @@ struct OutgoingPlan: Sendable {
             let url = directory.appendingPathComponent(child)
             var st = stat()
             guard lstat(url.path, &st) == 0 else { throw .unreadable(url.path, errno) }
-            let rel = relative + "/" + child
+            let rel = relative + "/" + wireName(child)
             switch st.st_mode & S_IFMT {
             case S_IFDIR:
                 items.append(item(rel, .directory, url, st, link: ""))
@@ -107,8 +122,10 @@ struct OutgoingPlan: Sendable {
             case S_IFREG:
                 items.append(item(rel, .file, url, st, link: ""))
             case S_IFLNK:
+                // Same spelling as the names, so a relative link still finds its sibling on a
+                // receiver whose file system tells the two forms apart.
                 let target = (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) ?? ""
-                items.append(item(rel, .symlink, url, st, link: target))
+                items.append(item(rel, .symlink, url, st, link: wireName(target)))
             default:
                 continue
             }

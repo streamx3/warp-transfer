@@ -15,6 +15,35 @@ struct Warp: AsyncParsableCommand {
         discussion: "Third-party implementation; not affiliated with Linux Mint or the Warpinator developers.",
         subcommands: [Run.self, Send.self, Text.self, Peers.self, Cert.self, Identity.self],
         defaultSubcommand: Run.self)
+
+    /// ArgumentParser's own `main()`, except for how an error a command throws is printed.
+    /// ArgumentParser prints those on stderr as they are, and they can carry a peer's text: a
+    /// gRPC status message from the unauthenticated registration server `cert` asks, or from
+    /// the peer `text` sends to. So they go through `TerminalText`, like every other line this
+    /// tool prints. Mistakes in the command line itself are the user's own text and print as
+    /// ArgumentParser formats them, help included.
+    static func main() async {
+        let command: any ParsableCommand
+        do {
+            command = try parseAsRoot()
+        } catch {
+            exit(withError: error)
+        }
+        do {
+            if var asyncCommand = command as? any AsyncParsableCommand {
+                try await asyncCommand.run()
+            } else {
+                var syncCommand = command
+                try syncCommand.run()
+            }
+        } catch {
+            let message = fullMessage(for: error)
+            if !message.isEmpty {
+                FileHandle.standardError.write(Data((TerminalText.sanitized(message) + "\n").utf8))
+            }
+            Foundation.exit(exitCode(for: error).rawValue)
+        }
+    }
 }
 
 struct Common: ParsableArguments {
@@ -100,25 +129,32 @@ func bytes(_ n: UInt64) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(clamping: n), countStyle: .file)
 }
 
+/// Prints one line. Every line this tool prints goes through here or through
+/// `TerminalText.sanitized` field by field: names, paths, messages, addresses and error texts
+/// come from peers, and their control characters must not reach the terminal.
+func say(_ line: String) {
+    print(TerminalText.sanitized(line))
+}
+
 /// Prints the events that matter on a terminal.
 func printEvent(_ e: WarpEvent, verbose: Bool) {
     switch e {
-    case .status(let s): print("[\(stamp())] service: \(s)")
-    case .peer(let p): print("[\(stamp())] \(p.title) [\(p.address ?? "?")]: \(describe(p.state))")
-    case .peerRemoved(let id): print("[\(stamp())] gone: \(id)")
+    case .status(let s): say("[\(stamp())] service: \(s)")
+    case .peer(let p): say("[\(stamp())] \(p.title) [\(p.address ?? "?")]: \(describe(p.state))")
+    case .peerRemoved(let id): say("[\(stamp())] gone: \(id)")
     case .transfer(let t):
         let arrow = t.direction == .outgoing ? "→" : "←"
         if t.state == .transferring {
             if verbose {
-                print("[\(stamp())] \(arrow) \(t.title): \(bytes(t.bytesTransferred)) / \(bytes(t.totalBytes))")
+                say("[\(stamp())] \(arrow) \(t.title): \(bytes(t.bytesTransferred)) / \(bytes(t.totalBytes))")
             }
         } else {
-            print("[\(stamp())] \(arrow) \(t.title) (\(t.peerName)): \(describe(t.state))")
-            for u in t.savedItems { print("    saved \(u.path)") }
+            say("[\(stamp())] \(arrow) \(t.title) (\(t.peerName)): \(describe(t.state))")
+            for u in t.savedItems { say("    saved \(u.path)") }
         }
     case .transferRemoved: break
-    case .text(let n): print("[\(stamp())] \(n.direction == .incoming ? "message from" : "message to") \(n.peer): \(n.text)")
-    case .log(let l): if verbose { print("[\(stamp())] · \(l)") }
+    case .text(let n): say("[\(stamp())] \(n.direction == .incoming ? "message from" : "message to") \(n.peer): \(n.text)")
+    case .log(let l): if verbose { say("[\(stamp())] · \(l)") }
     }
     fflush(stdout)
 }
@@ -138,13 +174,13 @@ extension Warp {
 
         func run() async throws {
             let session = common.makeSession(autoAccept: accept, overwrite: overwrite)
-            print("warp \(session.connectID): third-party, Warpinator-compatible. Ctrl-C to quit.")
+            say("warp \(session.connectID): third-party, Warpinator-compatible. Ctrl-C to quit.")
             if common.resolvedCode == GroupKey.insecureDefaultCode {
-                print("warning: default group code in use; anyone on the network can talk to this device.")
+                say("warning: default group code in use; anyone on the network can talk to this device.")
             }
             await session.start()
             for target in common.connect {
-                do { try await session.connect(toAddress: target) } catch { print("connect \(target): \(error.localizedDescription)") }
+                do { try await session.connect(toAddress: target) } catch { say("connect \(target): \(error.localizedDescription)") }
             }
             for await e in session.events { printEvent(e, verbose: common.verbose) }
         }
@@ -170,7 +206,7 @@ extension Warp {
             await session.start()
             let hostPart = to.hasPrefix("[") ? to : String(to.split(separator: ":").first ?? "")
             if IPAddress(hostPart) != nil {
-                do { try await session.connect(toAddress: to) } catch { print("connect \(to): \(error.localizedDescription)") }
+                do { try await session.connect(toAddress: to) } catch { say("connect \(to): \(error.localizedDescription)") }
             }
             for target in common.connect { try? await session.connect(toAddress: target) }
 
@@ -184,7 +220,7 @@ extension Warp {
                 target = await session.peers().first { matches($0) && $0.state == .online }
                 if target == nil {
                     if Date() > deadline {
-                        print("no online device matching \"\(to)\"")
+                        say("no online device matching \"\(to)\"")
                         throw ExitCode(3)
                     }
                     try await Task.sleep(for: .milliseconds(250))
@@ -194,7 +230,7 @@ extension Warp {
             do {
                 id = try await session.send(urls, to: target!.id)
             } catch {
-                print("send failed: \(error.localizedDescription)")
+                say("send failed: \(error.localizedDescription)")
                 throw ExitCode(2)
             }
             while true {
@@ -252,7 +288,7 @@ extension Warp {
                     $0.state == .online && ($0.id.rawValue.lowercased() == needle || $0.title.lowercased().contains(needle)
                         || $0.hostname.lowercased().contains(needle) || $0.address == hostPart)
                 }) {
-                    if !p.acceptsText { print("note: \(p.title) does not advertise text messages") }
+                    if !p.acceptsText { say("note: \(p.title) does not advertise text messages") }
                     try await session.sendText(message, to: p.id)
                     try await Task.sleep(for: .milliseconds(300))
                     await session.stop()
@@ -260,7 +296,7 @@ extension Warp {
                 }
                 try await Task.sleep(for: .milliseconds(250))
             }
-            print("no online device matching \"\(to)\"")
+            say("no online device matching \"\(to)\"")
             throw ExitCode(3)
         }
     }
@@ -281,9 +317,11 @@ extension Warp {
             try await Task.sleep(for: .seconds(wait))
             let list = await session.peers()
             printer.cancel()
-            if list.isEmpty { print("No devices found.") }
+            if list.isEmpty { say("No devices found.") }
             for p in list {
-                print("\(p.title)\t\(p.hostname)\t\(p.address ?? "?")\tapi \(p.apiVersion)\t\(describe(p.state))\t\(p.id)")
+                // Fields sanitized one by one, so the tabs between them survive.
+                let fields = [p.title, p.hostname, p.address ?? "?", "api \(p.apiVersion)", describe(p.state), "\(p.id)"]
+                print(fields.map(TerminalText.sanitized).joined(separator: "\t"))
             }
             await session.stop()
         }
@@ -303,12 +341,13 @@ extension Warp {
         func run() async throws {
             do {
                 let c = try await WarpProbe.certificate(at: address, authPort: common.authPort, groupCode: common.resolvedCode)
-                print("subject:   \(c.subject)")
-                print("addresses: \(c.addresses.joined(separator: ", "))\(c.sanIsCritical ? "  (critical)" : "")")
-                print("valid:     \(c.notBefore) – \(c.notAfter)")
-                if pem { print(c.pem, terminator: "") }
+                say("subject:   \(c.subject)")
+                say("addresses: \(c.addresses.joined(separator: ", "))\(c.sanIsCritical ? "  (critical)" : "")")
+                say("valid:     \(c.notBefore) – \(c.notAfter)")
+                // The PEM is the device's own text: line by line, so only its line breaks survive.
+                if pem { for line in c.pem.split(whereSeparator: \.isNewline) { say(String(line)) } }
             } catch WarpError.wrongGroupCode {
-                print("The certificate did not open: the device uses a different group code.")
+                say("The certificate did not open: the device uses a different group code.")
                 throw ExitCode(4)
             }
         }
@@ -324,10 +363,10 @@ extension Warp {
                 store.saveConnectID(fresh)
                 return fresh
             }()
-            print("identifier: \(id)")
-            print("host name:  \(HostName.current())")
+            say("identifier: \(id)")
+            say("host name:  \(HostName.current())")
             for a in NetworkInterfaces.usableAddresses() {
-                print("address:    \(a.address)/\(a.prefixLength) on \(a.interface)")
+                say("address:    \(a.address)/\(a.prefixLength) on \(a.interface)")
             }
         }
     }

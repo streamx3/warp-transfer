@@ -33,8 +33,9 @@ public struct PeerSnapshot: Sendable, Hashable, Identifiable {
     /// Added by address rather than found by discovery.
     public var isManual: Bool
 
-    /// Best label for UI.
-    public var title: String { displayName.isEmpty ? hostname : displayName }
+    /// Best label for UI. Both names are chosen by the peer, so controls and bidi overrides are
+    /// shown as visible escapes: a name must not reorder or break the text around it.
+    public var title: String { TerminalText.sanitized(displayName.isEmpty ? hostname : displayName) }
 
     public init(id: ConnectID, hostname: String, displayName: String = "", userName: String = "",
                 address: String? = nil, apiVersion: String = "2", state: PeerState = .online,

@@ -46,6 +46,8 @@ final class ClientHandle<Transport: ClientTransport>: Sendable {
 final class PeerLink: Sendable {
     let address: IPAddress
     let port: UInt16
+    /// The certificate this channel trusts: the peer's own, which no other running instance has.
+    let certificatePEM: String
     let handle: ClientHandle<PosixClient>
     let warp: WireWarp.Client<PosixClient>
 
@@ -69,6 +71,7 @@ final class PeerLink: Sendable {
         )
         self.address = address
         self.port = port
+        self.certificatePEM = certificatePEM
         handle = ClientHandle(transport: transport)
         warp = WireWarp.Client(wrapping: handle.client)
     }

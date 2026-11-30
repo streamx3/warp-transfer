@@ -49,8 +49,7 @@ struct WarpService: WireWarp.SimpleServiceProtocol {
     }
 
     func sendTextMessage(request: WireNote, context: ServerContext) async throws -> WireNothing {
-        guard await session.isKnownPeer(request.ident) else { throw RPCError(code: .notFound, message: "unknown sender") }
-        await session.textReceived(request)
+        try await session.textReceived(request)
         return WireNothing()
     }
 

@@ -365,16 +365,21 @@ public final class DNSSDDiscovery: @unchecked Sendable {
         while i < bytes.count {
             let length = Int(bytes[i]); i += 1
             let end = min(bytes.count, i + length)
-            let entry = String(decoding: bytes[i..<end], as: UTF8.self)
+            let entry = bytes[i..<end]
             i = end
             guard !entry.isEmpty else { continue }
-            if let eq = entry.firstIndex(of: "=") {
-                let key = String(entry[..<eq])
-                // RFC 6763 §6.4: only the first occurrence of a key counts.
-                if result[key] == nil { result[key] = String(entry[entry.index(after: eq)...]) }
-            } else if result[entry] == nil {
-                result[entry] = ""
+            // The key ends at the first "=" byte (RFC 6763 §6.4), looked for in the bytes: as a
+            // Character, an "=" followed by a combining mark is not "=".
+            let key: String, value: String
+            if let eq = entry.firstIndex(of: UInt8(ascii: "=")) {
+                key = String(decoding: entry[..<eq], as: UTF8.self)
+                value = String(decoding: entry[(eq + 1)...], as: UTF8.self)
+            } else {
+                key = String(decoding: entry, as: UTF8.self)
+                value = ""
             }
+            // RFC 6763 §6.4: only the first occurrence of a key counts.
+            if result[key] == nil { result[key] = value }
         }
         return result
     }

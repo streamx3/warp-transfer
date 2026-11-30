@@ -39,6 +39,15 @@ public actor WarpSession {
     var transferTable: [TransferID: TransferRecord] = [:]
     var notes: [TextNote] = []
     var lastOpKey: UInt64 = 0
+    /// The last generation handed to a peer's connection attempt (`nextGeneration`).
+    var lastGeneration = 0
+    /// Measures the space left for the download folder (`FreeSpace.available`). Tests replace it
+    /// to pin what the volume reports.
+    var freeSpace: @Sendable (URL) -> UInt64? = { FreeSpace.available(at: $0) }
+    /// Awaited by every receive job just before the writer's `finish()`, which no stop can
+    /// interrupt and whose length a peer can stretch (with many links, say). Does nothing; tests
+    /// replace it to hold a job there.
+    var beforeFinish: @Sendable () async -> Void = {}
 
     public init(configuration: WarpConfiguration, store: WarpStateStore = DefaultsStateStore()) {
         var sink: AsyncStream<WarpEvent>.Continuation!
@@ -91,8 +100,9 @@ public actor WarpSession {
         pathMonitor?.cancel(); pathMonitor = nil
         pathDebounce?.cancel(); pathDebounce = nil
         stopDiscovery()
-        for id in peerTable.keys { dropConnection(id, reason: nil) }
+        // Before the channels go, which would fail waiting offers as "Connection lost".
         failActiveTransfers(reason: "Stopped")
+        for id in peerTable.keys { dropConnection(id, reason: nil) }
         await stopServers()
         identity = nil
         setStatus(.stopped)
@@ -140,8 +150,9 @@ public actor WarpSession {
 
     public func textNotes() -> [TextNote] { notes }
 
-    /// True while anything is being offered or transferred (e.g. to ask iOS for background time).
-    public func hasActiveTransfers() -> Bool { transferTable.values.contains { $0.snapshot.state.isActive } }
+    /// True while anything is being offered or transferred (e.g. to ask iOS for background time),
+    /// including a stopped transfer whose last steps are still running (`TransferRecord.task`).
+    public func hasActiveTransfers() -> Bool { transferTable.values.contains { $0.isBusy } }
 
     func setStatus(_ s: ServiceStatus) {
         status = s

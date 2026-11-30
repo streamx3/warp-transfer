@@ -14,6 +14,17 @@ final class PeerRecord {
     var connectTask: Task<Void, Never>?
     var generation = 0
     var nudged = false
+    /// When the record was made; the oldest unconnected ones go first (`forgetUnconnectedPeers`).
+    let added = ContinuousClock.now
+    /// The peer has been online: its certificate opened with our group code and it passed the
+    /// duplex check (`peerOnline`). Such a record is never forgotten to make room.
+    var wasOnline = false
+    /// The user added this peer by address (`connect(toAddress:)`), which `isManual` does not
+    /// tell apart from a registration anyone can send. Never forgotten to make room either.
+    var userAdded = false
+    /// The latest DNS-SD record seen while the peer was online, applied at the next dial
+    /// (`discovered`, `dialTarget`).
+    var announced: DiscoveredService?
 
     init(id: ConnectID, hostname: String, address: IPAddress?, port: UInt16, authPort: UInt16,
          apiVersion: String, manual: Bool) {
@@ -52,6 +63,17 @@ struct DuplexTimeout: Error, LocalizedError {
     var errorDescription: String? { "the device did not connect back" }
 }
 
+/// The certificate a connection opened is the one another peer record is connected with.
+struct SameDeviceError: Error, LocalizedError {
+    let other: ConnectID
+    var errorDescription: String? { "the same device is already connected as \(other)" }
+}
+
+/// The certificate a connection opened is our own: the name leads back to this device.
+struct ThisDeviceError: Error, LocalizedError {
+    var errorDescription: String? { "the address leads back to this device" }
+}
+
 extension WarpSession {
     // MARK: Discovery input
 
@@ -59,14 +81,20 @@ extension WarpSession {
         guard service.ident != connectID else { return }
         guard service.isUsable, let address = service.preferredAddress, let hostname = service.hostname else { return }
         if let record = peerTable[service.ident] {
+            if record.snapshot.state == .online {
+                // DNS-SD is unauthenticated: anyone on the link can answer for this peer's
+                // instance name. A live connection is pinned to the certificate our group code
+                // opened, so a record must not tear it down or rewrite the peer (a registration
+                // is held to the same rule, `manualRegistration`). It is kept for the next dial,
+                // which comes only once this connection has failed: if the peer really moved,
+                // that is where to look. Deployed peers likewise keep an online peer's
+                // connection as it is.
+                record.announced = service
+                return
+            }
+            record.announced = nil
             let moved = record.address != address || record.port != service.port || record.authPort != service.authPort
-            record.address = address
-            record.port = service.port
-            record.authPort = service.authPort
-            record.snapshot.hostname = hostname
-            record.snapshot.address = address.description
-            record.snapshot.apiVersion = service.apiVersion
-            record.snapshot.isManual = false
+            apply(service, to: record)
             switch record.snapshot.state {
             case .offline, .unreachable, .wrongGroupCode:
                 restartConnection(service.ident)
@@ -79,10 +107,24 @@ extension WarpSession {
             peerTable[service.ident] = record
             log("Found \(hostname) (\(service.ident)) at \(address):\(service.port), api \(service.apiVersion)")
             restartConnection(service.ident)
+            forgetUnconnectedPeers()
         }
     }
 
+    /// Takes the address, ports and names a usable record gives.
+    private func apply(_ service: DiscoveredService, to record: PeerRecord) {
+        guard let address = service.preferredAddress, let hostname = service.hostname else { return }
+        record.address = address
+        record.port = service.port
+        record.authPort = service.authPort
+        record.snapshot.hostname = hostname
+        record.snapshot.address = address.description
+        record.snapshot.apiVersion = service.apiVersion
+        record.snapshot.isManual = false
+    }
+
     func lostFromDiscovery(_ ident: ConnectID) {
+        peerTable[ident]?.announced = nil
         guard let record = peerTable[ident], !record.snapshot.isManual else { return }
         // A live channel outranks a DNS-SD goodbye (peers withdraw and re-announce on restart);
         // the connection monitor notices a real departure. Only stop chasing unconnected peers.
@@ -96,9 +138,8 @@ extension WarpSession {
     func restartConnection(_ id: ConnectID) {
         guard let record = peerTable[id] else { return }
         record.connectTask?.cancel()
-        record.link?.close()
-        record.link = nil
-        record.generation += 1
+        closeLink(record)
+        record.generation = nextGeneration()
         record.nudged = false
         guard case .running = status else { return }
         let generation = record.generation
@@ -113,9 +154,8 @@ extension WarpSession {
         guard let record = peerTable[id] else { return }
         record.connectTask?.cancel()
         record.connectTask = nil
-        record.link?.close()
-        record.link = nil
-        record.generation += 1
+        closeLink(record)
+        record.generation = nextGeneration()
         if let reason {
             record.snapshot.state = reason
             emitPeer(record)
@@ -139,13 +179,27 @@ extension WarpSession {
         return discovery.current(id) == nil
     }
 
+    /// A generation no connection attempt of any record has had. Records are forgotten and made
+    /// again under the same ident (`forgetUnconnectedPeers`), and an attempt of the old record
+    /// that is still winding down must not pass for one of the new record's.
+    private func nextGeneration() -> Int {
+        lastGeneration += 1
+        return lastGeneration
+    }
+
     private func isCurrent(_ id: ConnectID, _ generation: Int) -> PeerRecord? {
         guard let r = peerTable[id], r.generation == generation else { return nil }
         return r
     }
 
     func dialTarget(_ id: ConnectID, _ generation: Int) -> DialTarget? {
-        guard let r = isCurrent(id, generation), let address = r.address else { return nil }
+        guard let r = isCurrent(id, generation) else { return nil }
+        if let service = r.announced {
+            // Seen while the peer was online (`discovered`). That connection is gone now.
+            r.announced = nil
+            apply(service, to: r)
+        }
+        guard let address = r.address else { return nil }
         return DialTarget(address: address, port: r.port, authPort: r.authPort,
                           apiVersion: r.snapshot.apiVersion, hostname: r.snapshot.hostname)
     }
@@ -158,25 +212,67 @@ extension WarpSession {
         if wasOnline && state != .online { failWaitingTransfers(with: id) }
     }
 
-    func installLink(_ id: ConnectID, _ generation: Int, _ link: PeerLink) -> Bool {
+    /// False when this connection attempt is no longer current. Throws `SameDeviceError` when
+    /// another record is connected with the same certificate.
+    ///
+    /// An instance name is only a claim: DNS-SD is unauthenticated, so a host without the group
+    /// code can announce any number of names whose records lead to a real member. Each fetched
+    /// that member's certificate, which opens with our group code, and the member answered the
+    /// duplex check (it has a channel to us), so every name came online, each with its own
+    /// allowance of offers (`maxOffersPerPeer`), which the same host could then fill over a TLS
+    /// connection of its own, since the port asks for no client certificate. But every running
+    /// instance makes a certificate of its own (deployed peers and this core make a new one at
+    /// every start), so a certificate another record is connected with means this name is
+    /// another one for that device: it stays unconnected, and keeps retrying, in case the other
+    /// connection goes. Checked and installed in one step, so two names cannot both pass.
+    ///
+    /// Our own certificate is refused the same way (`ThisDeviceError`). A name whose record
+    /// leads back to us (a registration or DNS-SD record giving our own address and ports, or
+    /// relays to them) fetched our own certificate, which opens with our own group code, and
+    /// sat in awaitingDuplex, which is enough to leave notes and offers: so a host without the
+    /// group code, with no member anywhere, could leave them under any device name it liked.
+    func installLink(_ id: ConnectID, _ generation: Int, _ link: PeerLink) throws -> Bool {
         guard let r = isCurrent(id, generation) else { return false }
+        if isOwnCertificate(link.certificatePEM) { throw ThisDeviceError() }
+        if let other = peerTable.values.first(where: { $0 !== r && $0.link?.certificatePEM == link.certificatePEM }) {
+            throw SameDeviceError(other: other.snapshot.id)
+        }
         r.link?.close()
         r.link = link
         return true
     }
 
+    func isOwnCertificate(_ pem: String) -> Bool { pem == identity?.certificatePEM }
+
     func clearLink(_ id: ConnectID, _ generation: Int) {
         guard let r = isCurrent(id, generation) else { return }
-        r.link?.close()
+        closeLink(r)
+    }
+
+    /// Closes `r`'s channel, if it has one. Offers are taken only over a channel (`hasChannel`),
+    /// and when a channel that never came online goes, the offers still waiting go with it:
+    /// otherwise offers left while a name sat in awaitingDuplex waited for ever, and a host
+    /// could leave a fresh batch under each name it made.
+    ///
+    /// An online peer's offers are not failed here. When its connection is lost `setPeerState`
+    /// fails them; when the user asks to reconnect it (`restartConnection`, which closes the
+    /// channel while the record still reads online) they are kept, as they were before: both
+    /// sides still show them waiting, and an accept on either side must still work. Failing
+    /// them made an upstream receiver's later accept fail with "no such pending transfer".
+    private func closeLink(_ r: PeerRecord) {
+        guard let link = r.link else { return }
+        link.close()
         r.link = nil
+        if r.snapshot.state != .online { failWaitingTransfers(with: r.snapshot.id) }
     }
 
     func peerOnline(_ id: ConnectID, _ generation: Int, _ info: WirePeerInfo) {
         guard let r = isCurrent(id, generation) else { return }
-        r.snapshot.displayName = info.displayName
-        r.snapshot.userName = info.accountName
+        r.snapshot.displayName = Self.bounded(info.displayName)
+        r.snapshot.userName = Self.bounded(info.accountName)
         r.snapshot.acceptsText = info.capabilities & 1 != 0
         r.snapshot.state = .online
+        r.wasOnline = true
         log("Connected to \(r.snapshot.title) (\(id))")
         emitPeer(r)
     }
@@ -218,7 +314,8 @@ extension WarpSession {
                 let pem = try await fetchCertificate(target)
                 let l = try PeerLink(address: target.address, port: target.port, certificatePEM: pem)
                 link = l
-                guard await installLink(id, generation, l) else { l.close(); return }
+                guard try await installLink(id, generation, l) else { l.close(); return }
+                try await proveChannel(l)
                 await setPeerState(id, generation, .awaitingDuplex)
                 try await awaitDuplex(l, id: id, generation: generation, target: target)
                 let info = try await l.warp.getRemoteMachineInfo(await caller(), options: .timeout(.seconds(10)))
@@ -232,6 +329,13 @@ extension WarpSession {
                 await clearLink(id, generation)
                 await setPeerState(id, generation, .wrongGroupCode)
                 await log("\(target.hostname) uses a different group code.")
+                return
+            } catch let error as ThisDeviceError {
+                // Not a peer at all: no point in trying again. A new record for the name (a
+                // registration, or DNS-SD giving another address) starts over.
+                link?.close()
+                await setPeerState(id, generation, .unreachable(describe(error)))
+                await log("\(target.hostname) (\(id)) leads back to this device; not connecting to it.")
                 return
             } catch {
                 if Task.isCancelled { link?.close(); return }
@@ -276,6 +380,22 @@ extension WarpSession {
             throw e
         } catch {
             throw CertificateFetchError.noCertificate
+        }
+    }
+
+    /// Returns once `link` has completed its TLS handshake, which only the holder of the
+    /// certificate's key can do; deployed peers likewise wait for their channel to be ready
+    /// before they count as awaiting duplex. A link is made without connecting, and a name
+    /// counted as awaiting duplex at once, which is enough to leave notes and offers
+    /// (`hasChannel`): so a host without the group code that served a certificate box it had
+    /// seen on the plaintext registration port, of a member not connected to us, could leave
+    /// them for as long as our duplex check took to fail. Deployed peers answer Ping from
+    /// anyone; one that does not know it still answers.
+    nonisolated func proveChannel(_ link: PeerLink) async throws {
+        do {
+            _ = try await link.warp.ping(await caller(), options: .timeout(.seconds(5)))
+        } catch let e as RPCError where e.code == .unimplemented {
+            // It answered: the channel is up.
         }
     }
 
@@ -329,8 +449,11 @@ extension WarpSession {
 
     // MARK: Server-side peer questions
 
+    /// Whether we hold a channel to `ident`: a link to a certificate that opened with our group
+    /// code and is not our own (`installLink`).
     func hasChannel(to ident: String) -> Bool {
-        guard let r = peerTable[ConnectID(rawValue: ident)] else { return false }
+        guard let r = peerTable[ConnectID(rawValue: ident)], let link = r.link,
+              !isOwnCertificate(link.certificatePEM) else { return false }
         return r.snapshot.state == .awaitingDuplex || r.snapshot.state == .online
     }
 
@@ -355,9 +478,15 @@ extension WarpSession {
 
     func isKnownPeer(_ ident: String) -> Bool { peerTable[ConnectID(rawValue: ident)] != nil }
 
-    func textReceived(_ note: WireNote) {
+    /// SendTextMessage. Held to the rule offers are (`offerReceived`): only from a peer whose
+    /// certificate opened with our group code and that we hold a channel to. A record alone
+    /// proves nothing: RegisterService is plaintext and makes one for any ident it is told, and
+    /// the TLS port asks for no client certificate, so a host without the group code could
+    /// otherwise register an ident and leave notes under it without end.
+    func textReceived(_ note: WireNote) throws {
         let id = ConnectID(rawValue: note.ident)
-        guard let peer = peerTable[id] else { return }
+        guard let peer = peerTable[id] else { throw RPCError(code: .notFound, message: "unknown sender") }
+        guard hasChannel(to: note.ident) else { throw RPCError(code: .failedPrecondition, message: "not connected") }
         // The reference app sends whatever is in its message field, including nothing. A note
         // without text carries no information; acknowledge it (the caller replies OK) but do
         // not surface it.
@@ -366,7 +495,7 @@ extension WarpSession {
             return
         }
         let n = TextNote(id: UUID(), peer: id, direction: .incoming, text: note.text, date: Date())
-        notes.append(n)
+        keepNote(n)
         emit(.text(n))
     }
 
@@ -375,6 +504,14 @@ extension WarpSession {
         let id = ConnectID(rawValue: p.ident)
         let remoteIP = Self.parsePeerAddress(remote)
         guard !p.ident.isEmpty, id != connectID else { return ourPresence(towards: remoteIP) }
+        // Plaintext, from anyone: a record keeps its ident and hostname for as long as it lives,
+        // and 256 registrations with 3 MB hostnames held 730 MiB (`maxUnconnectedPeers` caps the
+        // records, not what each keeps). Deployed idents are DNS-SD instance names (one label,
+        // at most 63 bytes) and hostnames DNS names.
+        guard Self.isPlausiblePeerName(p.ident), Self.isPlausiblePeerName(p.hostname) else {
+            log("Ignored a registration with a \(p.ident.utf8.count)-byte ident and a \(p.hostname.utf8.count)-byte hostname")
+            return ourPresence(towards: remoteIP)
+        }
         // Dial back where the call actually came from; the claimed address is only a fallback.
         // Otherwise anyone could make us connect to an arbitrary host and port.
         let address = remoteIP ?? IPAddress(p.ip) ?? IPAddress(p.ipv6)
@@ -387,9 +524,11 @@ extension WarpSession {
         return ourPresence(towards: address)
     }
 
-    func upsertManual(id: ConnectID, hostname: String, address: IPAddress?, port: UInt16, authPort: UInt16, apiVersion: String) {
+    func upsertManual(id: ConnectID, hostname: String, address: IPAddress?, port: UInt16, authPort: UInt16,
+                      apiVersion: String, userAdded: Bool = false) {
         let port = port == 0 ? 42000 : port
         if let r = peerTable[id] {
+            if userAdded { r.userAdded = true }
             if r.snapshot.state == .online, r.address == address { return }
             r.address = address ?? r.address
             r.port = port
@@ -398,11 +537,61 @@ extension WarpSession {
             r.snapshot.address = r.address?.description
             r.snapshot.apiVersion = apiVersion
         } else {
-            peerTable[id] = PeerRecord(id: id, hostname: hostname, address: address, port: port, authPort: authPort,
-                                   apiVersion: apiVersion, manual: true)
+            let r = PeerRecord(id: id, hostname: hostname, address: address, port: port, authPort: authPort,
+                               apiVersion: apiVersion, manual: true)
+            r.userAdded = userAdded
+            peerTable[id] = r
             log("Registered \(hostname) (\(id)) at \(address?.description ?? "?") by address")
         }
         restartConnection(id)
+        forgetUnconnectedPeers()
+    }
+
+    /// Keeps at most `maxUnconnectedPeers` records that are unproven (not online, never online,
+    /// and not added by the user), forgetting the oldest first and stopping their connection
+    /// loops. RegisterService is plaintext and makes a record for any ident it is told, and a
+    /// manual record never vanishes, so each one's loop redialled for ever: 3,000 registrations
+    /// made 3,000 records and loops.
+    ///
+    /// A peer that has been online, or that the user added, is never forgotten here: such
+    /// records are few, and a flood's records, always the newest, once pushed out every one of
+    /// them that was not online at that moment: a phone asleep, a peer added by address on
+    /// another subnet, and after a restart of the service (a network or settings change, an
+    /// iOS resume) every peer, all reconnecting. An upstream peer added by address keeps
+    /// dialling its cached certificate and never registers again, so it was lost for good.
+    func forgetUnconnectedPeers() {
+        let unproven = peerTable.values.filter { $0.snapshot.state != .online && !$0.wasOnline && !$0.userAdded }
+        let excess = unproven.count - Self.maxUnconnectedPeers
+        guard excess > 0 else { return }
+        for r in unproven.sorted(by: { $0.added < $1.added }).prefix(excess) {
+            let id = r.snapshot.id
+            dropConnection(id, reason: nil)   // cancels its loop and closes its channel
+            peerTable[id] = nil
+            emit(.peerRemoved(id))
+            log("Forgot \(r.snapshot.hostname) (\(id)): too many devices that are not connected")
+        }
+    }
+
+    static let maxUnconnectedPeers = 256
+
+    /// The most an ident, hostname, display or account name a peer gives us may take, in UTF-8
+    /// bytes. Deployed idents are at most 63 (a DNS-SD instance name is one DNS label), and
+    /// hostnames DNS names (at most 253).
+    static let maxPeerNameBytes = 255
+
+    static func isPlausiblePeerName(_ s: String) -> Bool { s.utf8.count <= maxPeerNameBytes }
+
+    /// `s` cut to its first `maxPeerNameBytes` bytes, at a scalar boundary: names an online peer
+    /// tells us about itself (`peerOnline`), which a group member chooses freely.
+    static func bounded(_ s: String) -> String {
+        guard s.utf8.count > maxPeerNameBytes else { return s }
+        var kept = String.UnicodeScalarView(), bytes = 0
+        for scalar in s.unicodeScalars {
+            bytes += UTF8.width(scalar)
+            guard bytes <= maxPeerNameBytes else { break }
+            kept.append(scalar)
+        }
+        return String(kept)
     }
 
     /// Adds a peer by address, for networks where discovery does not reach.
@@ -422,10 +611,13 @@ extension WarpSession {
         guard !reply.ident.isEmpty, reply.ident != connectID.rawValue else {
             throw WarpError.registrationFailed("the device did not identify itself")
         }
+        guard Self.isPlausiblePeerName(reply.ident), Self.isPlausiblePeerName(reply.hostname) else {
+            throw WarpError.registrationFailed("the device gave an implausibly long name")
+        }
         let address = IPAddress(reply.ip) ?? IPAddress(reply.ipv6) ?? ip
         upsertManual(id: ConnectID(rawValue: reply.ident), hostname: reply.hostname, address: address,
                      port: UInt16(clamping: reply.port), authPort: reply.authPort == 0 ? port : UInt16(clamping: reply.authPort),
-                     apiVersion: String(reply.apiVersion == 0 ? 2 : reply.apiVersion))
+                     apiVersion: String(reply.apiVersion == 0 ? 2 : reply.apiVersion), userAdded: true)
     }
 
     static func parseManualAddress(_ text: String) -> (IPAddress, UInt16)? {
