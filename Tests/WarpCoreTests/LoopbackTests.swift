@@ -1438,6 +1438,228 @@ final class Gate: Sendable {
         await b.stop()
     }
 
+    // MARK: Send options
+
+    /// A reused key may not name a transfer this session still holds with that peer, in either
+    /// direction: the new record would replace it. The refused id stays listed, which tells the
+    /// caller to use that transfer (`retry` an outgoing one) rather than a new key. Another
+    /// peer's transfers are not in the way.
+    @Test func reusedKeyStillHeldIsRefused() async throws {
+        let (a, _, _) = try Self.makeSession("Alpha7")
+        let (b, _, bPort) = try Self.makeSession("Bravo7")
+        let (c, _, cPort) = try Self.makeSession("Charlie7")
+        try await Self.connectPair(a, b, bPort: bPort)
+        await c.start()
+        try await a.connect(toAddress: "127.0.0.1:\(cPort + 1)")
+        try await Self.until("C online") {
+            let x = await Self.state(a, of: c.connectID)
+            let y = await Self.state(c, of: a.connectID)
+            return x == .online && y == .online
+        }
+        let src = try Scratch()
+        try src.write("x.txt", Data("x".utf8))
+        let item = [src.url("x.txt")]
+        func held(_ s: WarpSession, with peer: ConnectID) async -> [TransferSnapshot] {
+            await s.transfers().filter { $0.id.peer == peer }
+        }
+
+        let sent = try await a.send(item, to: b.connectID)
+        let reuse = SendOptions(reuseKey: sent.key)
+        await #expect(throws: WarpError.keyNotReusable) { try await a.send(item, to: b.connectID, options: reuse) }
+        // Not once it has ended either, while it is still listed.
+        await a.cancel(sent)
+        await #expect(throws: WarpError.keyNotReusable) { try await a.send(item, to: b.connectID, options: reuse) }
+        #expect(await held(a, with: b.connectID).map(\.state) == [.cancelledBySender])
+        #expect(await held(b, with: a.connectID).count == 1)
+
+        // An incoming transfer from the peer is listed under the peer's key.
+        let incoming = try await b.send(item, to: a.connectID)
+        #expect(await a.transfers().contains { $0.id == TransferID(peer: b.connectID, key: incoming.key) })
+        await #expect(throws: WarpError.keyNotReusable) {
+            try await a.send(item, to: b.connectID, options: SendOptions(reuseKey: incoming.key))
+        }
+
+        // The same key towards another peer is free.
+        let other = try await a.send(item, to: c.connectID, options: reuse)
+        #expect(other == TransferID(peer: c.connectID, key: sent.key))
+        #expect(await c.transfers().first { $0.id == TransferID(peer: a.connectID, key: sent.key) }?.state
+                == .waitingForPermission)
+
+        await a.stop()
+        await b.stop()
+        await c.stop()
+    }
+
+    /// A run that has ended (the app was relaunched in the same boot) offers its items again
+    /// under the key it used. The receiver takes that as the old offer's retry: its row waits
+    /// again, and is the only one for the key. Upstream does the same with a matching key.
+    @Test(arguments: [false, true])
+    func reusedKeyRevivesTheReceiversRow(withdrawn: Bool) async throws {
+        let (a, _, _) = try Self.makeSession(withdrawn ? "Delta7" : "Echo7")
+        let (b, bDownloads, bPort) = try Self.makeSession(withdrawn ? "Foxtrot7" : "Golf7")
+        try await Self.connectPair(a, b, bPort: bPort)
+        let src = try Scratch()
+        try src.write("photo.jpg", Data("jpeg".utf8))
+        let item = [src.url("photo.jpg")]
+        let key = await a.nextOpKey()
+        let options = SendOptions(reuseKey: key)
+        let received = TransferID(peer: a.connectID, key: key)
+        func shown() async -> TransferSnapshot? { await b.transfers().first { $0.id == received } }
+
+        let first = try await a.send(item, to: b.connectID, options: options)
+        #expect(first == TransferID(peer: b.connectID, key: key))
+        #expect(await shown()?.state == .waitingForPermission)
+        if withdrawn {
+            await a.cancel(first)
+            try await Self.until("withdrawn at B") { await shown()?.state == .cancelledBySender }
+        } else {
+            await b.decline(received)
+            try await Self.until("declined at A") {
+                await a.transfers().first { $0.id == first }?.state == .cancelledByReceiver
+            }
+        }
+        // The run that sent it is gone, and its record with it.
+        await a.remove(first)
+
+        let again = try await a.send(item, to: b.connectID, options: options)
+        #expect(again == first)
+        #expect(await shown()?.state == .waitingForPermission)
+        #expect(await b.transfers().filter { $0.id.peer == a.connectID }.map(\.id) == [received])
+
+        await b.accept(received)
+        try await Self.until("finished on both sides") {
+            let x = await a.transfers().first { $0.id == again }?.state
+            let y = await shown()?.state
+            return x == .finished && y == .finished
+        }
+        #expect(try String(contentsOf: bDownloads.appendingPathComponent("photo.jpg"), encoding: .utf8) == "jpeg")
+
+        await a.stop()
+        await b.stop()
+    }
+
+    /// `compress: false` offers no zlib although the sender's configuration prefers it, keeps it
+    /// for a retry, and sends the data plain even to a receiver that asks for zlib. The default
+    /// still follows the configuration.
+    @Test func compressOptionOverridesTheConfiguration() async throws {
+        let (a, _, _) = try Self.makeSession("Hotel7", compression: true)
+        let (b, bDownloads, bPort) = try Self.makeSession("India7", compression: true)
+        try await Self.connectPair(a, b, bPort: bPort)
+        let src = try Scratch()
+        let payload = Data((0..<1_500_000).map { UInt8(truncatingIfNeeded: $0 / 1000) })   // deflates well
+        try src.write("clip.mov", payload)
+        let item = [src.url("clip.mov")]
+        let plain = SendOptions(compress: false)
+
+        let id = try await a.send(item, to: b.connectID, options: plain)
+        let bid = TransferID(peer: a.connectID, key: id.key)
+        #expect(await b.keptOfferForTest(bid)?.op.zlib == false)
+        await b.decline(bid)
+        try await Self.until("declined at A") { await a.transfers().first { $0.id == id }?.state == .cancelledByReceiver }
+
+        try await a.retry(id)
+        #expect(await b.transfers().first { $0.id == bid }?.state == .waitingForPermission)
+        #expect(await b.keptOfferForTest(bid)?.op.zlib == false)
+        await b.accept(bid)
+        try await Self.until("finished on both sides") {
+            let x = await a.transfers().first { $0.id == id }?.state
+            let y = await b.transfers().first { $0.id == bid }?.state
+            return x == .finished && y == .finished
+        }
+        #expect(try Data(contentsOf: bDownloads.appendingPathComponent("clip.mov")) == payload)
+
+        // What StartTransfer streams, when the receiver asks for zlib regardless.
+        func streamsCompressed(_ options: SendOptions) async throws -> Bool {
+            let sent = try await a.send(item, to: b.connectID, options: options)
+            let job = try await a.beginSending(b.opRef(sent.key, zlib: true))
+            await a.cancel(sent)
+            return job.compress
+        }
+        #expect(try await !streamsCompressed(plain))
+        #expect(try await streamsCompressed(SendOptions()))
+        let followed = try await a.send(item, to: b.connectID)
+        #expect(await b.keptOfferForTest(TransferID(peer: a.connectID, key: followed.key))?.op.zlib == true)
+
+        await a.stop()
+        await b.stop()
+    }
+
+    /// Turning compression off while an offer waits changes what later offers say, not what one
+    /// already made streams. The receiver was offered zlib and asks for it, so plain chunks would
+    /// fail its inflate (ours and upstream's alike).
+    @Test func compressionFollowsTheOfferNotALaterSetting() async throws {
+        let (a, _, _) = try Self.makeSession("Lima7", compression: true)
+        let (b, bDownloads, bPort) = try Self.makeSession("Mike7", compression: true)
+        try await Self.connectPair(a, b, bPort: bPort)
+        let src = try Scratch()
+        let payload = Data((0..<1_500_000).map { UInt8(truncatingIfNeeded: $0 / 1000) })
+        try src.write("report.pdf", payload)
+        let item = [src.url("report.pdf")]
+
+        let id = try await a.send(item, to: b.connectID)
+        let bid = TransferID(peer: a.connectID, key: id.key)
+        #expect(await b.keptOfferForTest(bid)?.op.zlib == true)
+        var settings = await a.currentConfiguration()
+        settings.preferCompression = false
+        await a.update(configuration: settings)
+
+        await b.accept(bid)
+        try await Self.until("ended on both sides") {
+            let x = await a.transfers().first { $0.id == id }?.state
+            let y = await b.transfers().first { $0.id == bid }?.state
+            return x?.isActive == false && y?.isActive == false
+        }
+        #expect(await a.transfers().first { $0.id == id }?.state == .finished)
+        #expect(await b.transfers().first { $0.id == bid }?.state == .finished)
+        #expect(try Data(contentsOf: bDownloads.appendingPathComponent("report.pdf")) == payload)
+
+        let later = try await a.send(item, to: b.connectID)
+        #expect(await b.keptOfferForTest(TransferID(peer: a.connectID, key: later.key))?.op.zlib == false)
+
+        await a.stop()
+        await b.stop()
+    }
+
+    /// A reused key is taken: `nextOpKey` hands out only later ones, even when this run's own
+    /// keys are behind it. A key ahead of the clock was never handed out in this boot, and is
+    /// refused rather than taken (one near the top of the range made `nextOpKey` overflow), with
+    /// no record left: that is how a caller tells it from a key still held. A key behind the
+    /// clock is taken whatever boot made it; only the caller can check that.
+    @Test func keysAfterAReuseComeAfterIt() async throws {
+        let (a, _, _) = try Self.makeSession("Juliet7")
+        let (b, _, bPort) = try Self.makeSession("Kilo7")
+        try await Self.connectPair(a, b, bPort: bPort)
+        let src = try Scratch()
+        try src.write("x.txt", Data("x".utf8))
+        let item = [src.url("x.txt")]
+
+        // Another run's key, ahead of every key this one has handed out.
+        let key = await b.nextOpKey()
+        #expect(await a.lastOpKey < key)
+        let reused = try await a.send(item, to: b.connectID, options: SendOptions(reuseKey: key))
+        #expect(reused.key == key)
+        #expect(await a.lastOpKey >= key)
+        #expect(await a.nextOpKey() > key)
+        #expect(try await a.send(item, to: b.connectID).key > key)
+
+        let ahead = await a.nextOpKey() + 60_000_000   // a minute from now
+        for bad in [ahead, UInt64.max] {
+            await #expect(throws: WarpError.keyNotReusable) {
+                try await a.send(item, to: b.connectID, options: SendOptions(reuseKey: bad))
+            }
+            #expect(await !a.transfers().contains { $0.id.key == bad })
+        }
+        #expect(await a.nextOpKey() < ahead)
+
+        // As one from before a reboot would be. It does not move later keys back.
+        let old = try await a.send(item, to: b.connectID, options: SendOptions(reuseKey: 1))
+        #expect(old.key == 1)
+        #expect(await a.nextOpKey() > key)
+
+        await a.stop()
+        await b.stop()
+    }
+
     @Test func manualAddressParsing() {
         #expect(WarpSession.parseManualAddress("192.168.1.92")?.1 == 42001)
         #expect(WarpSession.parseManualAddress("192.168.1.92:5000")?.1 == 5000)

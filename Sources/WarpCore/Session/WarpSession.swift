@@ -292,10 +292,22 @@ public actor WarpSession {
     /// Operation keys only need to be unique per sender; microseconds of uptime, forced
     /// strictly increasing, match what deployed peers use.
     func nextOpKey() -> UInt64 {
-        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000
-        lastOpKey = max(lastOpKey + 1, now)
+        lastOpKey = max(lastOpKey + 1, Self.uptimeKey())
         return lastOpKey
     }
+
+    /// Takes `key`, handed out by an earlier run in this boot (`SendOptions.reuseKey`), so that
+    /// `nextOpKey` never hands it out again. False for a key ahead of both the clock and every
+    /// key handed out here: no run in this boot made it, and one near the top of the range
+    /// would make `nextOpKey` overflow. A key from an earlier boot that is behind the clock
+    /// passes: only the caller can tell where a key came from.
+    func reuseOpKey(_ key: UInt64) -> Bool {
+        guard key <= max(lastOpKey, Self.uptimeKey()) else { return false }
+        lastOpKey = max(lastOpKey, key)
+        return true
+    }
+
+    private static func uptimeKey() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000 }
 
     func caller() -> WireCaller {
         var c = WireCaller()

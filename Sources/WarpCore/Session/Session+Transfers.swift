@@ -13,10 +13,37 @@ final class StopFlag: Sendable {
     func reset() { value.withLock { $0 = false } }
 }
 
+/// How `WarpSession.send(_:to:options:)` offers a transfer. The defaults offer as
+/// `send(_:to:)` does. A retry keeps them.
+public struct SendOptions: Sendable, Hashable {
+    /// The key to offer under instead of a new one: one an earlier run offered under in this
+    /// boot. A receiver that still lists that offer takes this one as its retry and revives its
+    /// row, rather than listing the items twice. Keys are uptime microseconds (`nextOpKey`), which
+    /// restart at boot, so a key from before a reboot can name an older row on a peer that kept
+    /// running; upstream revives such a row whatever its state, finished included, under its old
+    /// names. The core cannot tell: it refuses only a key ahead of the clock, and one this
+    /// session holds a transfer with the peer under (`WarpError.keyNotReusable`). The caller
+    /// must check the key comes from this boot.
+    public var reuseKey: UInt64?
+    /// Whether to offer zlib; nil follows `WarpConfiguration.preferCompression`. Photos and
+    /// videos are compressed already, and deflating them again only costs CPU.
+    public var compress: Bool?
+
+    public init(reuseKey: UInt64? = nil, compress: Bool? = nil) {
+        self.reuseKey = reuseKey
+        self.compress = compress
+    }
+}
+
 /// Live state for one transfer. Confined to the session actor.
 final class TransferRecord {
     var snapshot: TransferSnapshot
     var urls: [URL] = []
+    /// Outgoing only: what it was sent with, kept for `retry`.
+    var options = SendOptions()
+    /// Outgoing only: whether the latest offer said zlib. StartTransfer streams by this, not by
+    /// the setting now: a receiver offered zlib asks for it and inflates every chunk.
+    var offeredZlib = false
     var plan: OutgoingPlan?
     /// Incoming only: what the record keeps of the offer (`WarpSession.kept`); nil for an offer
     /// refused for its names, which keeps only `refusedNames`.
@@ -112,12 +139,30 @@ extension WarpSession {
     /// the data flows when the peer accepts.
     @discardableResult
     public func send(_ urls: [URL], to peer: ConnectID) async throws -> TransferID {
+        try await send(urls, to: peer, options: SendOptions())
+    }
+
+    /// `send(_:to:)` with `options`: the key to offer under, and whether to offer compression.
+    @discardableResult
+    public func send(_ urls: [URL], to peer: ConnectID, options: SendOptions) async throws -> TransferID {
         guard case .running = status else { throw WarpError.notRunning }
         guard let p = peerTable[peer] else { throw WarpError.unknownPeer }
         guard p.snapshot.state == .online, p.link != nil else { throw WarpError.peerNotOnline }
         guard !urls.isEmpty else { throw WarpError.nothingToSend }
 
-        let id = TransferID(peer: peer, key: nextOpKey())
+        let key: UInt64
+        if let reused = options.reuseKey {
+            // A second record under one id would replace the first, which may still be running.
+            // Incoming records share the table, so their keys count too. Neither refusal leaves a
+            // record, which is how a caller tells them apart (`WarpError.keyNotReusable`).
+            guard transferTable[TransferID(peer: peer, key: reused)] == nil, reuseOpKey(reused) else {
+                throw WarpError.keyNotReusable
+            }
+            key = reused
+        } else {
+            key = nextOpKey()
+        }
+        let id = TransferID(peer: peer, key: key)
         let names = urls.map(\.lastPathComponent)
         let t = TransferRecord(TransferSnapshot(
             id: id, direction: .outgoing, peerName: shownName(of: p),
@@ -126,6 +171,7 @@ extension WarpSession {
             state: .calculating, startedAt: Date(), wouldOverwrite: false, insufficientSpace: false,
             savedItems: [], bytesPerSecond: 0))
         t.urls = urls
+        t.options = options
         transferTable[id] = t
         emitTransfer(t)
         try await prepareAndOffer(t)
@@ -171,8 +217,10 @@ extension WarpSession {
             setTransferState(t, .failed("Not connected"))
             throw WarpError.peerNotOnline
         }
+        // Its own choice, else the setting as it is now; a retry asks again.
+        t.offeredZlib = t.options.compress ?? configuration.preferCompression
         var offer = WireOffer()
-        offer.op = opRef(t.snapshot.id.key, zlib: configuration.preferCompression)
+        offer.op = opRef(t.snapshot.id.key, zlib: t.offeredZlib)
         offer.senderDisplayName = configuration.displayName
         offer.receiverDisplayName = ""
         offer.receiverIdent = t.snapshot.id.peer.rawValue
@@ -206,7 +254,7 @@ extension WarpSession {
         t.snapshot.bytesTransferred = 0
         setTransferState(t, .transferring)
         return SendJob(id: id, plan: plan, blockSize: configuration.blockSize,
-                       compress: ref.zlib && configuration.preferCompression, stop: t.stop)
+                       compress: ref.zlib && t.offeredZlib, stop: t.stop)
     }
 
     func sendProgress(_ id: TransferID, bytes: UInt64) {
