@@ -230,6 +230,9 @@ final class AppModel {
         }
         loadGroupCodeAndStart()
         notifier.requestPermissionIfNeeded()
+        #if os(macOS)
+        checkDownloadAccess()
+        #endif
     }
 
     private func loadGroupCodeAndStart() {
@@ -1009,6 +1012,23 @@ final class AppModel {
         pushConfiguration()
     }
 
+    /// Opens ~/Downloads once at launch, so macOS asks for access to it now rather than when the
+    /// first file arrives (creating the folder, at init, does not count as access). The read waits
+    /// for the user's answer, so it runs off the main thread. A folder the user picked is granted
+    /// through its bookmark and needs no check.
+    private func checkDownloadAccess() {
+        guard downloads.isDefault else { return }
+        let path = downloadDirectory.path
+        Task { [weak self] in
+            let readable = await Task.detached { (try? FileManager.default.contentsOfDirectory(atPath: path)) != nil }.value
+            guard !readable, let self, self.downloads.isDefault else { return }
+            self.appendLog("No access to the Downloads folder")
+            self.report("\(Platform.appName) can't open your Downloads folder, so received files can't be saved there. "
+                        + "Allow it in System Settings › Privacy & Security › Files & Folders, "
+                        + "or choose another folder in Settings.",
+                        title: "Downloads Folder Not Available")
+        }
+    }
     #endif
 
     var isDefaultDownloadDirectory: Bool { downloads.isDefault }
