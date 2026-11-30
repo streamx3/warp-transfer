@@ -104,6 +104,12 @@ extension WarpSession {
 
     func connectTaskForTest(_ id: ConnectID) -> Task<Void, Never>? { peerTable[id]?.connectTask }
 
+    /// Puts `id`'s record back in `state`, keeping its channel, as a connection attempt that
+    /// has not yet seen the peer connect back leaves it.
+    func forcePeerStateForTest(_ id: ConnectID, _ state: PeerState) {
+        peerTable[id]?.snapshot.state = state
+    }
+
     /// What the record for `id` keeps of its offer.
     func keptOfferForTest(_ id: TransferID) -> WireOffer? { transferTable[id]?.offer }
 
@@ -1101,6 +1107,29 @@ final class Gate: Sendable {
         #expect(try await b.receiveBackToBack([huge]) == [false])
         let photos = await offer((0..<50_000).map { String(format: "IMG_%08d.HEIC", $0) })
         #expect(try await b.receiveBackToBack([photos]) == [true])
+
+        await a.stop()
+        await b.stop()
+    }
+
+    /// An offer can arrive while the receiver still waits for the sender to connect back: the
+    /// sender saw the duplex first and offered at once (the iOS share target does, the moment a
+    /// device comes online). An automatic accept then failed with "Not connected", the sender
+    /// was never told, and its offer waited for ever. A pull needs only the receiver's channel.
+    @Test func autoAcceptWhileAwaitingDuplex() async throws {
+        let (a, _, _) = try Self.makeSession("Kilo5")
+        let (b, bDownloads, bPort) = try Self.makeSession("Lima5", autoAccept: true)
+        try await Self.connectPair(a, b, bPort: bPort)
+        await b.forcePeerStateForTest(a.connectID, .awaitingDuplex)
+
+        let src = try Scratch()
+        try src.write("early.txt", Data("offered before the duplex".utf8))
+        let id = try await a.send([src.url("early.txt")], to: b.connectID)
+        let bid = TransferID(peer: a.connectID, key: id.key)
+        try await Self.until("finished") { await a.transfers().first { $0.id == id }?.state == .finished }
+        try await Self.until("saved") { await b.transfers().first { $0.id == bid }?.state == .finished }
+        #expect(FileManager.default.contents(atPath: bDownloads.appending(path: "early.txt").path)
+                == Data("offered before the duplex".utf8))
 
         await a.stop()
         await b.stop()

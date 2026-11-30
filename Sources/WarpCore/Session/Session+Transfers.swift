@@ -610,7 +610,12 @@ extension WarpSession {
                 return
             }
         }
-        guard let p = peerTable[id.peer], p.snapshot.state == .online, let link = p.link else {
+        // A pull needs only our channel to the sender. An offer can arrive while we still wait
+        // for the sender to connect back (awaitingDuplex): it saw the duplex first and offered
+        // at once. Upstream pulls over its channel then too (src/remote.py:236-239). Offers are
+        // taken only over a channel to a member's certificate (`hasChannel`).
+        guard let p = peerTable[id.peer], p.snapshot.state == .online || p.snapshot.state == .awaitingDuplex,
+              let link = p.link else {
             setTransferState(t, .failed("Not connected"))
             return
         }
