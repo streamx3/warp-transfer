@@ -53,6 +53,10 @@ targets:
     sources:
       - path: Shared
       - path: macOS
+      # The app icon (Icon Composer document, see Icon/README.md); Xcode compiles it as one file.
+      - path: Icon/AppIcon.icon
+        type: file
+        buildPhase: resources
     dependencies:
       - package: WarpCore
         product: WarpCore
@@ -81,6 +85,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warpcore.mac
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # CODE_SIGN_IDENTITY comes from Config/SigningMac.xcconfig (ad hoc unless opted in).
         ENABLE_HARDENED_RUNTIME: YES
         COMBINE_HIDPI_IMAGES: YES
@@ -96,6 +101,10 @@ targets:
     sources:
       - path: Shared
       - path: iOS
+      # The app icon (Icon Composer document, see Icon/README.md); Xcode compiles it as one file.
+      - path: Icon/AppIcon.icon
+        type: file
+        buildPhase: resources
     dependencies:
       - package: WarpCore
         product: WarpCore
@@ -138,6 +147,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warpcore.ios
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_IDENTITY: "Apple Development"
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
