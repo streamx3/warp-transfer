@@ -11,7 +11,13 @@ ln -s ../odd.bin "$S/linux-tree/a/b/rel-link"
 chmod 700 "$S/linux-tree/a/odd.bin"
 printf 'Grüße ünïcödé\n' > "$S/naïve café.txt"
 (cd "$S" && find . -type f -exec sha256sum {} \; | sort -k2) > "$T/laptop-sums.txt"
-PID=$(pgrep -u "$USER" -x warpinator | head -1)
-export $(tr '\0' '\n' < /proc/$PID/environ | grep ^DBUS_SESSION_BUS_ADDRESS=)
+# The instance's own Warpinator, found by its working directory: the first "warpinator" could
+# be the machine's own app, which would then send these files to the peer itself.
+PID=""
+for p in $(pgrep -u "$USER" -x warpinator); do
+    [ "$(readlink "/proc/$p/cwd")" = "$T" ] && PID=$p && break
+done
+[ -n "$PID" ] || { echo "the test instance is not running" >&2; exit 1; }
+export "$(tr '\0' '\n' < "/proc/$PID/environ" | grep ^DBUS_SESSION_BUS_ADDRESS=)"
 echo "online remotes:"; gdbus call --session --dest org.x.Warpinator --object-path /org/x/Warpinator --method org.x.Warpinator.ListRemotes
 gdbus call --session --dest org.x.Warpinator --object-path /org/x/Warpinator --method org.x.Warpinator.SendFiles "$1" "['file://$S/linux-tree', 'file://$S/na%C3%AFve%20caf%C3%A9.txt']"

@@ -9,13 +9,22 @@ without touching that machine's own Warpinator settings.
   are all private to the instance. Received files land in `~/warpcore-interop/inbox`.
 - The instance auto-accepts offers (`ask-for-send-permission=false`, `no-overwrite=false`) and
   prefers compression.
+- It listens on its **own ports, 42100/42101** (`WARP_TEST_PORT` changes the base). grpc listens
+  with `SO_REUSEPORT`, so a second Warpinator on 42000/42001 starts without an error and the kernel
+  splits connections between it and the machine's own Warpinator at random.
+- The scripts find the instance by its working directory (`~/warpcore-interop`), never by process
+  name alone: `linux-stop.sh` stops only the instance and `linux-send-to.sh` sends only from it,
+  even while the machine's own Warpinator runs. It keeps its identifier across restarts.
+- Both may announce the same host name: address the instance by its identifier
+  (`connect-id` in `~/warpcore-interop/config/glib-2.0/settings/keyfile`), not by host name.
 
 ```sh
 scp Scripts/interop/linux-*.sh user@host:warpcore-interop/
 ssh user@host 'nohup ~/warpcore-interop/linux-test-instance.sh MyHomeGroup >/dev/null 2>&1 &'
+ssh user@host 'grep connect-id ~/warpcore-interop/config/glib-2.0/settings/keyfile'
 
 # Mac -> Linux
-swift run warp send --group-code MyHomeGroup --to <host> some/folder file.txt
+swift run warp send --group-code MyHomeGroup --to <its connect-id> some/folder file.txt
 
 # Linux -> Mac: start a receiver, then ask the instance to send (over its private D-Bus)
 swift run warp run --group-code MyHomeGroup --accept --dir /tmp/inbox -v
