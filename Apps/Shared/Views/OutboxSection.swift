@@ -144,7 +144,10 @@ private struct OutboxCardRow: View {
                     .disabled(true)
             }
             ForEach(others) { peer in
-                Button(peer.title) { outbox.send(card.id, to: peer) }
+                // The host name too: upstream's title is its user's name, the same on each machine.
+                let host = TerminalText.sanitized(peer.hostname)
+                Button(host.isEmpty || host.caseInsensitiveCompare(peer.title) == .orderedSame
+                       ? peer.title : "\(peer.title) · \(host)") { outbox.send(card.id, to: peer) }
             }
         }
         .menuStyle(.button)

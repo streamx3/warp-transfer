@@ -573,7 +573,7 @@ final class OutboxCoordinator {
         let id = entry.id
         noticed.insert(id)
         let posted = await model.notifier.postOutboxReady(job: id, summary: entry.job.summary,
-                                                          device: entry.job.target?.title)
+                                                          device: deviceName(entry.job.target))
         guard posted else { return }
         // Tells the sheet not to post its own.
         do {
@@ -726,8 +726,20 @@ final class OutboxCoordinator {
         } else {
             status = .notSent(reason: job.lastError)
         }
-        return OutboxCard(id: job.id, title: job.summary, detail: job.detail, device: job.target?.title, peer: peer,
+        return OutboxCard(id: job.id, title: job.summary, detail: job.detail, device: deviceName(job.target), peer: peer,
                           address: job.target?.address, isOnline: isOnline, status: status, activeTransfer: active)
+    }
+
+    /// How cards and notifications name a job's device: by host name, which says which machine it
+    /// is (upstream's title is its user's full name, the same on every machine they have), else by
+    /// the title the share sheet stored. Matches the sheet's own wording.
+    private func deviceName(_ target: OutboxJob.Target?) -> String? {
+        guard let target else { return nil }
+        let live = model?.peers[ConnectID(rawValue: target.peer)]
+        let title = live?.title ?? target.title
+        let host = TerminalText.sanitized(live?.hostname ?? directory[target.peer]?.hostname ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return host.isEmpty || host.caseInsensitiveCompare(title) == .orderedSame ? title : host
     }
 
     // MARK: peers.json
