@@ -701,6 +701,46 @@ final class Gate: Sendable {
         await b.stop()
     }
 
+    /// A discovered peer's stated type and SRV target reach its snapshot from the first record
+    /// on, and the title moves to its own name once it is online. A record seen while it is
+    /// online changes nothing until the next dial, the type included.
+    @Test func discoveredTypeAndHostReachTheSnapshot() async throws {
+        let (a, _, aPort) = try Self.makeSession("Kilo4")
+        let (b, _, _) = try Self.makeSession("Lima4")
+        await a.start()
+        await b.start()
+        let record = DiscoveredService(ident: a.connectID, hostname: "alices-macbook", apiVersion: "2",
+                                       authPort: aPort + 1, port: aPort, isFlush: false,
+                                       addresses: [IPAddress("127.0.0.1")!], deviceKind: .macbook,
+                                       target: "Alices-MacBook.local.")
+        await b.discovered(record)
+        let first = try #require(await b.peers().first { $0.id == a.connectID })
+        #expect(first.deviceType == DeviceType(kind: .macbook, basis: .stated))
+        #expect(first.srvTarget == "Alices-MacBook.local.")
+        #expect(first.title == "alices-macbook")
+        #expect(first.machineLine == "MacBook")
+
+        try await Self.until("online") { await Self.state(b, of: a.connectID) == .online }
+        let seen = try #require(await b.peers().first { $0.id == a.connectID })
+        #expect(seen.deviceType == DeviceType(kind: .macbook, basis: .stated))
+        #expect(seen.shownHost == "alices-macbook")
+        #expect(seen.title == "Test Kilo4")
+        #expect(seen.machineLine == "alices-macbook · MacBook")
+        #expect(seen.symbolName == "macbook")
+
+        var spoof = record
+        spoof.deviceKind = .windows
+        spoof.target = "elsewhere.local."
+        await b.discovered(spoof)
+        let after = try #require(await b.peers().first { $0.id == a.connectID })
+        #expect(after.state == .online)
+        #expect(after.deviceType == DeviceType(kind: .macbook, basis: .stated))
+        #expect(after.srvTarget == "Alices-MacBook.local.")
+
+        await a.stop()
+        await b.stop()
+    }
+
     /// An app that has not started its session (still waiting for its group code) must not have
     /// it started by a background/foreground cycle; a running session must come back.
     @Test func resumeOnlyRestartsWhatSuspendStopped() async throws {

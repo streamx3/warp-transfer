@@ -36,19 +36,63 @@ public struct PeerSnapshot: Sendable, Hashable, Identifiable {
     public var acceptsText: Bool
     /// Added by address rather than found by discovery.
     public var isManual: Bool
-
-    /// Best label for UI. Both names are chosen by the peer, so controls and bidi overrides are
-    /// shown as visible escapes: a name must not reorder or break the text around it.
-    public var title: String { TerminalText.sanitized(displayName.isEmpty ? hostname : displayName) }
+    /// The kind of device the peer's TXT `device-type` states (this port's addition); nil when it
+    /// states none, or was not found by discovery.
+    public var statedKind: DeviceKind?
+    /// The SRV target its DNS-SD record resolved to; nil when not found by discovery.
+    public var srvTarget: String?
 
     public init(id: ConnectID, hostname: String, displayName: String = "", userName: String = "",
                 address: String? = nil, apiVersion: String = "2", state: PeerState = .online,
-                acceptsText: Bool = true, isManual: Bool = false, port: UInt16 = 42000, authPort: UInt16 = 42001) {
+                acceptsText: Bool = true, isManual: Bool = false, port: UInt16 = 42000, authPort: UInt16 = 42001,
+                statedKind: DeviceKind? = nil, srvTarget: String? = nil) {
         self.id = id; self.hostname = hostname; self.displayName = displayName; self.userName = userName
         self.address = address; self.apiVersion = apiVersion; self.state = state
         self.acceptsText = acceptsText; self.isManual = isManual
         self.port = port; self.authPort = authPort
+        self.statedKind = statedKind; self.srvTarget = srvTarget
     }
+}
+
+// What the apps show for a peer. Display only: `hostname` stays the TXT or certificate value that
+// dialling and DirectRoute's certificate check use.
+extension PeerSnapshot {
+    /// What kind of device it is: stated by the device, or guessed (`DeviceType.resolve`).
+    public var deviceType: DeviceType? {
+        DeviceType.resolve(stated: statedKind, srvTarget: srvTarget, hostname: hostname)
+    }
+
+    /// The host name its SRV target gives ("Andrews-iPhone"), if that says something.
+    public var networkHost: String? { DeviceNames.networkHost(srvTarget: srvTarget, ident: id.rawValue) }
+
+    /// The host name to show: the advertised one, unless it is a placeholder such as our iOS
+    /// app's "iOS-device"; then the one its SRV target gives; else none.
+    public var shownHost: String? {
+        if !DeviceNames.isPlaceholderHost(hostname) { return TerminalText.sanitized(hostname) }
+        return networkHost
+    }
+
+    /// Best label for UI: the peer's own name once connected, else the host name, else its kind.
+    /// "Unknown" is what upstream's GLib gives for an empty real name, and upstream does not show
+    /// it either (src/util.py:680-685). All names are chosen by the peer, so controls and bidi
+    /// overrides are shown as visible escapes: a name must not reorder or break the text around it.
+    public var title: String {
+        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidates = [name == "Unknown" ? "" : name, shownHost ?? "", statedKind?.label ?? "", hostname, id.rawValue]
+        let first = candidates.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? id.rawValue
+        return TerminalText.sanitized(first)
+    }
+
+    /// The SF Symbol for its kind; a generic computer when the kind is not known.
+    public var symbolName: String { deviceType?.kind.symbolName ?? "desktopcomputer" }
+
+    /// "host · type" under `title`, with the parts that only repeat it left out. May be "".
+    public func machineLine(title: String) -> String {
+        DeviceNames.machineLine(title: title, host: shownHost, type: deviceType?.kind.label)
+    }
+
+    /// "thinkbook · Linux" under its own title.
+    public var machineLine: String { machineLine(title: title) }
 }
 
 public enum TransferDirection: Sendable, Hashable {

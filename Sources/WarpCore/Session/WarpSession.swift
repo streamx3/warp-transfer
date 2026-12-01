@@ -134,7 +134,7 @@ public actor WarpSession {
         let old = configuration
         configuration = new
         let needsRestart = old.groupCode != new.groupCode || old.port != new.port || old.authPort != new.authPort
-            || old.hostname != new.hostname || old.useDiscovery != new.useDiscovery
+            || old.hostname != new.hostname || old.deviceKind != new.deviceKind || old.useDiscovery != new.useDiscovery
             || old.addressOverride != new.addressOverride || old.bindAddress != new.bindAddress
         if needsRestart, case .running = status {
             await stop()
@@ -213,9 +213,12 @@ public actor WarpSession {
         announcedAt = nil
         let d = DNSSDDiscovery()
         discovery = d
-        d.advertise(.init(ident: connectID, hostname: configuration.hostname, port: configuration.port,
+        let hostname = configuration.hostname
+        log(configuration.deviceKind.map { "Announcing \(hostname) as \($0.label)" }
+            ?? "Announcing \(hostname) (device type unknown)")
+        d.advertise(.init(ident: connectID, hostname: hostname, port: configuration.port,
                           authPort: configuration.authPort, alternateKeyOrder: announceVariant,
-                          flushDelay: configuration.flushDelay))
+                          flushDelay: configuration.flushDelay, deviceKind: configuration.deviceKind))
         d.startBrowsing()
         discoveryTask = Task { [weak self] in
             for await event in d.events {

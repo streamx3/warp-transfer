@@ -42,7 +42,14 @@ public enum Discovery {
 
 public enum HostName {
     /// The short host name peers will display and that goes into the certificate CN.
+    ///
+    /// The iOS Simulator shares the Mac's kernel, so `gethostname` there gives the Mac's kernel
+    /// name, which a DHCP server may have handed out ("DESKTOP-RSEBF7F"). It is named after the
+    /// simulated device instead ("iPhone-15-Simulator").
     public static func current() -> String {
+        #if os(iOS) && targetEnvironment(simulator)
+        return simulatorName(environment: ProcessInfo.processInfo.environment)
+        #else
         #if os(macOS)
         // The Bonjour name ("MacBook-Pro-2"), which is what the user set in Sharing settings.
         // The kernel host name can be whatever a DHCP server handed out.
@@ -61,6 +68,13 @@ public enum HostName {
         #else
         return "apple-device"
         #endif
+        #endif
+    }
+
+    /// "iPhone-15-Simulator" for SIMULATOR_DEVICE_NAME "iPhone 15", else "iOS-Simulator".
+    static func simulatorName(environment: [String: String]) -> String {
+        let name = environment["SIMULATOR_DEVICE_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "iOS-Simulator" : sanitize(name + " Simulator")
     }
 
     /// Hostnames go into a TXT value and a certificate CN; keep them printable, short,

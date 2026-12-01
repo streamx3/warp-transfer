@@ -97,13 +97,15 @@ extension WarpSession {
             let record = PeerRecord(id: service.ident, hostname: hostname, address: address, port: service.port,
                                     authPort: service.authPort, apiVersion: service.apiVersion, manual: false)
             peerTable[service.ident] = record
+            apply(service, to: record)
             log("Found \(hostname) (\(service.ident)) at \(address):\(service.port), api \(service.apiVersion)")
             restartConnection(service.ident)
             forgetUnconnectedPeers()
         }
     }
 
-    /// Takes the address, ports and names a usable record gives.
+    /// Takes the address, ports and names a usable record gives, and its device type and SRV
+    /// target, which are only shown.
     private func apply(_ service: DiscoveredService, to record: PeerRecord) {
         guard let address = service.preferredAddress, let hostname = service.hostname else { return }
         record.address = address
@@ -113,6 +115,8 @@ extension WarpSession {
         record.snapshot.address = address.description
         record.snapshot.apiVersion = service.apiVersion
         record.snapshot.isManual = false
+        record.snapshot.statedKind = service.deviceKind
+        record.snapshot.srvTarget = service.target
     }
 
     func lostFromDiscovery(_ ident: ConnectID) {

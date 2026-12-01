@@ -12,6 +12,9 @@ public struct WarpConfiguration: Sendable {
     public var userName: String
     /// Host name advertised in discovery and put in the certificate CN.
     public var hostname: String
+    /// What kind of machine this is, advertised in discovery as TXT `device-type` (this port's
+    /// addition; peers that do not know the key ignore it). Nil advertises nothing.
+    public var deviceKind: DeviceKind?
     /// TLS service port (TCP). Deployed peers default to 42000.
     public var port: UInt16
     /// Plaintext certificate/registration port (TCP). Deployed peers default to 42001.
@@ -41,6 +44,7 @@ public struct WarpConfiguration: Sendable {
                 displayName: String,
                 userName: String = NSUserName(),
                 hostname: String = HostName.current(),
+                deviceKind: DeviceKind? = DeviceKind.current,
                 port: UInt16 = 42000,
                 authPort: UInt16 = 42001,
                 downloadDirectory: URL,
@@ -57,6 +61,7 @@ public struct WarpConfiguration: Sendable {
         self.displayName = displayName
         self.userName = userName
         self.hostname = hostname
+        self.deviceKind = deviceKind
         self.port = port
         self.authPort = authPort == port ? port &+ 1 : authPort
         self.downloadDirectory = downloadDirectory
