@@ -33,7 +33,7 @@ settings:
 packages:
   WarpCore:
     path: ..
-  # Shared by the iOS app and its share extension; Foundation only, extension-safe.
+  # Shared by the iOS app and its share extension; Foundation, Darwin and Security only, extension-safe.
   OutboxKit:
     path: OutboxKit
 
@@ -155,7 +155,9 @@ targets:
     scheme: {}
 
   # The share sheet target. It writes each share into the App Group outbox and closes; the app
-  # sends it. No network, no WarpCore, no Keychain (vault ch.18 §18.10).
+  # sends it. A text or a link to a device it can dial it sends itself, as the app, and falls back
+  # to the outbox on any failure (vault ch.18 §18.10). It reads the app's identity and group code
+  # and never writes either.
   WarpCoreShare:
     type: app-extension
     platform: iOS
@@ -167,6 +169,9 @@ targets:
       - path: ShareExtension
     dependencies:
       - package: OutboxKit
+      # Only ShareExtension/DirectSend.swift uses it, and only once Send is tapped.
+      - package: WarpCore
+        product: WarpCore
     info:
       path: ShareExtension/Info.plist
       properties:
@@ -174,7 +179,8 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSHumanReadableCopyright: "Third-party, Warpinator-compatible. Not affiliated with Linux Mint or the Warpinator developers. MPL-2.0."
-        # No NSLocalNetworkUsageDescription or NSBonjourServices: the extension never uses the network.
+        # No NSLocalNetworkUsageDescription or NSBonjourServices: the extension only dials devices for
+        # a text or a link, never browses, and shares the app's Local Network grant (TN3179).
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"
@@ -191,6 +197,11 @@ targets:
       properties:
         com.apple.security.application-groups:
           - group.com.streamx3.warpcore
+        # Read-only access to the group code where the app keeps it: the app's default access group,
+        # its application identifier. Only the extension lists it; on the app it would change the
+        # app's default group (see the warning on WarpCoreiOS).
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.streamx3.warpcore.ios
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warpcore.ios.share

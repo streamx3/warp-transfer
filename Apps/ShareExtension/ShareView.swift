@@ -26,6 +26,16 @@ struct ShareView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .choosing, .committing:
             ChooserForm(model: model)
+        case .sending(let device):
+            VStack(spacing: 16) {
+                ProgressView()
+                    .controlSize(.large)
+                Text("Sending to \(device)…")
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .handedOff(let ending):
             let app = ShareModel.appName
             switch ending {
@@ -45,6 +55,9 @@ struct ShareView: View {
                 EndScreen(symbol: "tray.full.fill", tint: .accentColor,
                           message: device.map { "Saved for \($0). Open \(app) to send." }
                               ?? "Saved. Open \(app) to choose a device.")
+            case .unconfirmed(let device):
+                EndScreen(symbol: "exclamationmark.circle.fill", tint: .orange,
+                          message: "Not confirmed by \(device). Saved in \(app).")
             }
         case .failed(let message):
             EndScreen(symbol: "exclamationmark.triangle.fill", tint: .orange, message: message)
@@ -63,7 +76,7 @@ struct ShareView: View {
             case .preparing, .choosing:
                 Button("Send") { model.send() }
                     .disabled(!model.canSend)
-            case .committing:
+            case .committing, .sending:
                 ProgressView()
             case .handedOff, .failed:
                 Button("Done") { model.done() }

@@ -2,7 +2,8 @@
 
 import Foundation
 
-/// One device as the app last saw it. The sheet lists these; it never talks to the network.
+/// One device as the app last saw it. The sheet lists these, and may send a text or a link to one
+/// directly (`directRoute`).
 public struct PeerEntry: Codable, Sendable, Equatable, Identifiable {
     public enum LastState: String, Codable, Sendable {
         case online, wrongGroupCode, other
@@ -25,10 +26,15 @@ public struct PeerEntry: Codable, Sendable, Equatable, Identifiable {
     public var lastState: LastState
     public var lastOnlineAt: Date?
     public var lastUsedAt: Date?
+    /// TLS service port, registration port and api version, as the app last saw them. Absent in
+    /// files written before the sheet could send by itself.
+    public var port: UInt16?
+    public var authPort: UInt16?
+    public var apiVersion: String?
 
     public init(id: String, title: String, hostname: String, address: String? = nil, isManual: Bool = false,
                 acceptsText: Bool = true, lastState: LastState = .other, lastOnlineAt: Date? = nil,
-                lastUsedAt: Date? = nil) {
+                lastUsedAt: Date? = nil, port: UInt16? = nil, authPort: UInt16? = nil, apiVersion: String? = nil) {
         self.id = id
         self.title = title
         self.hostname = hostname
@@ -38,6 +44,38 @@ public struct PeerEntry: Codable, Sendable, Equatable, Identifiable {
         self.lastState = lastState
         self.lastOnlineAt = lastOnlineAt
         self.lastUsedAt = lastUsedAt
+        self.port = port
+        self.authPort = authPort
+        self.apiVersion = apiVersion
+    }
+}
+
+/// Where the sheet can send a message by itself: the device's last known address and ports, and
+/// the host name its certificate must carry.
+public struct DirectRoute: Sendable, Equatable {
+    public var address: String
+    public var port: UInt16
+    public var authPort: UInt16
+    public var hostname: String
+
+    public init(address: String, port: UInt16, authPort: UInt16, hostname: String) {
+        self.address = address
+        self.port = port
+        self.authPort = authPort
+        self.hostname = hostname
+    }
+}
+
+extension PeerEntry {
+    /// Set only for a device the app has seen online, with the same group code, that takes
+    /// messages and has a registration port (api v2). The host name is required too: it is how
+    /// the sheet tells that an address still belongs to this device.
+    public var directRoute: DirectRoute? {
+        guard lastState != .wrongGroupCode, acceptsText, lastOnlineAt != nil, apiVersion == "2",
+              let address, !address.isEmpty, let port, port != 0, let authPort, authPort != 0,
+              !hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return DirectRoute(address: address, port: port, authPort: authPort, hostname: hostname)
     }
 }
 

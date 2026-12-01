@@ -143,3 +143,56 @@ import Testing
         #expect(NoticeKeys.job(in: [NoticeKeys.jobKey: "not a uuid"]) == nil)
     }
 }
+
+@Suite struct PeerRouteTests {
+    func reachable(_ change: (inout PeerEntry) -> Void = { _ in }) -> PeerEntry {
+        var entry = PeerEntry(id: "THINKBOOK-1", title: "Andrii", hostname: "thinkbook", address: "192.168.1.98",
+                              acceptsText: true, lastState: .online, lastOnlineAt: t0, port: 42000, authPort: 42001,
+                              apiVersion: "2")
+        change(&entry)
+        return entry
+    }
+
+    /// A peers.json written before the ports were stored still reads, without a route.
+    @Test func oldFilesStillDecode() throws {
+        let temp = try TempDir()
+        let directory = PeerDirectory(root: temp.url)
+        let json = #"{"v":1,"peers":[{"id":"a","title":"A","hostname":"a","address":"10.0.0.2","isManual":false,"#
+            + #""acceptsText":true,"lastState":"online","lastOnlineAt":"2027-01-15T08:00:00Z"}]}"#
+        try Data(json.utf8).write(to: directory.url)
+        let loaded = try #require(directory.load().first)
+        #expect(loaded.port == nil && loaded.authPort == nil && loaded.apiVersion == nil)
+        #expect(loaded.directRoute == nil)
+    }
+
+    @Test func newFieldsRoundTrip() throws {
+        let temp = try TempDir()
+        let directory = PeerDirectory(root: temp.url)
+        try directory.save([reachable()])
+        #expect(directory.load() == [reachable()])
+        let text = try String(contentsOf: directory.url, encoding: .utf8)
+        #expect(text.contains(#""authPort":42001"#) && text.contains(#""port":42000"#) && text.contains(#""apiVersion":"2""#))
+    }
+
+    @Test func routeForAUsableDevice() {
+        #expect(reachable().directRoute == DirectRoute(address: "192.168.1.98", port: 42000, authPort: 42001,
+                                                       hostname: "thinkbook"))
+    }
+
+    @Test func noRouteUnlessEverythingIsKnown() {
+        #expect(reachable { $0.apiVersion = "1" }.directRoute == nil)
+        #expect(reachable { $0.apiVersion = nil }.directRoute == nil)
+        #expect(reachable { $0.port = nil }.directRoute == nil)
+        #expect(reachable { $0.authPort = nil }.directRoute == nil)
+        #expect(reachable { $0.port = 0 }.directRoute == nil)
+        #expect(reachable { $0.authPort = 0 }.directRoute == nil)
+        #expect(reachable { $0.address = nil }.directRoute == nil)
+        #expect(reachable { $0.address = "" }.directRoute == nil)
+        #expect(reachable { $0.hostname = " " }.directRoute == nil)
+        #expect(reachable { $0.lastState = .wrongGroupCode }.directRoute == nil)
+        #expect(reachable { $0.acceptsText = false }.directRoute == nil)
+        #expect(reachable { $0.lastOnlineAt = nil }.directRoute == nil)
+        // Not online now is fine: the sheet finds out by dialling.
+        #expect(reachable { $0.lastState = .other }.directRoute != nil)
+    }
+}

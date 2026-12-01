@@ -23,6 +23,10 @@ final class ShareViewController: UIViewController {
         model.onCancel = { [weak self] error in
             self?.extensionContext?.cancelRequest(withError: error)
         }
+        // A send from the sheet settles the share either way; it is not swiped away meanwhile.
+        model.onBusy = { [weak self] busy in
+            self?.isModalInPresentation = busy
+        }
 
         let host = UIHostingController(rootView: ShareView(model: model))
         addChild(host)
@@ -42,6 +46,7 @@ final class ShareViewController: UIViewController {
         super.viewDidAppear(animated)
         guard !started else { return }
         started = true
+        Diagnostics.log.notice("first frame \(Diagnostics.sinceLaunch(), privacy: .public) after launch")
         metrics.start()
         let items = extensionContext?.inputItems.compactMap { $0 as? NSExtensionItem } ?? []
         model.start(with: items)

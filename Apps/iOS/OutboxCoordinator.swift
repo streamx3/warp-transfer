@@ -10,8 +10,10 @@ import WarpCore
 
 /// Sends what the share extension queued (vault ch.18 §18.10).
 ///
-/// The extension never uses the network. It writes each share as a job into the App Group
-/// outbox's ready/ folder and posts `OutboxSignal`; this sends the job with the app's session.
+/// The extension writes each share as a job into the App Group outbox's ready/ folder and posts
+/// `OutboxSignal`; this sends the job with the app's session. (A text or a link the extension
+/// may send itself, as this app; it then records it in `SentNotesJournal` instead, and this adds
+/// it to the device's messages.)
 /// What goes out depends on `AppModel.backgroundPhase`:
 /// - in front: any job whose device is online;
 /// - in the grace period: texts only, one short call. A file job gets a "Ready to send"
@@ -22,7 +24,7 @@ import WarpCore
 /// process holds its transfer, because Retry reads the files from there, and goes back to ready/
 /// when that record is removed. Drains and taps run one at a time, in `chain`.
 ///
-/// It also writes peers.json and presence.json, which the sheet reads.
+/// It also writes peers.json, presence.json and identity.json, which the sheet reads.
 @Observable
 @MainActor
 final class OutboxCoordinator {
@@ -69,6 +71,14 @@ final class OutboxCoordinator {
     @ObservationIgnored private var directory: [String: PeerEntry] = [:]
     @ObservationIgnored private var directorySave: Task<Void, Never>?
     @ObservationIgnored private var leaseRefresh: Task<Void, Never>?
+    /// What this process has seen of the Local Network permission: allowed once a device came
+    /// online, denied when the session reported it. The sheet dials only when it is allowed.
+    @ObservationIgnored private var localNetwork = AppIdentity.LocalNetwork.unknown
+    /// The identity.json content last written or read, so an unchanged one is not written again.
+    @ObservationIgnored private var publishedIdentity: AppIdentity?
+    /// Notes the sheet sent that are in `AppModel.notes` already. Their files may outlive the
+    /// import if a delete fails; this keeps them from being added twice in one run.
+    @ObservationIgnored private var importedNotes: Set<UUID> = []
 
     static let interruptedText = "A share was interrupted; share it again."
     private static let log = Logger(subsystem: "com.streamx3.warpcore.ios", category: "outbox")
@@ -104,6 +114,10 @@ final class OutboxCoordinator {
         }
         if stale { scheduleDirectorySave() }
         reload()
+        publishedIdentity = IdentityFile(root: root).read()
+        localNetwork = publishedIdentity?.localNetwork ?? .unknown
+        publishIdentity()
+        importSentNotes(sweeping: true)
     }
 
     /// Drains whenever the extension commits a job. A suspended app gets the signal when it
@@ -119,8 +133,9 @@ final class OutboxCoordinator {
         }
     }
 
-    /// The sheet committed a job.
+    /// The sheet committed a job, or sent a message itself.
     private func signalled() {
+        importSentNotes()
         if isInFront {
             // Renewed now: the sheet takes a lease not renewed since its commit for an app that
             // died in front (its lease says foreground for up to a minute) and posts its own
@@ -152,6 +167,7 @@ final class OutboxCoordinator {
         holdLease()
         // On an iPad the sheet can be interrupted while the app runs.
         if store.removeAbandonedStaging() > 0 { interruptedNotice = Self.interruptedText }
+        importSentNotes()
         listNow()
         drain()
     }
@@ -210,9 +226,12 @@ final class OutboxCoordinator {
             } else {
                 wentOffline(onlinePeers)
             }
+            if status == .localNetworkDenied { setLocalNetwork(.denied) }
         case .peer(let peer):
             record(peer)
             if peer.state == .online {
+                // A device answered, so this app may use the network, and so may its sheet.
+                setLocalNetwork(.allowed)
                 if onlinePeers.insert(peer.id).inserted { drain() }
             } else if onlinePeers.contains(peer.id) {
                 wentOffline([peer.id])
@@ -742,24 +761,92 @@ final class OutboxCoordinator {
         return host.isEmpty || host.caseInsensitiveCompare(title) == .orderedSame ? title : host
     }
 
+    // MARK: identity.json
+
+    /// Writes identity.json if it changed: at launch, when the display name changes, and when the
+    /// Local Network permission is seen. The sheet sends messages under this identity and never
+    /// makes one of its own.
+    func publishIdentity() {
+        guard let root, let model else { return }
+        // The ConnectID in use, not the stored one: after a name conflict the store already holds
+        // the next one, which takes effect only at the next launch.
+        let identity = AppIdentity(connectID: model.session.connectID.rawValue, hostname: model.hostname,
+                                   displayName: model.settings.displayName, localNetwork: localNetwork)
+        guard identity != publishedIdentity else { return }
+        do {
+            try IdentityFile(root: root).write(identity)
+            publishedIdentity = identity
+        } catch {
+            Self.log.error("identity: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    private func setLocalNetwork(_ state: AppIdentity.LocalNetwork) {
+        guard localNetwork != state else { return }
+        localNetwork = state
+        publishIdentity()
+    }
+
+    // MARK: Messages the sheet sent
+
+    /// Adds what the sheet sent by itself to the devices' messages, oldest first. Each file is
+    /// deleted only once its note is in `AppModel.notes`, so a crash shows it again rather than
+    /// losing it, and a note already there is not added twice.
+    private func importSentNotes(sweeping: Bool = false) {
+        guard let root, let model, let journal = try? SentNotesJournal(root: root) else { return }
+        if sweeping { journal.sweep() }
+        let pending = journal.pending()
+        for name in pending.unreadable where reportedUnreadable.insert("SentNotes/\(name)").inserted {
+            Self.log.error("unreadable sent note \(name, privacy: .public)")
+        }
+        for note in pending.notes {
+            if !importedNotes.contains(note.id) {
+                let peer = ConnectID(rawValue: note.peer)
+                model.addNoteSentFromShare(id: note.id, text: note.text, to: peer, date: note.sentAt)
+                peerUsed(peer, at: note.sentAt)
+                importedNotes.insert(note.id)
+            }
+            do {
+                try journal.remove(note.id)
+            } catch {
+                Self.log.error("sent note \(note.id, privacy: .public): \(String(describing: error), privacy: .public)")
+            }
+        }
+    }
+
     // MARK: peers.json
 
     /// The user sent something to this device: the sheet lists it first next time.
-    func peerUsed(_ peer: ConnectID) {
+    func peerUsed(_ peer: ConnectID, at date: Date = .now) {
         guard store != nil else { return }
         if directory[peer.rawValue] == nil, let snapshot = model?.peers[peer] { record(snapshot) }
-        directory[peer.rawValue]?.lastUsedAt = .now
+        // A message the sheet sent is imported later; it must not make a later choice look older.
+        guard var entry = directory[peer.rawValue], (entry.lastUsedAt ?? .distantPast) < date else { return }
+        entry.lastUsedAt = date
+        directory[peer.rawValue] = entry
         scheduleDirectorySave()
     }
 
     private func record(_ peer: PeerSnapshot) {
         let key = peer.id.rawValue
-        var entry = directory[key] ?? PeerEntry(id: key, title: peer.title, hostname: "")
-        entry.title = peer.title
+        var entry = directory[key] ?? PeerEntry(id: key, title: peer.title, hostname: "", acceptsText: peer.acceptsText)
+        // The name and whether it takes messages come with the peer's machine info, which only an
+        // online snapshot carries. Before that (connecting, after a relaunch) a snapshot has
+        // placeholders, the host name and "no messages", which must not replace what was learnt
+        // last time: the sheet would show "iOS-device" and send a text to it as a file.
+        if peer.state == .online {
+            entry.title = peer.title
+            entry.acceptsText = peer.acceptsText
+        }
         entry.hostname = TerminalText.sanitized(peer.hostname)
-        if let address = peer.address { entry.address = address }
+        if let address = peer.address {
+            // Where the sheet can send a message itself; kept with the address they belong to.
+            entry.address = address
+            entry.port = peer.port
+            entry.authPort = peer.authPort
+            entry.apiVersion = peer.apiVersion
+        }
         entry.isManual = peer.isManual
-        entry.acceptsText = peer.acceptsText
         switch peer.state {
         case .online:
             entry.lastState = .online

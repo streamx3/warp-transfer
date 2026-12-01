@@ -96,6 +96,8 @@ struct AppSettings: Equatable, Sendable {
 @MainActor
 struct SettingsStore {
     let defaults: UserDefaults
+    /// The iOS share extension reads this item in place: keep it in step with `AppGroupCode`
+    /// (OutboxKit), and keep it in the app's default access group.
     let groupCodeItem = KeychainItem(service: "com.streamx3.warpcore.group-code", account: "group-code")
 
     private enum Key {

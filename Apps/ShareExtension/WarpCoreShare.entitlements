@@ -6,5 +6,9 @@
 	<array>
 		<string>group.com.streamx3.warpcore</string>
 	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)com.streamx3.warpcore.ios</string>
+	</array>
 </dict>
 </plist>

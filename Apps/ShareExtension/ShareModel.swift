@@ -5,8 +5,11 @@ import OutboxKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The sheet's state. It stages the shared items into a job in the App Group outbox, and on Send
-/// commits the job for the app to send. It never uses the network and persists nothing else.
+/// The sheet's state. It stages the shared items into a job in the App Group outbox. On Send, a
+/// text or a link to a device it can dial goes out from here (`DirectSend`); everything else, and
+/// anything that send cannot confirm, is committed for the app to send. One path per share: a
+/// share is committed as new only when the send proved that nothing arrived. Besides the job it
+/// persists only a sent-notes record, for the app's conversation view.
 @MainActor
 @Observable
 final class ShareModel {
@@ -17,6 +20,8 @@ final class ShareModel {
         case choosing
         /// Send was tapped: finishing staging, committing, then a short wait for the app.
         case committing
+        /// Sending a text or a link from the sheet. No Cancel: the share settles either way.
+        case sending(device: String)
         case handedOff(Ending)
         case failed(String)
     }
@@ -33,6 +38,9 @@ final class ShareModel {
         case notified(device: String?)
         /// Saved; the app sends it once opened. nil: no device chosen.
         case queued(device: String?)
+        /// Sent from the sheet, but not confirmed: it may have arrived. Saved in the app, which
+        /// sends it again only on a tap.
+        case unconfirmed(device: String)
     }
 
     enum Destination: Hashable {
@@ -51,6 +59,8 @@ final class ShareModel {
     }
 
     static let interruptedMessage = "This share was interrupted. Share it again."
+    /// The app's own wording for a text whose call went out (`OutboxCoordinator.sendText`).
+    nonisolated static let unconfirmedError = "Not confirmed; it may have arrived."
 
     static func noSpaceMessage(for kind: ItemKind) -> String {
         kind == .movie
@@ -73,12 +83,15 @@ final class ShareModel {
     private(set) var stagedCount = 0
     private(set) var fraction = 0.0
     private(set) var skipped = 0
-    /// After this the job is the app's: no Cancel, and nothing here may touch it.
+    /// After this the share is settled: committed (the job is the app's) or sent from here. No
+    /// Cancel, and nothing here may touch the job.
     private(set) var committed = false
 
     /// Set by the view controller: `completeRequest` and `cancelRequest`.
     @ObservationIgnored var onComplete: (() -> Void)?
     @ObservationIgnored var onCancel: ((any Error) -> Void)?
+    /// Set by the view controller: true while a send must not be swiped away.
+    @ObservationIgnored var onBusy: ((Bool) -> Void)?
 
     @ObservationIgnored private let jobID = UUID()
     @ObservationIgnored private var root: URL?
@@ -94,6 +107,13 @@ final class ShareModel {
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
     @ObservationIgnored private var progressTask: Task<Void, Never>?
     @ObservationIgnored private let activity = StagingActivity()
+    /// Held from the start of a send from the sheet until the share is settled.
+    @ObservationIgnored private let sendActivity = StagingActivity()
+    /// Who settles a half-staged job: the staging activity's expiry (it marks the job
+    /// interrupted) or a send from the sheet, whose own activity takes over.
+    @ObservationIgnored private let stagingOwner = SendSettlement()
+    /// The sheet was swiped away during a send: close as soon as the share is settled.
+    @ObservationIgnored private var dismissedWhileSending = false
 
     private static let relativeDates: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
@@ -150,10 +170,12 @@ final class ShareModel {
         setPhase(.choosing)
 
         let job = jobID
+        let owner = stagingOwner
         activity.begin(reason: "Preparing a share") { [self] in
             // Out of time: make sure the half-staged job can never be committed. One rename, so
-            // exactly one of this and a commit wins.
-            guard (try? outbox.markInterrupted(job)) == true else { return }
+            // exactly one of this and a commit wins. A send from the sheet settles its share
+            // under its own activity instead.
+            guard owner.claim(), (try? outbox.markInterrupted(job)) == true else { return }
             Task { @MainActor in stagingInterrupted() }
         }
         startHeartbeat(outbox)
@@ -267,7 +289,7 @@ final class ShareModel {
         fraction = 1
         Diagnostics.phase("staged")
         if phase == .committing {
-            Task { await commit() }
+            Task { await deliver() }
         } else {
             // Nothing is copying now; if the host leaves, a suspended sheet loses nothing.
             activity.end()
@@ -324,15 +346,133 @@ final class ShareModel {
         return true
     }
 
-    /// Commits now, or as soon as staging finishes ("Preparing 2 of 3…").
+    /// Delivers now, or as soon as staging finishes ("Preparing 2 of 3…").
     func send() {
         guard canSend else { return }
         setPhase(.committing)
-        if stagingDone { Task { await commit() } }
+        if stagingDone { Task { await deliver() } }
     }
 
-    private func commit() async {
-        guard let outbox, !committed, !closed, phase == .committing else { return }
+    /// Picks the share's one path: sent from here, or committed for the app.
+    private func deliver() async {
+        guard let root, !committed, !closed, phase == .committing else { return }
+        let identity = IdentityFile(root: root).read()
+        switch ShareRouting.route(textOnly: files.isEmpty, text: text, peer: chosenPeer, identity: identity) {
+        case .queue(let reason):
+            Diagnostics.log.notice("route: outbox (\(reason.rawValue, privacy: .public))")
+            await commit()
+        case .direct(let route):
+            guard let identity, let peer = chosenPeer else { return await commit() }
+            await sendDirect(route, as: identity, to: peer)
+        }
+    }
+
+    /// Sends the text from here. Success removes the staged job; a failure that proves nothing
+    /// arrived commits it as new, as if the sheet had never tried; anything else commits it as
+    /// failed, which the app sends again only on a tap.
+    private func sendDirect(_ route: DirectRoute, as identity: AppIdentity, to peer: PeerEntry) async {
+        guard let outbox, let root else { return }
+        // From here the send settles the staged job; the staging activity must not mark it.
+        guard stagingOwner.claim() else { return fail(Self.interruptedMessage) }
+        let target = OutboxJob.Target(peer: peer.id, title: peer.title, address: peer.address)
+        let device = deviceName(target) ?? peer.title
+        let message = text
+        let job = jobID
+        let gate = SendGate()
+        let settlement = SendSettlement()
+        setPhase(.sending(device: device))
+        onBusy?(true)
+        sendActivity.begin(reason: "Sending a share") { [self] in
+            // Out of time mid-send (the host left, the phone locked). Synchronous: the process may
+            // be suspended as soon as this returns. The gate first, so that a dial or a call that
+            // has not started never starts; the share is then kept for what the send got to.
+            guard settlement.claim() else { return }
+            let ending = Self.settleExpired(gate.expire(), job: job, message: message, target: target,
+                                            device: device, outbox: outbox, root: root)
+            Task { @MainActor in sendExpired(ending) }
+        }
+        // The send's activity holds the time now; the staging one has nothing left to guard.
+        activity.end()
+
+        let outcome = await DirectSend.run(text: message, identity: identity, route: route, gate: gate)
+        guard settlement.claim() else { return }   // the expiry settled it
+        switch outcome {
+        case .sent:
+            committed = true
+            heartbeatTask?.cancel()
+            Self.recordSent(job: job, message: message, peer: peer.id, outbox: outbox, root: root)
+            end(.sent(device: device))
+        case .queue(_, let mayHaveArrived):
+            if mayHaveArrived {
+                await commit(state: .failed, lastError: Self.unconfirmedError)
+            } else {
+                await commit()
+            }
+        }
+    }
+
+    /// A text the sheet sent: the staged job goes, and the note is recorded for the app.
+    nonisolated private static func recordSent(job: UUID, message: String, peer: String, outbox: Outbox, root: URL) {
+        // Before the record: a crash in between loses only the app's copy of the message, and
+        // never leaves a staged job to be reported as interrupted.
+        do {
+            try outbox.remove(job, from: .staging)
+        } catch {
+            Diagnostics.log.error("remove staged: \(String(describing: error), privacy: .public)")
+        }
+        do {
+            let journal = try SentNotesJournal(root: root)
+            if try !journal.record(SentNote(id: job, peer: peer, text: message, sentAt: .now)) {
+                Diagnostics.log.notice("sent note not recorded: too many waiting")
+            }
+        } catch {
+            Diagnostics.log.error("sent note: \(String(describing: error), privacy: .public)")
+        }
+        OutboxSignal.post()
+    }
+
+    /// The send's expiry handler, synchronously: keeps the share for what the send got to. A send
+    /// whose call never started is committed as new, for the app to send by itself; one whose call
+    /// started as failed, which the app sends again only on a tap. Nil if nothing could be saved.
+    nonisolated private static func settleExpired(_ outcome: SendGate.Outcome, job: UUID, message: String,
+                                                  target: OutboxJob.Target, device: String,
+                                                  outbox: Outbox, root: URL) -> Ending? {
+        let mayHaveArrived: Bool
+        switch outcome {
+        case .sent:
+            recordSent(job: job, message: message, peer: target.peer, outbox: outbox, root: root)
+            return .sent(device: device)
+        case .queue(let reason, let arrived):
+            Diagnostics.log.notice("expired send: \(reason, privacy: .public); may have arrived: \(arrived, privacy: .public)")
+            mayHaveArrived = arrived
+        }
+        let saved = OutboxJob(id: job, target: target, payload: .text(message), compress: true,
+                              lastKnownState: mayHaveArrived ? .failed : .new,
+                              lastError: mayHaveArrived ? unconfirmedError : nil)
+        do {
+            try outbox.writeJob(saved, in: .staging)
+            try outbox.commit(job)
+        } catch {
+            Diagnostics.log.error("expired send: \(String(describing: error), privacy: .public)")
+            return nil
+        }
+        OutboxSignal.post()
+        return mayHaveArrived ? .unconfirmed(device: device) : .queued(device: device)
+    }
+
+    /// The send's activity ran out and its handler settled the share.
+    private func sendExpired(_ ending: Ending?) {
+        guard !closed else { return }
+        guard let ending else { return fail(Self.interruptedMessage) }
+        committed = true
+        heartbeatTask?.cancel()
+        end(ending)
+    }
+
+    /// Writes job.json and commits the job for the app. `state` is new, or failed for a text whose
+    /// call from the sheet may have arrived.
+    private func commit(state: OutboxJob.State = .new, lastError: String? = nil) async {
+        guard let outbox, !committed, !closed, phase == .committing || isSending else { return }
         let peer = chosenPeer
         let job: OutboxJob
         do {
@@ -350,7 +490,7 @@ final class ShareModel {
             let mediaOnly = if case .files(let list) = payload { list.allSatisfy { ItemKind(uti: $0.uti).isMedia } } else { false }
             job = OutboxJob(id: jobID,
                             target: peer.map { OutboxJob.Target(peer: $0.id, title: $0.title, address: $0.address) },
-                            payload: payload, compress: !mediaOnly, lastKnownState: .new)
+                            payload: payload, compress: !mediaOnly, lastKnownState: state, lastError: lastError)
             try outbox.writeJob(job, in: .staging)
             try outbox.commit(jobID)
         } catch {
@@ -371,6 +511,11 @@ final class ShareModel {
         let committedAt = Date.now
         OutboxSignal.post()
         Diagnostics.phase("committed")
+        if state == .failed, let device = deviceName(job.target) {
+            // The app does not send a failed text by itself, so there is nothing to wait for.
+            guard await notice(job, outbox: outbox) else { return end(.claimed) }
+            return end(.unconfirmed(device: device))
+        }
         await handOff(job, outbox: outbox, committedAt: committedAt)
     }
 
@@ -415,18 +560,22 @@ final class ShareModel {
 
     /// The app is not there to act: the sheet posts its own notification, if the app has not.
     private func queue(_ job: OutboxJob, outbox: Outbox) async {
-        let device = deviceName(job.target)
-        if !outbox.isNoticed(jobID) {
-            await ShareNotice.post(job: jobID, summary: noticeSummary(for: job), device: device)
-            // The app may have sent the job, and withdrawn its notification, while this one was
-            // on its way. The app removes the job before it withdraws, so whichever comes last
-            // removes the notification.
-            if !isPending(outbox) {
-                ShareNotice.withdraw(job: jobID)
-                return end(.claimed)
-            }
+        guard await notice(job, outbox: outbox) else { return end(.claimed) }
+        end(.queued(device: deviceName(job.target)))
+    }
+
+    /// Posts the job's notification unless the app has. False if the app took the job meanwhile.
+    private func notice(_ job: OutboxJob, outbox: Outbox) async -> Bool {
+        guard !outbox.isNoticed(jobID) else { return true }
+        await ShareNotice.post(job: jobID, summary: noticeSummary(for: job), device: deviceName(job.target))
+        // The app may have sent the job, and withdrawn its notification, while this one was
+        // on its way. The app removes the job before it withdraws, so whichever comes last
+        // removes the notification.
+        if !isPending(outbox) {
+            ShareNotice.withdraw(job: jobID)
+            return false
         }
-        end(.queued(device: device))
+        return true
     }
 
     /// In ready/ or sending/. ready/ is read again after sending/: a requeue between the first
@@ -496,6 +645,9 @@ final class ShareModel {
         setPhase(.handedOff(ending))
         // The hand-off is over, notice posted or not: a suspended sheet loses nothing now.
         activity.end()
+        sendActivity.end()
+        onBusy?(false)
+        if dismissedWhileSending { return done() }
         switch ending {
         case .claimed, .sent, .waitingInApp:
             // Long enough to read, then out of the way.
@@ -503,7 +655,7 @@ final class ShareModel {
                 try? await Task.sleep(for: .seconds(1.2))
                 done()
             }
-        case .notified, .queued:
+        case .notified, .queued, .unconfirmed:
             break   // waits for Done
         }
     }
@@ -514,10 +666,11 @@ final class ShareModel {
         !committed && !closed && (phase == .preparing || phase == .choosing || phase == .committing)
     }
 
-    /// Cancel: the staging folder goes, nothing is queued.
+    /// Cancel: the staging folder goes, nothing is queued. Not during a send, which settles the
+    /// staged job itself.
     func cancel() {
         guard !committed else { return done() }
-        guard !closed else { return }
+        guard !closed, !isSending else { return }
         closed = true
         stagingTask?.cancel()
         currentLoad?.cancel()
@@ -529,9 +682,14 @@ final class ShareModel {
     }
 
     /// The sheet went away without Cancel or Done (swiped down). A committed job is the app's
-    /// now; anything else is removed as on Cancel.
+    /// now; anything else is removed as on Cancel. A send is never cut short: the share still
+    /// settles, and then the sheet closes.
     func sheetDismissed() {
         guard !closed else { return }
+        if isSending {
+            dismissedWhileSending = true
+            return
+        }
         if committed { done() } else { cancel() }
     }
 
@@ -541,6 +699,7 @@ final class ShareModel {
         closed = true
         stopTasks()
         activity.end()
+        sendActivity.end()
         Diagnostics.phase("closed")
         if case .failed(let message) = phase {
             onCancel?(ShareFailure(message: message))
@@ -556,13 +715,20 @@ final class ShareModel {
         stopTasks()
         if !committed, let outbox { _ = try? outbox.remove(jobID, from: .staging) }
         activity.end()
+        sendActivity.end()
+        onBusy?(false)
         Diagnostics.log.notice("failed: \(message, privacy: .public)")
         setPhase(.failed(message))
+        if dismissedWhileSending { done() }
     }
 
     private func stopTasks() {
         heartbeatTask?.cancel()
         stopProgressUpdates()
+    }
+
+    private var isSending: Bool {
+        if case .sending = phase { true } else { false }
     }
 
     // MARK: For the view
@@ -695,11 +861,13 @@ final class ShareModel {
         case .preparing: "preparing"
         case .choosing: "choosing"
         case .committing: "committing"
+        case .sending: "sending"
         case .handedOff(.claimed): "handed off: claimed"
         case .handedOff(.sent): "handed off: sent"
         case .handedOff(.waitingInApp): "handed off: waiting in the app"
         case .handedOff(.notified): "handed off: notified"
         case .handedOff(.queued): "handed off: queued"
+        case .handedOff(.unconfirmed): "handed off: unconfirmed"
         case .failed: "failed"
         }
         Diagnostics.phase(name)

@@ -14,8 +14,11 @@ is a placeholder name.
 | `WarpCoreShare` | share extension, embedded in `WarpCoreiOS` | `com.streamx3.warpcore.ios.share` |
 
 The iOS app and its share extension share the App Group `group.com.streamx3.warpcore` (the
-outbox, see `OutboxKit/`). Signing for a device registers both App IDs and the group on your
-team (`-allowProvisioningUpdates`, with Xcode signed in to the account).
+outbox, see `OutboxKit/`). The extension also reads the app's group code in place: its
+`keychain-access-groups` lists the app's own application-identifier group, and it never writes
+the item. The app lists no keychain group, so its default group stays its application identifier.
+Signing for a device registers both App IDs and the group on your team (`-allowProvisioningUpdates`,
+with Xcode signed in to the account).
 
 ## Layout
 
@@ -34,8 +37,9 @@ Apps/
   macOS/                   app entry, Settings scene, menu-bar extra, Info.plist, entitlements
   iOS/                     app entry + delegate (scene phase → grace/suspend/resume), settings sheet,
                            OutboxCoordinator (sends what the share extension queued)
-  ShareExtension/          the share sheet target: stages shares into the outbox, no network
-  OutboxKit/               Foundation-only package shared by the app and the extension
+  ShareExtension/          the share sheet target: stages shares; sends texts and links itself,
+                           files via the outbox
+  OutboxKit/               Foundation and Security only, shared by the app and the extension
   Icon/                    the app icon: the owner's original, and the Icon Composer document
   Config/                  Signing*.xcconfig: include your git-ignored Signing.local.xcconfig
   API-NOTES.md             gaps and questions found while building against WarpCore

@@ -43,6 +43,18 @@ struct NoteItem: Identifiable, Hashable {
         date = .now
         isLocalEcho = true
     }
+
+    #if os(iOS)
+    /// A message the share sheet sent by itself. Not a local echo: no session ever echoes it, and
+    /// an echo of a later message with the same text must not replace it.
+    init(id: UUID, sent text: String, to peer: ConnectID, date: Date) {
+        self.id = id
+        self.peer = peer
+        direction = .outgoing
+        self.text = text
+        self.date = date
+    }
+    #endif
 }
 
 /// Where the group code stands. It lives in the Keychain, and reading it can wait on a system
@@ -775,6 +787,10 @@ final class AppModel {
     /// Appends `note`, forgetting the oldest notes beyond `maxNotes` or `maxNoteBytes`.
     private func keep(_ note: NoteItem) {
         notes.append(note)
+        trimNotes()
+    }
+
+    private func trimNotes() {
         var bytes = notes.reduce(0) { $0 + $1.text.utf8.count }
         var drop = 0
         while drop < notes.count - 1, notes.count - drop > Self.maxNotes || bytes > Self.maxNoteBytes {
@@ -921,6 +937,17 @@ final class AppModel {
         if !echoed { keep(NoteItem(sent: text, to: peer)) }
     }
 
+    /// Adds a message the share sheet sent by itself, once: false if a note with this id is here.
+    /// In date order, since a device page lists notes in the order they are kept.
+    @discardableResult
+    func addNoteSentFromShare(id: UUID, text: String, to peer: ConnectID, date: Date) -> Bool {
+        guard !notes.contains(where: { $0.id == id }) else { return false }
+        let index = notes.lastIndex { $0.date <= date }.map { $0 + 1 } ?? 0
+        notes.insert(NoteItem(id: id, sent: text, to: peer, date: date), at: index)
+        trimNotes()
+        return true
+    }
+
     /// Drops the record of a share whose job left sending/, and waits for the session to.
     func forgetQueuedRecord(_ id: TransferID) async {
         transfers[id] = nil
@@ -991,6 +1018,10 @@ final class AppModel {
         }
         store.saveWithoutGroupCode(new)
         settings = new
+        #if os(iOS)
+        // The sheet sends under this identity; its display name may have changed.
+        outbox?.publishIdentity()
+        #endif
         await updateSessionConfiguration()
     }
 

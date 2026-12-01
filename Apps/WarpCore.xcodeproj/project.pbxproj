@@ -14,6 +14,7 @@
 		1F473E6F68E9F44F1D349213 /* PeerList.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD8E7E1346654A31E1994A25 /* PeerList.swift */; };
 		1F582B435C005F936B1DC9F9 /* PeerList.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD8E7E1346654A31E1994A25 /* PeerList.swift */; };
 		24DD748E90D3426601F25A52 /* TransferRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8A8ECFA8338F8F1BE56B03A /* TransferRow.swift */; };
+		24E0ED494CE25CCC423B9142 /* DirectSend.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04776A1C7EC56337686E36DE /* DirectSend.swift */; };
 		254C432A94652330D59CD1CF /* PeerDetail.swift in Sources */ = {isa = PBXBuildFile; fileRef = 916A433C54476BE478C7D5EA /* PeerDetail.swift */; };
 		37956A5CCF2B80BAF2197D70 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B30ABB9E9C8F3B1279BDD15 /* RootView.swift */; };
 		39145DD4CE5F2C8E121233A0 /* Notifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DF0421AEFCF545DE965C17C /* Notifier.swift */; };
@@ -35,6 +36,7 @@
 		8AD2B80659B0B7397ADF8C20 /* OutboxSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29B34F4DF76D4EB32E2C1E73 /* OutboxSection.swift */; };
 		972ED3FA53D9CC0ED84F3BE9 /* Thumbnails.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1560469D5432E0BC44926425 /* Thumbnails.swift */; };
 		982292AD0F2E8B05058D66A9 /* ShareNotice.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6CCBE602A0919291D50CD9B /* ShareNotice.swift */; };
+		9A1040F2F4AEC4726DB87F5E /* WarpCore in Frameworks */ = {isa = PBXBuildFile; productRef = 037C13E014EBC35D798421B6 /* WarpCore */; };
 		A010D158A25733ECF1E378A2 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = F34A62006746B0B85BC02168 /* Keychain.swift */; };
 		C0B27F0F2BA54656B1A7266C /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B8E5968C11F13705B372A98 /* AppModel.swift */; };
 		C525F3BE6A3D3941B97B67D4 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B8E5968C11F13705B372A98 /* AppModel.swift */; };
@@ -80,6 +82,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		04776A1C7EC56337686E36DE /* DirectSend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectSend.swift; sourceTree = "<group>"; };
 		0D223C3A0642F7D795BE5B62 /* StagingActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StagingActivity.swift; sourceTree = "<group>"; };
 		11DE8039F8C923ABB984D5C0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		1560469D5432E0BC44926425 /* Thumbnails.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Thumbnails.swift; sourceTree = "<group>"; };
@@ -135,6 +138,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				642D9DBFD47AF234B753572A /* OutboxKit in Frameworks */,
+				9A1040F2F4AEC4726DB87F5E /* WarpCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -171,6 +175,7 @@
 			isa = PBXGroup;
 			children = (
 				F2D3074E5E2DB107E615D00A /* Diagnostics.swift */,
+				04776A1C7EC56337686E36DE /* DirectSend.swift */,
 				89944A128BC42A039929B4AC /* Info.plist */,
 				183CD8B83A2737940CA672CD /* ItemCollector.swift */,
 				B410751E3EC983E1B46AD28B /* ShareModel.swift */,
@@ -284,6 +289,7 @@
 			name = WarpCoreShare;
 			packageProductDependencies = (
 				0D3B75CDB99881D2529431A2 /* OutboxKit */,
+				037C13E014EBC35D798421B6 /* WarpCore */,
 			);
 			productName = WarpCoreShare;
 			productReference = DC6ED9FD08B5FA965115F3AE /* WarpCoreShare.appex */;
@@ -424,6 +430,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				01A1A5B59B01DD29742EA7C9 /* Diagnostics.swift in Sources */,
+				24E0ED494CE25CCC423B9142 /* DirectSend.swift in Sources */,
 				6E2D4DF1D053E7F765796D3F /* ItemCollector.swift in Sources */,
 				F338D91F241498E557519915 /* ShareModel.swift in Sources */,
 				982292AD0F2E8B05058D66A9 /* ShareNotice.swift in Sources */,
@@ -778,6 +785,10 @@
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		037C13E014EBC35D798421B6 /* WarpCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = WarpCore;
+		};
 		0D3B75CDB99881D2529431A2 /* OutboxKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = OutboxKit;

@@ -535,24 +535,8 @@ public struct Outbox: Sendable {
         }
     }
 
-    /// One `renamex_np(RENAME_EXCL)`. Returns false if the source has gone.
-    ///
-    /// The loser of a race between two identical moves can get EEXIST rather than ENOENT: the
-    /// winner's rename has already put the job at the destination. So EEXIST with the source gone
-    /// is "already gone" too; only EEXIST with the source still there is a real conflict.
     private func move(_ source: URL, to destination: URL) throws -> Bool {
-        if renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return true }
-        let code = errno
-        switch code {
-        case ENOENT:
-            return false
-        case EEXIST:
-            var info = stat()
-            if lstat(source.path, &info) != 0, errno == ENOENT { return false }
-            throw OutboxError.alreadyExists(destination.path)
-        default:
-            throw OutboxError.posix(operation: "rename", path: source.path, code: code)
-        }
+        try renameExclusive(source, to: destination)
     }
 
     /// One path component that names something inside items/.
@@ -602,6 +586,26 @@ public struct Outbox: Sendable {
         if info.st_mode & owner != owner {
             _ = fchmodat(AT_FDCWD, path, (info.st_mode & 0o7777) | owner, AT_SYMLINK_NOFOLLOW)
         }
+    }
+}
+
+/// One `renamex_np(RENAME_EXCL)`. Returns false if the source has gone.
+///
+/// The loser of a race between two identical moves can get EEXIST rather than ENOENT: the
+/// winner's rename has already put the item at the destination. So EEXIST with the source gone
+/// is "already gone" too; only EEXIST with the source still there is a real conflict.
+func renameExclusive(_ source: URL, to destination: URL) throws -> Bool {
+    if renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return true }
+    let code = errno
+    switch code {
+    case ENOENT:
+        return false
+    case EEXIST:
+        var info = stat()
+        if lstat(source.path, &info) != 0, errno == ENOENT { return false }
+        throw OutboxError.alreadyExists(destination.path)
+    default:
+        throw OutboxError.posix(operation: "rename", path: source.path, code: code)
     }
 }
 

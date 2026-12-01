@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //
 // OutboxKit: the code shared by the iOS app and its share extension (WarpCoreShare).
-// Foundation and Darwin only, and safe to link into an app extension.
+// Foundation, Darwin and Security only, and safe to link into an app extension.
 // Part of Warp Core (dev), a third-party, Warpinator-compatible app.
 // Not affiliated with Linux Mint or the Warpinator developers.
 
