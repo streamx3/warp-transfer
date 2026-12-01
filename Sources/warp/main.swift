@@ -37,6 +37,10 @@ struct Warp: AsyncParsableCommand {
                 try syncCommand.run()
             }
         } catch {
+            // A clean exit is ArgumentParser's own text: `warp --help` parses to a help command
+            // whose run() throws it. Printed as it is, on stdout; sanitizing it escaped every
+            // line break.
+            if exitCode(for: error) == .success { exit(withError: error) }
             let message = fullMessage(for: error)
             if !message.isEmpty {
                 FileHandle.standardError.write(Data((TerminalText.sanitized(message) + "\n").utf8))

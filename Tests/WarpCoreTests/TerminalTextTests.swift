@@ -104,4 +104,26 @@ private struct RogueRegistration: WireWarpRegistration.SimpleServiceProtocol {
         #expect(text.hasSuffix("\n"))
         #expect(text.contains("\\u{1B}]0;PWNED-TITLE"))
     }
+
+    /// Help is ArgumentParser's text: real line breaks on stdout, exit 0. It used to go through
+    /// the sanitizer, which printed every line break as "\u{A}".
+    @Test(arguments: [["--help"], ["help", "send"], ["send", "--help"]])
+    func helpPrintsAsItIs(_ arguments: [String]) throws {
+        let tool = try #require(Self.warpTool(), "build the warp tool first")
+        let process = Process()
+        process.executableURL = tool
+        process.arguments = arguments
+        let stderr = Pipe(), stdout = Pipe()
+        process.standardError = stderr
+        process.standardOutput = stdout
+        try process.run()
+        let out = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        _ = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+
+        #expect(process.terminationStatus == 0)
+        #expect(out.contains("USAGE: warp"), "\(out.debugDescription)")
+        #expect(out.split(separator: "\n").count > 3)
+        #expect(!out.contains("\\u{A}"))
+    }
 }
