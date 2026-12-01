@@ -16,7 +16,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "78663BD41CF51E8D4A04CCE2"
-               BuildableName = "Warp Core (dev).app"
+               BuildableName = "Warp Transfer.app"
                BlueprintName = "WarpCoreMac"
                ReferencedContainer = "container:WarpCore.xcodeproj">
             </BuildableReference>
@@ -32,7 +32,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "78663BD41CF51E8D4A04CCE2"
-            BuildableName = "Warp Core (dev).app"
+            BuildableName = "Warp Transfer.app"
             BlueprintName = "WarpCoreMac"
             ReferencedContainer = "container:WarpCore.xcodeproj">
          </BuildableReference>
@@ -55,7 +55,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "78663BD41CF51E8D4A04CCE2"
-            BuildableName = "Warp Core (dev).app"
+            BuildableName = "Warp Transfer.app"
             BlueprintName = "WarpCoreMac"
             ReferencedContainer = "container:WarpCore.xcodeproj">
          </BuildableReference>
@@ -72,7 +72,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "78663BD41CF51E8D4A04CCE2"
-            BuildableName = "Warp Core (dev).app"
+            BuildableName = "Warp Transfer.app"
             BlueprintName = "WarpCoreMac"
             ReferencedContainer = "container:WarpCore.xcodeproj">
          </BuildableReference>

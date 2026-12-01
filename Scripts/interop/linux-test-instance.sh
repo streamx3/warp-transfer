@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
-# Isolated Warpinator test instance for warp-core interop testing.
+# Isolated Warpinator test instance for warp-transfer interop testing.
 # Own settings (GSettings keyfile backend), own data dirs, private session bus, headless
 # (broadway) display and its own ports, so it runs beside the machine's own Warpinator without
 # touching it. Stop with ./linux-stop.sh.

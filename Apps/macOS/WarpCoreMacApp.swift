@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //
-// Warp Core (dev) for macOS. Third-party, Warpinator-compatible.
+// Warp Transfer for macOS. Third-party, Warpinator-compatible.
 // Not affiliated with Linux Mint or the Warpinator developers.
 
 import AppKit
@@ -13,7 +13,7 @@ struct WarpCoreMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
-        Window("Warp Core (dev)", id: "main") {
+        Window("Warp Transfer", id: "main") {
             RootView()
                 .environment(delegate.model)
                 .frame(minWidth: 680, minHeight: 440)
@@ -119,7 +119,7 @@ struct MenuBarLabel: View {
 
     var body: some View {
         // A Label, not a bare Image: VoiceOver reads the status item's name from it.
-        Label("Warp Core (dev)",
+        Label("Warp Transfer",
               systemImage: model.needsAttention ? "arrow.left.arrow.right.circle.fill" : "arrow.left.arrow.right.circle")
             .accessibilityValue(model.needsAttention ? "Something is waiting for you" : "")
             .onAppear {
@@ -155,12 +155,12 @@ struct MenuBarContent: View {
             Text("New group code not saved: previous one still in use")
         }
         Divider()
-        Button("Open Warp Core (dev)") { showWindow() }
+        Button("Open Warp Transfer") { showWindow() }
             .keyboardShortcut("o")
         SettingsLink { Text("Settings…") }
             .keyboardShortcut(",")
         Divider()
-        Button("Quit Warp Core (dev)") { NSApplication.shared.terminate(nil) }
+        Button("Quit Warp Transfer") { NSApplication.shared.terminate(nil) }
             .keyboardShortcut("q")
     }
 

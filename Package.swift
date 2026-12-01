@@ -1,13 +1,13 @@
 // swift-tools-version: 6.1
 // SPDX-License-Identifier: MPL-2.0
 //
-// warp-core: a third-party, Warpinator-compatible file transfer core for Apple platforms.
+// warp-transfer: a third-party, Warpinator-compatible file transfer core for Apple platforms.
 // Not affiliated with Linux Mint or the Warpinator developers.
 
 import PackageDescription
 
 let package = Package(
-    name: "warp-core",
+    name: "warp-transfer",
     platforms: [.macOS("15.0"), .iOS("18.0")],
     products: [
         .library(name: "WarpCore", targets: ["WarpCore"]),

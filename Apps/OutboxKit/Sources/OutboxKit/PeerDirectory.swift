@@ -176,7 +176,7 @@ public struct PeerDirectory: Sendable {
     }
 
     /// The saved devices in display order. A missing, corrupt or newer file reads as no devices:
-    /// the sheet then offers "Choose in Warp Core", and the app rewrites the file soon.
+    /// the sheet then offers "Choose in Warp Transfer", and the app rewrites the file soon.
     public func load() -> [PeerEntry] {
         guard let data = try? Data(contentsOf: url),
               let file = try? JSONFile.decoder().decode(File.self, from: data),

@@ -1,9 +1,8 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
-# Warp Core (dev): macOS and iOS apps
+# Warp Transfer: macOS and iOS apps
 
-Native SwiftUI apps on top of the `WarpCore` package in the repository root. **Warp Core (dev)**
-is a placeholder name.
+Native SwiftUI apps on top of the `WarpCore` package in the repository root.
 
 > Third-party, Warpinator-compatible. Not affiliated with Linux Mint or the Warpinator developers.
 
@@ -91,7 +90,7 @@ MAC_CODE_SIGN_IDENTITY = Apple Development
 
 **Keychain on ad-hoc builds.** The group code lives in the Keychain. The data-protection keychain
 needs a signing team, so ad-hoc macOS builds fall back to the login keychain. Each rebuild changes
-the ad-hoc signature, so macOS may ask once per build whether "Warp Core (dev)" may read its own
+the ad-hoc signature, so macOS may ask once per build whether "Warp Transfer" may read its own
 item. Click *Always Allow*. Signing the Mac app with a team (`MAC_CODE_SIGN_IDENTITY` above)
 gives it one identity across builds; the item the ad-hoc build saved may ask once more after the
 switch.

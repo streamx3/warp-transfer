@@ -15,7 +15,7 @@ public enum QueueReason: String, Sendable, Equatable {
     case files
     /// The text goes as "Shared text.txt", which needs an Accept.
     case asFile
-    /// "Choose in Warp Core (dev)".
+    /// "Choose in Warp Transfer".
     case noDevice
     /// The app has not seen the device in a way the sheet can use (`PeerEntry.directRoute`).
     case noRoute

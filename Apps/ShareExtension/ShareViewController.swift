@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //
-// The share extension of Warp Core (dev). Third-party, Warpinator-compatible.
+// The share extension of Warp Transfer. Third-party, Warpinator-compatible.
 // Not affiliated with Linux Mint or the Warpinator developers.
 
 import SwiftUI

@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Warp Core (dev)</string>
+	<string>Warp Transfer</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -13,7 +13,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Warp Core (dev)</string>
+	<string>Warp Transfer</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -29,6 +29,6 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>Third-party, Warpinator-compatible. Not affiliated with Linux Mint or the Warpinator developers. MPL-2.0.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Warp Core (dev) uses the local network to find nearby computers and exchange files with them.</string>
+	<string>Warp Transfer uses the local network to find nearby computers and exchange files with them.</string>
 </dict>
 </plist>

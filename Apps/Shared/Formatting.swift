@@ -167,7 +167,7 @@ enum Platform {
     }
 
     static var appName: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Warp Core (dev)"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Warp Transfer"
     }
 
     static var version: String {

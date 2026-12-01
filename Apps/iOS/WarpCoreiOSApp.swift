@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //
-// Warp Core (dev) for iOS and iPadOS. Third-party, Warpinator-compatible.
+// Warp Transfer for iOS and iPadOS. Third-party, Warpinator-compatible.
 // Not affiliated with Linux Mint or the Warpinator developers.
 
 import SwiftUI

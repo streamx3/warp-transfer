@@ -1,7 +1,7 @@
 # Interop harness
 
 Runs the real Warpinator (Linux Mint's app; we are not affiliated) as an **isolated test
-instance** on a Linux machine where it is installed, so warp-core can be tested against it
+instance** on a Linux machine where it is installed, so warp-transfer can be tested against it
 without touching that machine's own Warpinator settings.
 
 - Settings come from a GSettings *keyfile* under `~/warpcore-interop/config`, not dconf.

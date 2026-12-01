@@ -46,12 +46,12 @@ final class ShareModel {
     enum Destination: Hashable {
         /// A ConnectID from peers.json.
         case device(String)
-        /// "Choose in Warp Core (dev)".
+        /// "Choose in Warp Transfer".
         case app
     }
 
     /// The name on the Home Screen, as the app builds it (`Platform.appName`).
-    static let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Warp Core (dev)"
+    static let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Warp Transfer"
 
     struct Thumbnail: Identifiable {
         let id: Int
@@ -182,7 +182,7 @@ final class ShareModel {
         stagingTask = Task { await stage(planned, outbox: outbox) }
     }
 
-    /// The last-used device, if any; "Choose in Warp Core (dev)" when it is the only row.
+    /// The last-used device, if any; "Choose in Warp Transfer" when it is the only row.
     private func initialDestination() -> Destination? {
         if let first = peers.first, first.lastUsedAt != nil, first.lastState != .wrongGroupCode {
             return .device(first.id)
@@ -783,7 +783,7 @@ final class ShareModel {
         }
     }
 
-    /// "2 shares (1.1 GB) waiting in Warp Core (dev)"
+    /// "2 shares (1.1 GB) waiting in Warp Transfer"
     var pendingLine: String? {
         guard let pending, pending.count > 0 else { return nil }
         let size = Self.byteText(pending.bytes)

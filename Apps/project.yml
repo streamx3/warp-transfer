@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 #
-# XcodeGen spec for the Warp Core (dev) apps (macOS + iOS).
+# XcodeGen spec for the Warp Transfer apps (macOS + iOS).
 # Third-party, Warpinator-compatible. Not affiliated with Linux Mint or the Warpinator developers.
 #
 # Regenerate the project after editing this file:
@@ -22,7 +22,7 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
     # Placeholder name; never "Warpinator".
-    PRODUCT_NAME: "Warp Core (dev)"
+    PRODUCT_NAME: "Warp Transfer"
     PRODUCT_MODULE_NAME: WarpCoreApp
     # Signing: automatic. Team and Mac identity come from Config/Signing.local.xcconfig (git-ignored);
     # see Config/Signing.xcconfig and Config/SigningMac.xcconfig.
@@ -63,13 +63,13 @@ targets:
     info:
       path: macOS/Info.plist
       properties:
-        CFBundleDisplayName: "Warp Core (dev)"
-        CFBundleName: "Warp Core (dev)"
+        CFBundleDisplayName: "Warp Transfer"
+        CFBundleName: "Warp Transfer"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSApplicationCategoryType: public.app-category.utilities
         NSHumanReadableCopyright: "Third-party, Warpinator-compatible. Not affiliated with Linux Mint or the Warpinator developers. MPL-2.0."
-        NSLocalNetworkUsageDescription: "Warp Core (dev) uses the local network to find nearby computers and exchange files with them."
+        NSLocalNetworkUsageDescription: "Warp Transfer uses the local network to find nearby computers and exchange files with them."
         NSBonjourServices:
           - _warpinator._tcp
     entitlements:
@@ -114,8 +114,8 @@ targets:
     info:
       path: iOS/Info.plist
       properties:
-        CFBundleDisplayName: "Warp Core (dev)"
-        CFBundleName: "Warp Core (dev)"
+        CFBundleDisplayName: "Warp Transfer"
+        CFBundleName: "Warp Transfer"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
@@ -133,7 +133,7 @@ targets:
         # Received files land in Documents; these make it visible in the Files app.
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        NSLocalNetworkUsageDescription: "Warp Core (dev) uses the local network to find nearby computers and exchange files with them."
+        NSLocalNetworkUsageDescription: "Warp Transfer uses the local network to find nearby computers and exchange files with them."
         NSBonjourServices:
           - _warpinator._tcp
     # Only the App Group. Never add keychain-access-groups here: it would change the app's default
@@ -175,7 +175,7 @@ targets:
     info:
       path: ShareExtension/Info.plist
       properties:
-        CFBundleDisplayName: "Warp Core (dev)"
+        CFBundleDisplayName: "Warp Transfer"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSHumanReadableCopyright: "Third-party, Warpinator-compatible. Not affiliated with Linux Mint or the Warpinator developers. MPL-2.0."

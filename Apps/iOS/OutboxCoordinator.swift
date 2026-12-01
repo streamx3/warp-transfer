@@ -147,7 +147,7 @@ final class OutboxCoordinator {
     }
 
     /// Lists the jobs now, not when the drain gets to them: a drain may wait up to 15 s on each
-    /// offer to a device that does not answer, and the sheet has said "Waiting in Warp Core".
+    /// offer to a device that does not answer, and the sheet has said "Waiting in Warp Transfer".
     private func listNow() {
         reload()
         if isInFront { seenInFront.formUnion(entries.map(\.id)) }

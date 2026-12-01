@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //
-// Wire schema for warp-core: a third-party implementation that interoperates with
+// Wire schema for warp-transfer: a third-party implementation that interoperates with
 // Warpinator (by Linux Mint). Not affiliated with Linux Mint or the Warpinator developers.
 //
-// Written from the warp-core protocol specification. What has to match the deployed
+// Written from the warp-transfer protocol specification. What has to match the deployed
 // protocol is fixed: service names, method names, streaming shape, and for every field
 // its number, scalar type, label and message reference. Names of messages and fields, and
 // all commentary, are ours: names never travel on the wire.

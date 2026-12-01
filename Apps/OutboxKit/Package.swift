@@ -3,7 +3,7 @@
 //
 // OutboxKit: the code shared by the iOS app and its share extension (WarpCoreShare).
 // Foundation, Darwin and Security only, and safe to link into an app extension.
-// Part of Warp Core (dev), a third-party, Warpinator-compatible app.
+// Part of Warp Transfer, a third-party, Warpinator-compatible app.
 // Not affiliated with Linux Mint or the Warpinator developers.
 
 import PackageDescription

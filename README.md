@@ -1,4 +1,4 @@
-# warp-core
+# warp-transfer
 
 A **third-party**, **Warpinator-compatible** implementation of local-network file transfer for
 **macOS and iOS**, written in Swift: a shared core package, a command-line tool, and two SwiftUI
@@ -12,7 +12,7 @@ apps.
 
 ## Status
 
-Early development. The working name of the apps is **Warp Core (dev)**; it is a placeholder.
+Early development. The apps are called **Warp Transfer** (renamed from the placeholder "Warp Core (dev)" on 2026-12-02; bundle identifiers keep `com.streamx3.warpcore.*`).
 
 | Piece | State |
 |---|---|
