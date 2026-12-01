@@ -185,13 +185,23 @@ targets:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"
           NSExtensionAttributes:
-            # A dictionary, not a predicate: TRUEPREDICATE is rejected at review.
-            NSExtensionActivationRule:
-              NSExtensionActivationSupportsImageWithMaxCount: 100
-              NSExtensionActivationSupportsMovieWithMaxCount: 20
-              NSExtensionActivationSupportsFileWithMaxCount: 100
-              NSExtensionActivationSupportsWebURLWithMaxCount: 1
-              NSExtensionActivationSupportsText: true
+            # A predicate, because no dictionary key matches data that is not a file URL, an
+            # image or a movie: Safari's "Send As PDF" hands the page over as com.adobe.pdf data,
+            # and even NSExtensionActivationSupportsAttachmentsWithMaxCount did not offer the
+            # sheet for it (Simulator, iOS 27.2, 2026-12-01). The sheet sends any data or folder
+            # as a file, a URL as a link, and text as a message (ItemCollector.classify).
+            # At least one such attachment, at most 100 attachments per item (the old cap for
+            # photos and files). Not TRUEPREDICATE, which App Review rejects.
+            NSExtensionActivationRule: >-
+              SUBQUERY(extensionItems, $item,
+              $item.attachments.@count <= 100 AND
+              SUBQUERY($item.attachments, $attachment,
+              ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.data" OR
+              ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.directory" OR
+              ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" OR
+              ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.text"
+              ).@count >= 1
+              ).@count >= 1
     entitlements:
       path: ShareExtension/WarpCoreShare.entitlements
       properties:
