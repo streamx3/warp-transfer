@@ -3,6 +3,9 @@
 import Foundation
 import GRPCCore
 import GRPCNIOTransportHTTP2
+import NIOCore
+import NIOPosix
+import Synchronization
 import WarpWire
 
 typealias PosixClient = HTTP2ClientTransport.Posix
@@ -23,20 +26,93 @@ func resolvableTarget(_ ip: IPAddress, port: UInt16) -> any ResolvableTarget {
             : ResolvableTargets.IPv6.ipv6(address: ip.description, port: Int(port))
 }
 
+/// The TCP channels of one client, so that its owner can end a connect still pending. Nothing
+/// else does: cancelling the client or shutting it down leaves a connect running, and the
+/// transport keeps NIO's fixed 10 s connect timeout, so a dial to an address that never answers
+/// would hold `ClientHandle.shutdown` for 10 s.
+final class ClientChannels: Sendable {
+    private struct State {
+        var open: [ObjectIdentifier: any Channel] = [:]
+        var closed = false
+    }
+
+    private let state = Mutex(State())
+
+    /// Sets the transport's hook, which gets each channel before it connects.
+    func install(in config: inout PosixClient.Config) {
+        config.channelDebuggingCallbacks.onCreateTCPConnection = { [self] in track($0) }
+    }
+
+    private func track(_ channel: any Channel) -> EventLoopFuture<Void> {
+        let key = ObjectIdentifier(channel)
+        let added = state.withLock { state in
+            guard !state.closed else { return false }
+            state.open[key] = channel
+            return true
+        }
+        // A reconnect after `closeAll` never dials.
+        guard added else { return channel.eventLoop.makeFailedFuture(ChannelError.ioOnClosedChannel) }
+        channel.closeFuture.whenComplete { [self] _ in
+            state.withLock { _ = $0.open.removeValue(forKey: key) }
+        }
+        return channel.eventLoop.makeSucceededVoidFuture()
+    }
+
+    /// Closes the channels still connecting. No call has gone out on them.
+    func closeConnecting() {
+        for channel in state.withLock({ Array($0.open.values) }) where !channel.isActive {
+            channel.close(promise: nil)
+        }
+    }
+
+    /// Closes every channel, and any made later.
+    func closeAll() {
+        let all = state.withLock { state in
+            state.closed = true
+            return Array(state.open.values)
+        }
+        for channel in all { channel.close(promise: nil) }
+    }
+}
+
 /// One running gRPC client plus the task driving its connections.
 final class ClientHandle<Transport: ClientTransport>: Sendable {
     let client: GRPCClient<Transport>
     private let runner: Task<Void, Never>
+    private let channels: ClientChannels?
 
-    init(transport: Transport) {
+    /// `channels`: the transport's, when it was made with `ClientChannels.install`. Only
+    /// `shutdown` uses it.
+    init(transport: Transport, channels: ClientChannels? = nil) {
         let client = GRPCClient(transport: transport)
         self.client = client
+        self.channels = channels
         runner = Task { try? await client.runConnections() }
     }
 
     func close() {
         client.beginGracefulShutdown()
         runner.cancel()
+    }
+
+    /// Like `close`, but returns only once the connections have stopped: calls in flight get
+    /// `grace` to finish, then they are cut. For a caller that owns the event loop group and must
+    /// shut it down afterwards (`DirectNote`). With `channels`, a connect still pending ends at
+    /// once, and the whole shutdown within about `grace`.
+    func shutdown(grace: Duration = .seconds(1)) async {
+        client.beginGracefulShutdown()
+        channels?.closeConnecting()
+        let runner = runner
+        let channels = channels
+        let cutoff = Task {
+            try? await Task.sleep(for: grace)
+            guard !Task.isCancelled else { return }
+            DirectTrace.note("shutdown: grace over, cutting the connections")
+            runner.cancel()
+            channels?.closeAll()
+        }
+        await runner.value
+        cutoff.cancel()
     }
 
     deinit { close() }
@@ -51,7 +127,10 @@ final class PeerLink: Sendable {
     let handle: ClientHandle<PosixClient>
     let warp: WireWarp.Client<PosixClient>
 
-    init(address: IPAddress, port: UInt16, certificatePEM: String) throws {
+    /// `channels`: for a link that will be ended with `shutdown` (`DirectNote`).
+    init(address: IPAddress, port: UInt16, certificatePEM: String,
+         eventLoopGroup: any EventLoopGroup = .singletonMultiThreadedEventLoopGroup,
+         channels: ClientChannels? = nil) throws {
         let transport = try PosixClient(
             target: resolvableTarget(address, port: port),
             transportSecurity: .tls { tls in
@@ -64,19 +143,35 @@ final class PeerLink: Sendable {
             config: .defaults { config in
                 config.connection.keepalive = Keepalive.client
                 config.backoff = .init(initial: .milliseconds(500), max: .seconds(5), multiplier: 1.6, jitter: 0.2)
+                channels?.install(in: &config)
             },
             serviceConfig: ServiceConfig(methodConfig: [
                 MethodConfig(names: [MethodConfig.Name(service: "Warp")], maxResponseMessageBytes: 16 << 20),
-            ])
+            ]),
+            eventLoopGroup: eventLoopGroup
         )
         self.address = address
         self.port = port
         self.certificatePEM = certificatePEM
-        handle = ClientHandle(transport: transport)
+        handle = ClientHandle(transport: transport, channels: channels)
         warp = WireWarp.Client(wrapping: handle.client)
     }
 
     func close() { handle.close() }
+
+    /// Closes the channel and waits until it has stopped.
+    func shutdown(grace: Duration = .seconds(1)) async { await handle.shutdown(grace: grace) }
+
+    /// Returns once the channel has completed its TLS handshake and the peer answered a Ping,
+    /// which only the holder of the certificate's key can do. Deployed peers answer Ping from
+    /// anyone; one that does not implement it has still answered.
+    func prove(as caller: WireCaller, timeout: Duration) async throws {
+        do {
+            _ = try await warp.ping(caller, options: .timeout(timeout))
+        } catch let e as RPCError where e.code == .unimplemented {
+            // It answered: the channel is up.
+        }
+    }
 }
 
 /// Short-lived plaintext client for the registration service.
@@ -87,6 +182,25 @@ enum RegistrationCall {
         let handle = ClientHandle(transport: transport)
         defer { handle.close() }
         return try await body(WireWarpRegistration.Client(wrapping: handle.client))
+    }
+
+    /// Like `with`, on `group`, and it returns only once the client has stopped, so the caller
+    /// may then shut `group` down.
+    static func once<R: Sendable>(_ address: IPAddress, port: UInt16, on group: any EventLoopGroup,
+                                  grace: Duration = .seconds(1),
+                                  _ body: @Sendable (WireWarpRegistration.Client<PosixClient>) async throws -> R) async throws -> R {
+        let channels = ClientChannels()
+        let transport = try PosixClient(target: resolvableTarget(address, port: port), transportSecurity: .plaintext,
+                                        config: .defaults { channels.install(in: &$0) }, eventLoopGroup: group)
+        let handle = ClientHandle(transport: transport, channels: channels)
+        let result: Result<R, any Error>
+        do {
+            result = .success(try await body(WireWarpRegistration.Client(wrapping: handle.client)))
+        } catch {
+            result = .failure(error)
+        }
+        await handle.shutdown(grace: grace)
+        return try result.get()
     }
 }
 

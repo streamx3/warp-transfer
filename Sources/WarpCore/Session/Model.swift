@@ -27,6 +27,10 @@ public struct PeerSnapshot: Sendable, Hashable, Identifiable {
     public var displayName: String
     public var userName: String
     public var address: String?
+    /// TLS service port.
+    public var port: UInt16
+    /// Registration (certificate) port; 0 for a v1 peer, which has none.
+    public var authPort: UInt16
     public var apiVersion: String
     public var state: PeerState
     public var acceptsText: Bool
@@ -39,10 +43,11 @@ public struct PeerSnapshot: Sendable, Hashable, Identifiable {
 
     public init(id: ConnectID, hostname: String, displayName: String = "", userName: String = "",
                 address: String? = nil, apiVersion: String = "2", state: PeerState = .online,
-                acceptsText: Bool = true, isManual: Bool = false) {
+                acceptsText: Bool = true, isManual: Bool = false, port: UInt16 = 42000, authPort: UInt16 = 42001) {
         self.id = id; self.hostname = hostname; self.displayName = displayName; self.userName = userName
         self.address = address; self.apiVersion = apiVersion; self.state = state
         self.acceptsText = acceptsText; self.isManual = isManual
+        self.port = port; self.authPort = authPort
     }
 }
 

@@ -13,7 +13,7 @@ struct Warp: AsyncParsableCommand {
         commandName: "warp",
         abstract: "Send and receive files with Warpinator-compatible devices on the local network.",
         discussion: "Third-party implementation; not affiliated with Linux Mint or the Warpinator developers.",
-        subcommands: [Run.self, Send.self, Text.self, Peers.self, Cert.self, Identity.self],
+        subcommands: [Run.self, Send.self, Text.self, Note.self, Peers.self, Cert.self, Identity.self],
         defaultSubcommand: Run.self)
 
     /// ArgumentParser's own `main()`, except for how an error a command throws is printed.
@@ -298,6 +298,68 @@ extension Warp {
             }
             say("no online device matching \"\(to)\"")
             throw ExitCode(3)
+        }
+    }
+
+    /// What the iOS share sheet does: one message with no session of its own, under an
+    /// identity the receiver must already know.
+    struct Note: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Send one message without starting a session, as a known identity, then exit.",
+            discussion: """
+                The receiver keeps the message only if it knows the identity: upstream since its last \
+                start, this core only while connected to it. Nothing is announced or listened on.
+                """)
+
+        @Option(help: "Group code. Defaults to $WARP_GROUP_CODE, then the insecure default.")
+        var groupCode: String?
+
+        @Option(help: "IP address of the device.")
+        var to: String
+
+        @Option(help: "The device's TLS service port.")
+        var port: UInt16 = 42000
+
+        @Option(help: "The device's certificate/registration port.")
+        var authPort: UInt16 = 42001
+
+        @Option(name: .customLong("as"), help: "Identifier to send as. Defaults to this machine's stored one.")
+        var ident: String?
+
+        @Option(help: "Host name the device's certificate must carry.")
+        var expectHost: String?
+
+        @Option(help: "Seconds before giving up.")
+        var timeout: Double = 5
+
+        @Argument(help: "The message.")
+        var message: String
+
+        func validate() throws {
+            if message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw ValidationError("The message is empty.")
+            }
+            if !(timeout > 0 && timeout <= 60) { throw ValidationError("--timeout must be between 0 and 60 seconds.") }
+        }
+
+        func run() async throws {
+            // Read only: an identity is never made here, since the receiver would not know it.
+            let store = DefaultsStateStore(defaults: UserDefaults(suiteName: "com.streamx3.warpcore.cli") ?? .standard)
+            guard let id = ident.map(ConnectID.init(rawValue:)) ?? store.loadConnectID() else {
+                say("No stored identifier. Run `warp run` once, or pass --as.")
+                throw ExitCode(2)
+            }
+            let code = groupCode ?? ProcessInfo.processInfo.environment["WARP_GROUP_CODE"] ?? GroupKey.insecureDefaultCode
+            let target = DirectNote.Target(address: to, port: port, authPort: authPort, apiVersion: "2", hostname: expectHost)
+            let started = ContinuousClock.now
+            do {
+                try await DirectNote.send(message, as: id, to: target, groupCode: code, timeout: .seconds(timeout))
+                say("sent as \(id) in \(ContinuousClock.now - started)")
+            } catch {
+                say("not sent: \(error.localizedDescription)")
+                say(error.mayHaveArrived ? "it may have arrived" : "nothing was kept")
+                throw ExitCode(error.mayHaveArrived ? 5 : 1)
+            }
         }
     }
 

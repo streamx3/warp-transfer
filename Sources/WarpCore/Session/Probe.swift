@@ -19,10 +19,7 @@ public enum WarpProbe {
     /// with the group code.
     public static func certificate(at host: String, authPort: UInt16 = 42001, groupCode: String) async throws -> CertificateSummary {
         guard let ip = IPAddress(host) else { throw WarpError.invalidAddress(host) }
-        var query = WireCertQuery()
-        query.ip = ip.hostForURL
-        query.hostname = HostName.current()
-        let q = query
+        let q = CertificateRequest.query(asking: ip, hostname: HostName.current())
         let sealed = try await RegistrationCall.with(ip, port: authPort) {
             try await $0.requestCertificate(q, options: .timeout(.seconds(5))).box
         }

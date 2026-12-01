@@ -8,8 +8,15 @@ import WarpWire
 final class PeerRecord {
     var snapshot: PeerSnapshot
     var address: IPAddress?
-    var port: UInt16
-    var authPort: UInt16
+    /// Kept in the snapshot, so what is published can never drift from what is dialled.
+    var port: UInt16 {
+        get { snapshot.port }
+        set { snapshot.port = newValue }
+    }
+    var authPort: UInt16 {
+        get { snapshot.authPort }
+        set { snapshot.authPort = newValue }
+    }
     var link: PeerLink?
     var connectTask: Task<Void, Never>?
     var generation = 0
@@ -30,10 +37,9 @@ final class PeerRecord {
          apiVersion: String, manual: Bool) {
         snapshot = PeerSnapshot(id: id, hostname: hostname, displayName: "", userName: "",
                                 address: address?.description, apiVersion: apiVersion,
-                                state: .connecting, acceptsText: false, isManual: manual)
+                                state: .connecting, acceptsText: false, isManual: manual,
+                                port: port, authPort: authPort)
         self.address = address
-        self.port = port
-        self.authPort = authPort
     }
 }
 
@@ -43,20 +49,6 @@ struct DialTarget: Sendable {
     let authPort: UInt16
     let apiVersion: String
     let hostname: String
-}
-
-enum CertificateFetchError: Error, LocalizedError {
-    case wrongGroupCode
-    case noCertificate
-    case legacyTimeout
-
-    var errorDescription: String? {
-        switch self {
-        case .wrongGroupCode: "different group code"
-        case .noCertificate: "the device sent no usable certificate"
-        case .legacyTimeout: "no answer to the certificate request"
-        }
-    }
 }
 
 struct DuplexTimeout: Error, LocalizedError {
@@ -359,28 +351,12 @@ extension WarpSession {
         if target.apiVersion == "1" || target.authPort == 0 {
             sealed = try await LegacyRegistration.request(target.address, port: target.port)
         } else {
-            var q = WireCertQuery()
-            q.ip = target.address.hostForURL
-            q.hostname = await configuration.hostname
-            let query = q
+            let query = CertificateRequest.query(asking: target.address, hostname: await configuration.hostname)
             sealed = try await RegistrationCall.with(target.address, port: target.authPort) {
                 try await $0.requestCertificate(query, options: .timeout(.seconds(5))).box
             }
         }
-        let key = await groupKey
-        do {
-            let pem = try CertEnvelope.open(sealed, key: key)
-            guard let text = String(data: pem, encoding: .utf8), text.contains("BEGIN CERTIFICATE") else {
-                throw CertificateFetchError.noCertificate
-            }
-            return text
-        } catch CertEnvelope.OpenError.wrongGroupCode {
-            throw CertificateFetchError.wrongGroupCode
-        } catch let e as CertificateFetchError {
-            throw e
-        } catch {
-            throw CertificateFetchError.noCertificate
-        }
+        return try CertificateRequest.open(sealed, key: await groupKey)
     }
 
     /// Returns once `link` has completed its TLS handshake, which only the holder of the
@@ -392,11 +368,7 @@ extension WarpSession {
     /// them for as long as our duplex check took to fail. Deployed peers answer Ping from
     /// anyone; one that does not know it still answers.
     nonisolated func proveChannel(_ link: PeerLink) async throws {
-        do {
-            _ = try await link.warp.ping(await caller(), options: .timeout(.seconds(5)))
-        } catch let e as RPCError where e.code == .unimplemented {
-            // It answered: the channel is up.
-        }
+        try await link.prove(as: await caller(), timeout: .seconds(5))
     }
 
     /// Waits until the peer confirms it has its own channel to us.

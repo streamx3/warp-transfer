@@ -307,7 +307,7 @@ public actor WarpSession {
         return true
     }
 
-    private static func uptimeKey() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000 }
+    static func uptimeKey() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000 }
 
     func caller() -> WireCaller {
         var c = WireCaller()
