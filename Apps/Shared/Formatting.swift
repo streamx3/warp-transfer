@@ -148,13 +148,6 @@ extension TransferSnapshot {
     }
 }
 
-extension PeerSnapshot {
-    /// "andrii@mint-vm" or just the host name.
-    var identityLine: String {
-        userName.isEmpty ? hostname : "\(userName)@\(hostname)"
-    }
-}
-
 enum Platform {
     static var localNetworkSettingsPath: String {
         #if os(macOS)

@@ -109,7 +109,20 @@ switch.
   and stays open for the life of the process. On iOS it is the app's Documents folder, which
   appears in the Files app (`UIFileSharingEnabled`, `LSSupportsOpeningDocumentsInPlace`).
 - **Host name.** On macOS the app advertises the Bonjour local host name (System Configuration),
-  not `HostName.current()`, which blocked the main thread at launch. See `API-NOTES.md`.
+  not `HostName.current()`, which blocked the main thread at launch. See `API-NOTES.md`. In the
+  iOS Simulator it advertises the simulated device's name ("iPhone-15-Simulator"), not the Mac's
+  kernel host name; a real iPhone or iPad advertises "iOS-device".
+- **Device rows.** Each device shows a symbol for its kind, its own name (the user's full name
+  for upstream and the macOS app, "iPhone"/"iPad" for the iOS app), and under it which machine
+  it is: "host · type", e.g. "thinkbook · Linux" or "MacBook-Pro-2 · MacBook". A part that only
+  repeats the name is left out. Our apps state their kind in the DNS-SD TXT key `device-type`
+  (this port's addition; upstream ignores it). For upstream the kind is guessed from how
+  python-zeroconf announces it, and for a Windows default host name ("DESKTOP-…") from that name;
+  the device page then says "Probably Linux" and why. When the advertised host name is a
+  placeholder ("iOS-device"), the host shown is the one in the device's SRV record
+  ("Andrews-iPhone"). The rules live in WarpCore (`DeviceType`, `DeviceNames`, `PeerSnapshot`);
+  the share sheet shows what the app rendered into peers.json. The address, account name and
+  protocol version are on the device page only.
 - **Local Network permission.** The first launch triggers the system prompt
   (`NSLocalNetworkUsageDescription`, `NSBonjourServices = _warpinator._tcp`). If devices stay at
   "Connecting…", or none appear after a while, or the service fails, a banner points at the

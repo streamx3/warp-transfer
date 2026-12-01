@@ -145,9 +145,11 @@ private struct OutboxCardRow: View {
             }
             ForEach(others) { peer in
                 // The host name too: upstream's title is its user's name, the same on each machine.
-                let host = TerminalText.sanitized(peer.hostname)
-                Button(host.isEmpty || host.caseInsensitiveCompare(peer.title) == .orderedSame
-                       ? peer.title : "\(peer.title) · \(host)") { outbox.send(card.id, to: peer) }
+                let text = peer.shownHost.map { DeviceNames.sameWords($0, peer.title) ? peer.title : "\(peer.title) · \($0)" }
+                    ?? peer.title
+                Button { outbox.send(card.id, to: peer) } label: {
+                    Label(text, systemImage: peer.symbolName)
+                }
             }
         }
         .menuStyle(.button)

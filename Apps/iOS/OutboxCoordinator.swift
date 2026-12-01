@@ -756,7 +756,7 @@ final class OutboxCoordinator {
         guard let target else { return nil }
         let live = model?.peers[ConnectID(rawValue: target.peer)]
         let title = live?.title ?? target.title
-        let host = TerminalText.sanitized(live?.hostname ?? directory[target.peer]?.hostname ?? "")
+        let host = (live?.shownHost ?? directory[target.peer]?.shownHost ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return host.isEmpty || host.caseInsensitiveCompare(title) == .orderedSame ? title : host
     }
@@ -833,11 +833,18 @@ final class OutboxCoordinator {
         // The name and whether it takes messages come with the peer's machine info, which only an
         // online snapshot carries. Before that (connecting, after a relaunch) a snapshot has
         // placeholders, the host name and "no messages", which must not replace what was learnt
-        // last time: the sheet would show "iOS-device" and send a text to it as a file.
-        if peer.state == .online {
-            entry.title = peer.title
-            entry.acceptsText = peer.acceptsText
-        }
+        // last time: the sheet would show "iOS-device" and send a text to it as a file. The title
+        // of a device never seen online still follows the snapshot (`PeerEntry.take`).
+        if peer.state == .online { entry.acceptsText = peer.acceptsText }
+        // What the sheet shows, rendered here so the extension needs no rules of its own. A
+        // snapshot of a device known only by address keeps what discovery found before; the
+        // machine line is drawn from what is stored, against the stored title.
+        entry.take(PeerEntry.Look(title: peer.title, host: peer.shownHost, kind: peer.deviceType?.kind.label,
+                                  symbol: peer.symbolName, fromDiscovery: !peer.isManual),
+                   isOnline: peer.state == .online)
+        entry.machine = DeviceNames.machineLine(title: entry.title, host: entry.shownHost,
+                                                type: entry.kind.flatMap { $0.isEmpty ? nil : $0 })
+        // The raw host name: DirectRoute checks the certificate's CN against it.
         entry.hostname = TerminalText.sanitized(peer.hostname)
         if let address = peer.address {
             // Where the sheet can send a message itself; kept with the address they belong to.

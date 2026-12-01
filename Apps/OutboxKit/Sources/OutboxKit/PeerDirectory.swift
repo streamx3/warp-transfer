@@ -31,10 +31,21 @@ public struct PeerEntry: Codable, Sendable, Equatable, Identifiable {
     public var port: UInt16?
     public var authPort: UInt16?
     public var apiVersion: String?
+    /// How the sheet shows the device, rendered by the app with WarpCore's rules: the host name
+    /// to show ("" when there is none to show), the line under the title ("thinkbook · Linux",
+    /// may be ""), and the SF Symbol. Nil in files written before device types; `hostname` stays
+    /// the raw name that `directRoute` checks the certificate against.
+    public var host: String?
+    public var machine: String?
+    public var symbol: String?
+    /// The device type's label ("Linux"; "" when not known). The sheet does not show it: the app
+    /// keeps it to redraw `machine` when a snapshot leaves the type as it was (`take(_:isOnline:)`).
+    public var kind: String?
 
     public init(id: String, title: String, hostname: String, address: String? = nil, isManual: Bool = false,
                 acceptsText: Bool = true, lastState: LastState = .other, lastOnlineAt: Date? = nil,
-                lastUsedAt: Date? = nil, port: UInt16? = nil, authPort: UInt16? = nil, apiVersion: String? = nil) {
+                lastUsedAt: Date? = nil, port: UInt16? = nil, authPort: UInt16? = nil, apiVersion: String? = nil,
+                host: String? = nil, machine: String? = nil, symbol: String? = nil, kind: String? = nil) {
         self.id = id
         self.title = title
         self.hostname = hostname
@@ -47,6 +58,79 @@ public struct PeerEntry: Codable, Sendable, Equatable, Identifiable {
         self.port = port
         self.authPort = authPort
         self.apiVersion = apiVersion
+        self.host = host
+        self.machine = machine
+        self.symbol = symbol
+        self.kind = kind
+    }
+}
+
+extension PeerEntry {
+    /// Host names that say nothing about the machine. Keep in step with
+    /// `DeviceNames.placeholderHosts` in WarpCore, which this package does not link.
+    static let placeholderHosts: Set<String> = ["", "ios-device", "apple-device", "localhost"]
+
+    /// The host name to show: the one the app rendered, else (in an older file) the stored host
+    /// name unless it is a placeholder such as "iOS-device".
+    public var shownHost: String? {
+        if let host { return host.isEmpty ? nil : host }
+        let raw = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.placeholderHosts.contains(raw.lowercased()) ? nil : raw
+    }
+}
+
+extension PeerEntry {
+    /// How one snapshot of the device shows it, rendered by the app with WarpCore's rules.
+    public struct Look: Sendable, Equatable {
+        public var title: String
+        /// The host name to show; nil when there is none.
+        public var host: String?
+        /// The device type's label ("Linux"); nil when not known.
+        public var kind: String?
+        public var symbol: String
+        /// Whether the snapshot carries what DNS-SD said. A device known only by its address has
+        /// no SRV target and states no kind.
+        public var fromDiscovery: Bool
+
+        public init(title: String, host: String?, kind: String?, symbol: String, fromDiscovery: Bool) {
+            self.title = title
+            self.host = host
+            self.kind = kind
+            self.symbol = symbol
+            self.fromDiscovery = fromDiscovery
+        }
+    }
+
+    /// Takes the title, host, kind and symbol from a snapshot of the device. The app then draws
+    /// `machine` from what is stored.
+    ///
+    /// The title is taken while the device is online, since the device's own name comes with
+    /// its machine info. Before that a snapshot gives only the host name, which must not replace
+    /// a name learnt earlier. A device never seen online has no such name to lose, so its title
+    /// follows every snapshot. An older build titled such a device by its raw host name
+    /// ("DESKTOP-RSEBF7F", "iOS-device"), and the device may never come online to fix it.
+    ///
+    /// A snapshot of a device known only by its address does not blank what discovery found
+    /// before. Without an SRV target or a stated kind it would turn the host "Andrews-iPad" into
+    /// none and the iPad symbol into the generic one. It still sets what it does know: a host
+    /// name that is not a placeholder, a type guessed from that name. While it keeps what
+    /// discovery found, it keeps the title too ("iOS-device" would replace "Andrews-iPad").
+    public mutating func take(_ look: Look, isOnline: Bool) {
+        // `host` is nil only in an entry the app has not drawn yet: a new one, or one from a file
+        // written before device types.
+        let keepsFound = !look.fromDiscovery && host != nil
+        if isOnline || (lastOnlineAt == nil && !keepsFound) { title = look.title }
+        if keepsFound {
+            if let shown = look.host { host = shown }
+            if let label = look.kind {
+                kind = label
+                symbol = look.symbol
+            }
+        } else {
+            host = look.host ?? ""
+            kind = look.kind ?? ""
+            symbol = look.symbol
+        }
     }
 }
 

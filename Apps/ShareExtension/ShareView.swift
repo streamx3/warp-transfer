@@ -208,10 +208,10 @@ private struct PeerChoiceRow: View {
 
     var body: some View {
         let usable = peer.lastState != .wrongGroupCode
-        // The title is what the device calls itself, upstream's being its user's full name; the
-        // host name says which machine it is.
-        ChoiceRow(symbol: usable ? "desktopcomputer" : "lock.slash", title: peer.title,
-                  host: ShareModel.host(of: peer), detail: status.text,
+        // The title is what the device calls itself; the second line says which machine it is and
+        // what kind. A device on another group code keeps its symbol, dimmed, and says so.
+        ChoiceRow(symbol: peer.symbol ?? "desktopcomputer", title: peer.title,
+                  machine: ShareModel.machine(of: peer), detail: status.text,
                   detailTint: status.isOnline ? .green : .secondary, isSelected: isSelected, choose: choose)
             .disabled(!usable)
     }
@@ -221,13 +221,15 @@ private struct ChoiceRow: View {
     let symbol: String
     let title: String
     /// Shown before the detail, in the secondary colour.
-    var host: String? = nil
+    var machine: String? = nil
     let detail: String?
     var detailTint: Color = .secondary
     let isSelected: Bool
     let choose: () -> Void
 
     @Environment(\.isEnabled) private var isEnabled
+    /// Room for the widest symbol, macbook, about 1.7 times the font's size, at every text size.
+    @ScaledMetric(relativeTo: .title3) private var symbolWidth: CGFloat = 35
 
     var body: some View {
         Button(action: choose) {
@@ -235,21 +237,32 @@ private struct ChoiceRow: View {
                 Image(systemName: symbol)
                     .font(.title3)
                     .foregroundStyle(isEnabled ? Color.accentColor : .secondary)
-                    .frame(width: 28)
+                    .frame(width: symbolWidth)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .foregroundStyle(isEnabled ? .primary : .secondary)
                         .lineLimit(1)
-                    if host != nil || detail != nil {
+                    if machine != nil || detail != nil {
                         HStack(spacing: 0) {
-                            if let host {
-                                Text(detail == nil ? host : "\(host) · ")
+                            // When the line is too long, the machine gives way in its middle, so
+                            // the host's start and the type stay.
+                            if let machine {
+                                Text(machine)
                                     .foregroundStyle(.secondary)
+                                    .truncationMode(.middle)
                             }
+                            // The status keeps its room, and the separator stays with it.
                             if let detail {
-                                Text(detail)
-                                    .foregroundStyle(detailTint)
+                                HStack(spacing: 0) {
+                                    if machine != nil {
+                                        Text(verbatim: " · ")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(detail)
+                                        .foregroundStyle(detailTint)
+                                }
+                                .layoutPriority(1)
                             }
                         }
                         .font(.caption)

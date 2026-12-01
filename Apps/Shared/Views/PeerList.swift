@@ -107,31 +107,43 @@ struct PeerRow: View {
     let peer: PeerSnapshot
     let badge: Int
 
+    /// Room for the widest symbol, macbook, about 1.7 times the font's size, at every text size.
+    /// The title2 font is 22 pt on iOS and 17 pt on macOS.
+    #if os(macOS)
+    @ScaledMetric(relativeTo: .title2) private var symbolWidth: CGFloat = 30
+    #else
+    @ScaledMetric(relativeTo: .title2) private var symbolWidth: CGFloat = 38
+    #endif
+
     var body: some View {
+        // The device's own name, then which machine it is ("thinkbook · Linux"). The address is on
+        // the device page.
+        let machine = peer.machineLine
         HStack(spacing: 10) {
-            Image(systemName: "desktopcomputer")
+            // Hidden from VoiceOver like the share sheet's: the system's own description of a
+            // symbol can be wrong for the device ("PC desktop computer" for a laptop), and the
+            // machine line says the type in words.
+            Image(systemName: peer.symbolName)
                 .font(.title2)
                 .foregroundStyle(peer.state == .online ? Color.accentColor : .secondary)
-                .frame(width: 30)
+                .frame(width: symbolWidth)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(peer.title)
                     .font(.headline)
                     .lineLimit(1)
-                Text(addressLine)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                if !machine.isEmpty {
+                    Text(machine)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
                 PeerStateLabel(state: peer.state)
             }
         }
         .padding(.vertical, 2)
         .badge(badge)
-    }
-
-    /// "andrii@mint-vm · 192.168.56.2"
-    private var addressLine: String {
-        [peer.identityLine, peer.address].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 

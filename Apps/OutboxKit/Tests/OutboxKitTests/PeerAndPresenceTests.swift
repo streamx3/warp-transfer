@@ -196,3 +196,147 @@ import Testing
         #expect(reachable { $0.lastState = .other }.directRoute != nil)
     }
 }
+
+/// What the app renders for the sheet's rows: the host name to show, the machine line and the
+/// symbol. The raw host name stays what the route checks.
+@Suite struct PeerDisplayTests {
+    @Test func displayFieldsRoundTrip() throws {
+        let temp = try TempDir()
+        let directory = PeerDirectory(root: temp.url)
+        let entry = PeerEntry(id: "THINKBOOK-1", title: "Andrii Shellestov", hostname: "thinkbook",
+                              host: "thinkbook", machine: "thinkbook · Linux", symbol: "pc", kind: "Linux")
+        try directory.save([entry])
+        #expect(directory.load() == [entry])
+        let text = try String(contentsOf: directory.url, encoding: .utf8)
+        #expect(text.contains(#""machine":"thinkbook · Linux""#) && text.contains(#""symbol":"pc""#))
+        #expect(text.contains(#""kind":"Linux""#))
+    }
+
+    /// A peers.json written before device types reads with the new fields nil.
+    @Test func oldEntriesHaveNoDisplayFields() throws {
+        let temp = try TempDir()
+        let directory = PeerDirectory(root: temp.url)
+        let json = #"{"v":1,"peers":[{"id":"a","title":"iPad","hostname":"iOS-device","isManual":false,"#
+            + #""acceptsText":true,"lastState":"online"}]}"#
+        try Data(json.utf8).write(to: directory.url)
+        let loaded = try #require(directory.load().first)
+        #expect(loaded.host == nil && loaded.machine == nil && loaded.symbol == nil && loaded.kind == nil)
+        #expect(loaded.shownHost == nil)
+    }
+
+    @Test func shownHost() {
+        func entry(_ hostname: String, host: String?) -> PeerEntry {
+            PeerEntry(id: "x", title: "iPad", hostname: hostname, host: host)
+        }
+        #expect(entry("iOS-device", host: "Andrews-iPad").shownHost == "Andrews-iPad")
+        #expect(entry("thinkbook", host: "").shownHost == nil)
+        #expect(entry("thinkbook", host: nil).shownHost == "thinkbook")
+        for placeholder in ["iOS-device", "IOS-DEVICE", "apple-device", "localhost", "", "  "] {
+            #expect(entry(placeholder, host: nil).shownHost == nil)
+        }
+    }
+
+    /// The route still pins the certificate to the raw host name, never the shown one.
+    @Test func routeUsesTheRawHostName() {
+        let entry = PeerEntry(id: "IOS-DEVICE-1", title: "iPhone", hostname: "iOS-device", address: "192.168.1.20",
+                              acceptsText: true, lastState: .online, lastOnlineAt: t0, port: 42000, authPort: 42001,
+                              apiVersion: "2", host: "Andrews-iPhone", machine: "Andrews-iPhone", symbol: "iphone")
+        #expect(entry.directRoute?.hostname == "iOS-device")
+    }
+}
+
+/// How the app folds a snapshot into an entry: when the title follows it, and when what
+/// discovery found is kept.
+@Suite struct PeerEntryTakeTests {
+    typealias Look = PeerEntry.Look
+
+    /// The Simulator's entry from an older build: never online, titled by the Mac's host name.
+    @Test func neverOnlineEntryTakesTheNewTitle() {
+        var entry = PeerEntry(id: "DESKTOP-RSEBF7F-1", title: "DESKTOP-RSEBF7F", hostname: "DESKTOP-RSEBF7F",
+                              lastState: .wrongGroupCode)
+        entry.take(Look(title: "iPhone-15-Simulator", host: "iPhone-15-Simulator", kind: "iPhone", symbol: "iphone",
+                        fromDiscovery: true), isOnline: false)
+        #expect(entry.title == "iPhone-15-Simulator")
+        #expect(entry.host == "iPhone-15-Simulator" && entry.kind == "iPhone" && entry.symbol == "iphone")
+    }
+
+    /// First recorded from a registration ("iOS-device"), then found by discovery.
+    @Test func neverOnlineEntryFollowsDiscovery() {
+        var entry = PeerEntry(id: "IOS-DEVICE-1", title: "iOS-device", hostname: "iOS-device",
+                              lastState: .wrongGroupCode)
+        entry.take(Look(title: "iOS-device", host: nil, kind: nil, symbol: "desktopcomputer", fromDiscovery: false),
+                   isOnline: false)
+        #expect(entry.title == "iOS-device" && entry.host == "" && entry.kind == "")
+        entry.take(Look(title: "Andrews-iPad", host: "Andrews-iPad", kind: "iPad", symbol: "ipad", fromDiscovery: true),
+                   isOnline: false)
+        #expect(entry.title == "Andrews-iPad" && entry.host == "Andrews-iPad" && entry.symbol == "ipad")
+    }
+
+    /// A name learnt online is not replaced by the host name a later snapshot falls back to.
+    @Test func nameLearntOnlineStays() {
+        var entry = PeerEntry(id: "THINKBOOK-1", title: "thinkbook", hostname: "thinkbook")
+        entry.take(Look(title: "Andrii Shellestov", host: "thinkbook", kind: "Linux", symbol: "pc", fromDiscovery: true),
+                   isOnline: true)
+        entry.lastOnlineAt = t0
+        entry.take(Look(title: "thinkbook", host: "thinkbook", kind: "Linux", symbol: "pc", fromDiscovery: true),
+                   isOnline: false)
+        #expect(entry.title == "Andrii Shellestov" && entry.host == "thinkbook" && entry.kind == "Linux")
+    }
+
+    /// Our iPad dialled by address on a cold launch: no SRV target, no stated kind.
+    @Test func byAddressSnapshotKeepsWhatDiscoveryFound() {
+        let found = PeerEntry(id: "IOS-DEVICE-1", title: "iPad", hostname: "iOS-device", lastState: .online,
+                              lastOnlineAt: t0, host: "Andrews-iPad", machine: "Andrews-iPad", symbol: "ipad",
+                              kind: "iPad")
+        var entry = found
+        entry.take(Look(title: "iPad", host: nil, kind: nil, symbol: "desktopcomputer", fromDiscovery: false),
+                   isOnline: true)
+        #expect(entry == found)
+
+        // Upstream by address: its host name is known, its kind only from discovery.
+        var upstream = PeerEntry(id: "THINKBOOK-1", title: "Andrii Shellestov", hostname: "thinkbook",
+                                 lastOnlineAt: t0, host: "thinkbook", machine: "thinkbook · Linux", symbol: "pc",
+                                 kind: "Linux")
+        upstream.take(Look(title: "Andrii Shellestov", host: "thinkbook", kind: nil, symbol: "desktopcomputer",
+                           fromDiscovery: false), isOnline: true)
+        #expect(upstream.host == "thinkbook" && upstream.kind == "Linux" && upstream.symbol == "pc")
+    }
+
+    /// While it keeps what discovery found, a never-online entry keeps its title too.
+    @Test func byAddressSnapshotKeepsTheTitleOfANeverOnlineEntry() {
+        var entry = PeerEntry(id: "IOS-DEVICE-1", title: "Andrews-iPad", hostname: "iOS-device",
+                              lastState: .wrongGroupCode, host: "Andrews-iPad", machine: "iPad", symbol: "ipad",
+                              kind: "iPad")
+        entry.take(Look(title: "iOS-device", host: nil, kind: nil, symbol: "desktopcomputer", fromDiscovery: false),
+                   isOnline: false)
+        #expect(entry.title == "Andrews-iPad" && entry.host == "Andrews-iPad" && entry.symbol == "ipad")
+    }
+
+    /// What a by-address snapshot does know still wins: a real host name, a guessed type.
+    @Test func byAddressSnapshotSetsWhatItKnows() {
+        var entry = PeerEntry(id: "X-1", title: "Alex Doe", hostname: "old-name", lastOnlineAt: t0,
+                              host: "old-name", machine: "old-name", symbol: "desktopcomputer", kind: "")
+        entry.take(Look(title: "Alex Doe", host: "DESKTOP-ABC1234", kind: "Windows", symbol: "pc", fromDiscovery: false),
+                   isOnline: true)
+        #expect(entry.host == "DESKTOP-ABC1234" && entry.kind == "Windows" && entry.symbol == "pc")
+    }
+
+    /// With nothing drawn yet (a new entry, an older file), a by-address snapshot fills it in.
+    @Test func byAddressSnapshotFillsANewEntry() {
+        var entry = PeerEntry(id: "IOS-DEVICE-1", title: "iPad", hostname: "iOS-device", lastOnlineAt: t0)
+        entry.take(Look(title: "iPad", host: nil, kind: nil, symbol: "desktopcomputer", fromDiscovery: false),
+                   isOnline: true)
+        #expect(entry.host == "" && entry.kind == "" && entry.symbol == "desktopcomputer")
+    }
+
+    /// Discovery that states nothing means nothing is known: it replaces what was there.
+    @Test func discoveryReplacesEvenWithNothing() {
+        var entry = PeerEntry(id: "X-1", title: "Alex Doe", hostname: "gaming-rig", lastOnlineAt: t0,
+                              host: "DESKTOP-ABC1234", machine: "DESKTOP-ABC1234 · Windows", symbol: "pc",
+                              kind: "Windows")
+        entry.take(Look(title: "gaming-rig", host: "gaming-rig", kind: nil, symbol: "desktopcomputer",
+                        fromDiscovery: true), isOnline: false)
+        #expect(entry.title == "Alex Doe")
+        #expect(entry.host == "gaming-rig" && entry.kind == "" && entry.symbol == "desktopcomputer")
+    }
+}

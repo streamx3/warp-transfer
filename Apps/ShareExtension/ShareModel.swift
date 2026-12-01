@@ -795,9 +795,16 @@ final class ShareModel {
     /// The device's host name, when it says something its title does not. Upstream's title is its
     /// user's full name, the same for every machine that user has.
     static func host(of peer: PeerEntry) -> String? {
-        let host = peer.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty, host.caseInsensitiveCompare(peer.title) != .orderedSame else { return nil }
+        guard let host = peer.shownHost?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty,
+              host.caseInsensitiveCompare(peer.title) != .orderedSame else { return nil }
         return host
+    }
+
+    /// The line under the device's title: which machine it is and what kind ("thinkbook · Linux"),
+    /// as the app rendered it; from a file written before device types, the host name alone.
+    static func machine(of peer: PeerEntry) -> String? {
+        if let machine = peer.machine { return machine.isEmpty ? nil : machine }
+        return host(of: peer)
     }
 
     /// How the sheet's sentences and notification name a job's device: by host name, which says

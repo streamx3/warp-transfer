@@ -238,16 +238,21 @@ struct PeerHeader: View {
     let peer: PeerSnapshot
 
     var body: some View {
+        let machine = peer.machineLine
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
-                Image(systemName: "desktopcomputer")
+                // Hidden from VoiceOver, as in the list: the Device row says the type in words.
+                Image(systemName: peer.symbolName)
                     .font(.system(size: 34))
                     .foregroundStyle(peer.state == .online ? Color.accentColor : .secondary)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(peer.title)
                         .font(.title2.weight(.semibold))
-                    Text(peer.identityLine)
-                        .foregroundStyle(.secondary)
+                    if !machine.isEmpty {
+                        Text(machine)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -257,6 +262,22 @@ struct PeerHeader: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if let type = peer.deviceType {
+                LabeledContent("Device", value: type.detail)
+                if let reason = type.reason {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let host = peer.shownHost {
+                LabeledContent("Host name", value: host)
+                    .textSelection(.enabled)
+            }
+            if !peer.userName.isEmpty {
+                LabeledContent("Account", value: TerminalText.sanitized(peer.userName))
             }
             LabeledContent("Address", value: peer.address ?? "Unknown")
                 .textSelection(.enabled)
