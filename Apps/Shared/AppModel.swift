@@ -448,7 +448,7 @@ final class AppModel {
         // While the links are still up, so that each device's row reads "cancelled by sender".
         // On the expiration path this runs only after the next thaw, when the row has usually died
         // with the connection ("Connection has been lost"); the keys are cleared either way.
-        if !withdrawals.isEmpty { enqueue { [weak self] in await self?.withdrawQueued(withdrawals) } }
+        if !withdrawals.isEmpty { enqueue { [weak self] in _ = await self?.withdrawQueued(withdrawals) } }
         enqueue { [weak self] in
             await session.suspend()
             // The outbox offers nothing until now, even if the app is in front again: the resume
@@ -1004,13 +1004,22 @@ final class AppModel {
     /// step takes about that long however many there are. No pull of these can start (their gates
     /// said so), so a cancel only withdraws. Not through `cancel(_:)` and its `mayCancel` guard: a
     /// retry still building its plan is withdrawn as well, and the core then never offers it.
-    func withdrawQueued(_ ids: [TransferID]) async {
+    ///
+    /// Returns each record's final state as the session has it (none for a record it no longer
+    /// holds). One that had ended already is left as it is: declined, it was declined first.
+    @discardableResult
+    func withdrawQueued(_ ids: [TransferID]) async -> [TransferID: TransferState] {
         let session = session
         let bound = OutboxCoordinator.withdrawRPC
-        await withTaskGroup(of: Void.self) { group in
+        return await withTaskGroup(of: (TransferID, TransferState?).self) { group in
             for id in ids {
-                group.addTask { _ = await session.cancel(id, rpcTimeout: bound) }
+                group.addTask { (id, await session.cancel(id, rpcTimeout: bound)) }
             }
+            var ended: [TransferID: TransferState] = [:]
+            for await (id, state) in group {
+                ended[id] = state
+            }
+            return ended
         }
     }
 

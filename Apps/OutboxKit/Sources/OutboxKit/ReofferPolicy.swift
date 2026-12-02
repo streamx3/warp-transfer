@@ -35,6 +35,18 @@ public enum ReofferDecision: Sendable, Equatable {
     case never
 }
 
+/// What becomes of a share whose offer the app withdrew while the offer call was still out
+/// (decision 10), once the call is back and its device has been told
+/// (`ReofferPolicy.settlement(ofWithdrawnCall:receiverDeclined:)`).
+public enum WithdrawnCallSettlement: Sendable, Equatable {
+    /// The receiver declined the offer before the withdrawal reached it: write this job.json
+    /// (declined), then remove the job, as after any decline.
+    case declined(OutboxJob)
+    /// Forget the record, so no Retry is left under its key, and put the job back in ready/ as
+    /// recorded for the withdrawal: it goes out again under a new key, or waits for a tap.
+    case requeue
+}
+
 /// Whether and how a queued job is offered again. Pure.
 ///
 /// `autoAttempts` counts automatic *re-offers*: the first offer of a new job is not one. The
@@ -116,6 +128,22 @@ public enum ReofferPolicy {
         settled.offer = nil
         if settled.lastKnownState == .new { settled.lastKnownState = .waiting }
         return settled
+    }
+
+    /// How a share whose offer was withdrawn while its call was still out is settled (decision
+    /// 10), once the call is back and its device has been told. `job` is as recorded for the
+    /// withdrawal (`afterWithdrawal`); `receiverDeclined`: its record had ended declined.
+    ///
+    /// The app learns which record the call made only once the call is back, so a decline that
+    /// came meanwhile is in the record alone, not in job.json. It stands: requeued, the share
+    /// would go out again by itself under a new key, a new row and a fresh prompt on the device
+    /// whose user refused it.
+    public static func settlement(ofWithdrawnCall job: OutboxJob, receiverDeclined: Bool) -> WithdrawnCallSettlement {
+        guard receiverDeclined else { return .requeue }
+        var declined = job
+        declined.lastKnownState = .declined
+        declined.lastError = nil
+        return .declined(declined)
     }
 
     /// The `autoAttempts` to store after acting on `decision`: one more for an automatic offer

@@ -206,6 +206,38 @@ import Testing
         #expect(ReofferPolicy.autoAttempts(afterActingOn: .offer(reuseKey: nil), for: settled, trigger: .automatic) == 1)
     }
 
+    /// An offer withdrawn while its call was still out, as `sendFiles` records it before telling
+    /// the device. The receiver declined it before the withdrawal reached it, which only its
+    /// record says: the decline stands, and nothing offers the share again, by itself or on a tap.
+    /// Not declined, it goes back to the queue as recorded, and out again under a new key.
+    @Test(arguments: [OutboxJob.State.new, .waiting, .failed])
+    func aDeclineThatCrossedTheWithdrawalStands(_ before: OutboxJob.State) {
+        var withdrawn = ReofferPolicy.afterWithdrawal(of: Self.offered(before, attempts: before == .new ? 0 : 1),
+                                                      pullStarted: false)
+        withdrawn.lastKnownState = .failed
+        withdrawn.lastError = "Withdrawn"
+
+        let settled = ReofferPolicy.settlement(ofWithdrawnCall: withdrawn, receiverDeclined: true)
+        guard case .declined(let declined) = settled else {
+            Issue.record("requeued: \(settled)")
+            return
+        }
+        var expected = withdrawn
+        expected.lastKnownState = .declined
+        expected.lastError = nil
+        #expect(declined == expected)
+        for held in [HeldTransfer.none, .ended] {
+            let (automatic, tap) = Self.decideBoth(declined, held: held)
+            #expect(automatic == .never, "held: \(held)")
+            #expect(tap == .never, "held: \(held)")
+        }
+
+        #expect(ReofferPolicy.settlement(ofWithdrawnCall: withdrawn, receiverDeclined: false) == .requeue)
+        for held in [HeldTransfer.none, .ended] {
+            #expect(Self.decideBoth(withdrawn, held: held).automatic == .offer(reuseKey: nil), "held: \(held)")
+        }
+    }
+
     /// The receiver started pulling before the withdrawal: the job may arrive, so it waits for a
     /// tap, and a tap sends it under a new key.
     @Test(arguments: [OutboxJob.State.waiting, .new, .failed, .transferring])

@@ -637,14 +637,28 @@ final class OutboxCoordinator {
                                                      mayStart: { gate.startPull() })
                 if gate.isWithdrawn {
                     // The app left the network while the offer was on its way: no pull can start,
-                    // so it is withdrawn and goes out again under a new key.
+                    // so it is withdrawn and goes out again under a new key. Recorded first:
+                    // telling the device may take `withdrawRPC`, and the process may be frozen
+                    // meanwhile.
                     job = ReofferPolicy.afterWithdrawal(of: job, pullStarted: false)
                     job.lastKnownState = .failed
                     job.lastError = Self.withdrawnText
                     write(job, in: .sending)
-                    await model.withdrawQueued([tid])
-                    await model.forgetQueuedRecord(tid)
-                    requeue(job.id)
+                    // A record that has ended already is left as it is, and says how. The receiver
+                    // may have declined before the withdrawal reached it; that event came before
+                    // `map`, so only the record knows, and the decline stands.
+                    let ended = await model.withdrawQueued([tid])[tid] ?? model.transfers[tid]?.state
+                    let settlement = ReofferPolicy.settlement(ofWithdrawnCall: job,
+                                                              receiverDeclined: ended == .cancelledByReceiver)
+                    switch settlement {
+                    case .declined(let declined):
+                        // Marked first, as in `apply`; its record stays, as any declined share's.
+                        write(declined, in: .sending)
+                        finish(declined.id)
+                    case .requeue:
+                        await model.forgetQueuedRecord(tid)
+                        requeue(job.id)
+                    }
                     return
                 }
                 map(tid, to: job.id)
