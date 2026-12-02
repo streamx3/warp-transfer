@@ -58,6 +58,41 @@ extension SentFilesRecord: Codable, JournalRecord {
     }
 }
 
+/// What the app does with a `SentFilesRecord` (18.10 step 2, P3). Pure.
+///
+/// A share the sheet delivered only marks its device used (decision 9). The record also settles
+/// a job the app took over before the sheet could remove it, under the same id: that job was
+/// delivered after all, so it goes, and the record after it.
+public enum SentFilesImport {
+    public enum Action: Sendable, Equatable {
+        /// Leave the record for a later import.
+        case keep
+        /// Remove the job from this folder, then the record.
+        case removeJob(Outbox.Folder)
+        /// Remove the record: no job is left.
+        case removeRecord
+    }
+
+    /// - Parameters:
+    ///   - place: where the job with the record's id is (`Outbox.place(of:)`).
+    ///   - inUse: the app is offering that job again, or about to act on it. Its record waits for
+    ///     the offer to end, rather than pull the folder from under the transfer.
+    public static func action(jobAt place: Outbox.JobPlace?, inUse: Bool) -> Action {
+        switch place {
+        case nil:
+            .removeRecord
+        // The sheet's own, or in the app's sweep, which removes a job that has a record (`isSent`).
+        // The record stays until then: without it, the sweep would hand the job to the app.
+        case .sheet?, .takeover?:
+            .keep
+        case .ready?:
+            inUse ? .keep : .removeJob(.ready)
+        case .sending?:
+            inUse ? .keep : .removeJob(.sending)
+        }
+    }
+}
+
 /// `SentFiles/<id>.json`: one file per share of files the sheet delivered. Built exactly like
 /// `SentNotesJournal`: written whole by one RENAME_EXCL, never overwritten, at most `maxPending`
 /// waiting; the app reads a record, acts on it, then deletes it.

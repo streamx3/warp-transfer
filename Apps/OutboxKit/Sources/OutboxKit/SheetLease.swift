@@ -70,10 +70,32 @@ public struct SheetLease: Sendable, Equatable {
             || abs(now.timeIntervalSince(renewedAt)) >= DirectFileLimits.takeover.timeInterval
     }
 
+    /// Renewed, or released, less than `DirectFileLimits.recentLease` (2 min) from `now`, either
+    /// way, by a sheet of this boot (when either boot is unknown, time alone decides). A live
+    /// lease is recent. The app's 2-minute rules (18.10 step 2, P2 and P4): while a sheet holds
+    /// the ports or has just let them go, a failed start of the app's session is retried, and
+    /// the app keeps its stored ConnectID.
+    public func isRecent(now: Date, boot current: String?) -> Bool {
+        bootMatches(current) && abs(now.timeIntervalSince(renewedAt)) < DirectFileLimits.recentLease.timeInterval
+    }
+
     /// The sheet's progress, 0...1, or nil before the total is known.
     public var progress: Double? {
         guard total > 0 else { return nil }
         return min(Double(bytes) / Double(total), 1)
+    }
+
+    /// `progress` once the receiver pulls (pulling, settling); nil before, when the bytes say
+    /// nothing yet.
+    public var pullProgress: Double? {
+        stage == .pulling || stage == .settling ? progress : nil
+    }
+
+    /// How far the sheet has got with `job`, for the app's "Sending from the share sheet" card:
+    /// nil unless this lease is live and names that job.
+    public func progress(of job: UUID, now: Date, boot current: String?) -> SheetProgress? {
+        guard self.job == job, isLive(now: now, boot: current) else { return nil }
+        return SheetProgress(stage: stage, fraction: pullProgress)
     }
 
     /// The same sheet's lease: same job and pid.
@@ -84,6 +106,18 @@ public struct SheetLease: Sendable, Equatable {
     private func bootMatches(_ current: String?) -> Bool {
         guard let current, !current.isEmpty, !boot.isEmpty else { return true }
         return current == boot
+    }
+}
+
+/// A running sheet's stage with one job, as the app shows it.
+public struct SheetProgress: Sendable, Equatable {
+    public var stage: SheetLease.Stage
+    /// 0...1 once the receiver pulls and the total is known; nil before.
+    public var fraction: Double?
+
+    public init(stage: SheetLease.Stage, fraction: Double?) {
+        self.stage = stage
+        self.fraction = fraction
     }
 }
 

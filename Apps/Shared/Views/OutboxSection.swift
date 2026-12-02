@@ -109,11 +109,26 @@ private struct OutboxCardRow: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
+        case .fromShareSheet(let step, let progress):
+            Text("Sending from the share sheet")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let step {
+                Text(step)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let progress {
+                ProgressView(value: progress)
+            }
         }
     }
 
     @ViewBuilder private var actions: some View {
         switch card.status {
+        case .fromShareSheet:
+            // The sheet owns the share until it ends or the app takes it over.
+            EmptyView()
         case .waitingForAccept, .sending:
             if card.activeTransfer != nil {
                 Button("Cancel") { outbox.cancel(card.id) }

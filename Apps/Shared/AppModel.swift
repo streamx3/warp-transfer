@@ -4,6 +4,7 @@ import Foundation
 import Observation
 import WarpCore
 #if os(iOS)
+import OutboxKit
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -90,6 +91,17 @@ private extension TransferState {
 }
 #endif
 
+#if os(iOS)
+/// What the lease gate left for the next foreground: the app left the front while it waited, and
+/// nothing starts in the background because of a wait (`AppModel.yieldToSheet`).
+private enum DeferredStart {
+    /// `session.resume()`.
+    case resume
+    /// `session.start()`, after `resume()` (which does nothing unless the session is suspended).
+    case start
+}
+#endif
+
 /// Where the app stands between the foreground and iOS freezing it.
 enum BackgroundPhase {
     case foreground
@@ -153,6 +165,12 @@ final class AppModel {
     private(set) var selectedPeer: ConnectID?
     var alert: AppAlert?
 
+    /// iOS: shown by the status banner in place of the service's state while a share sheet sends
+    /// files on this app's ports (vault §18.10 step 2): "Finishing a share from the share sheet…
+    /// 62%" while the app waits to start its session, then "Waiting for the share sheet to let go
+    /// of the network…" while a failed start is tried again. Always nil on macOS.
+    private(set) var sheetWait: String?
+
     /// When the service last entered `.running`.
     private(set) var runningSince: Date?
     /// When each peer started failing to connect (`.connecting` or `.unreachable`).
@@ -180,6 +198,17 @@ final class AppModel {
     /// Sends what the share extension queued. Set by the app delegate before launch finishes,
     /// so before any view reads it.
     @ObservationIgnored private(set) var outbox: OutboxCoordinator?
+    /// A share sheet sending files on this app's ports; nil without the App Group.
+    @ObservationIgnored private let shareSheet: SheetLink?
+    /// The lease gate's episode: its wait before a start, and its retries after a failed one.
+    @ObservationIgnored private var startGate = AppStartGate()
+    /// The next retry of a start that failed while a share sheet may have held the ports.
+    @ObservationIgnored private var startRetry: Task<Void, Never>?
+    @ObservationIgnored private var deferredStart: DeferredStart?
+    /// The ports the session was last started with, or starts with next, for identity.json: a
+    /// share sheet sending files binds the same two, and the second bind fails (vault §18.10 step
+    /// 2). nil while a change of ports is applied, so no sheet binds the two being left.
+    @ObservationIgnored private(set) var sessionPorts: AppIdentity.Ports?
     #endif
     @ObservationIgnored let notifier = Notifier()
     /// macOS: brings the main window back (set by a view that has `openWindow`).
@@ -216,9 +245,18 @@ final class AppModel {
         pendingSettings = settings
         self.hostname = hostname
         downloadDirectory = downloads.url
-        session = WarpSession(configuration: settings.configuration(hostname: hostname,
-                                                                    downloadDirectory: downloads.url),
-                              store: DefaultsStateStore(defaults: defaults))
+        let configuration = settings.configuration(hostname: hostname, downloadDirectory: downloads.url)
+        #if os(iOS)
+        // The share sheet sends files under this ConnectID and on these ports (vault §18.10 step 2).
+        let root = try? AppGroup.root()
+        let base = DefaultsStateStore(defaults: defaults)
+        let stateStore: any WarpStateStore = root.map { SheetAwareStateStore(base: base, root: $0) } ?? base
+        shareSheet = root.map { SheetLink(root: $0) }
+        sessionPorts = AppIdentity.Ports(port: configuration.port, authPort: configuration.authPort)
+        #else
+        let stateStore = DefaultsStateStore(defaults: defaults)
+        #endif
+        session = WarpSession(configuration: configuration, store: stateStore)
         OutgoingFiles.removeLeftovers()
     }
 
@@ -253,7 +291,11 @@ final class AppModel {
         enqueue { [weak self] in
             guard let self, let configuration = await self.loadGroupCode() else { return }
             await session.update(configuration: configuration)
+            #if os(iOS)
+            await self.startBehindSheet()
+            #else
             await session.start()
+            #endif
         }
     }
 
@@ -296,10 +338,17 @@ final class AppModel {
         case .ready: break
         }
         let session = session
+        #if os(iOS)
+        enqueue { [weak self] in
+            await session.stop()
+            await self?.startBehindSheet(newEpisode: true)
+        }
+        #else
         enqueue {
             await session.stop()
             await session.start()
         }
+        #endif
     }
 
     /// iOS: the app went to the background. It stays reachable for `backgroundGrace`, so a
@@ -336,10 +385,13 @@ final class AppModel {
         guard isStarted else { return }
         #if os(iOS)
         // Whatever the phase was: every return to the front renews the share sheet's lease on
-        // the app and sends what waits.
+        // the app and sends what waits, and takes up what the lease gate left (after the resume
+        // queued below, which it may need).
+        let wasAway = backgroundPhase != .foreground
         defer {
             updateIdleTimer()
             outbox?.appEnteredForeground()
+            backInFrontForSheet(wasAway: wasAway)
         }
         #endif
         switch backgroundPhase {
@@ -358,9 +410,11 @@ final class AppModel {
             #if os(iOS)
             // In front again: the suspend still draining in the chain needs no background time.
             endBackgroundTask()
-            #endif
+            enqueue { [weak self] in await self?.resumeBehindSheet() }
+            #else
             let session = session
             enqueue { await session.resume() }
+            #endif
         }
     }
 
@@ -372,6 +426,8 @@ final class AppModel {
         appendLog("\(reason): leaving the network")
         #if os(iOS)
         outbox?.networkSuspended()
+        // Off the network on purpose: no retry of a start that failed while a sheet ran.
+        endSheetEpisode()
         #endif
         // Offers die with the session (it fails them on suspend), and their buttons with them.
         // Withdrawn here rather than from the resulting events: on the expiration path those are
@@ -462,6 +518,9 @@ final class AppModel {
             } else {
                 runningSince = nil
             }
+            #if os(iOS)
+            followStartForSheet(newStatus)
+            #endif
 
         case .peer(let peer):
             let old = peers[peer.id]
@@ -971,6 +1030,183 @@ final class AppModel {
             UIApplication.shared.isIdleTimerDisabled = keepAwake
         }
     }
+
+    // MARK: A share sheet on this app's ports (iOS)
+
+    // A share sheet may send files itself while the app is unreachable, with a short-lived session
+    // under this app's ConnectID on its two ports (vault §18.10 step 2). The ports are the lock:
+    // whichever binds second fails. The app never starts its session while the sheet's lease is
+    // live, and retries a start that failed while a sheet may still hold the ports. The decisions
+    // are `AppStartGate`'s; this is the glue.
+
+    /// In front: not in the background, nor launched there (to answer a notification) while
+    /// `backgroundPhase` still says foreground.
+    private var isInFront: Bool {
+        backgroundPhase == .foreground && UIApplication.shared.applicationState != .background
+    }
+
+    /// `session.start()` behind the lease gate. In the command chain.
+    ///
+    /// - Parameter newEpisode: the user's own try (Try Again, Start): whatever the last attempt
+    ///   waited or retried, this one starts afresh.
+    private func startBehindSheet(newEpisode: Bool = false) async {
+        if newEpisode { endSheetEpisode() }
+        guard await yieldToSheet() else {
+            deferStart(.start)
+            return
+        }
+        // Whatever the gate left for the next foreground is done here. A resume it left
+        // (`resumeBehindSheet`) leaves the session marked suspended, and a session started like
+        // that ignores the next suspend: it would stay bound and announced while iOS freezes the
+        // app. resume() does nothing unless the session is suspended, start() nothing while it
+        // runs.
+        deferredStart = nil
+        await session.resume()
+        await session.start()
+    }
+
+    /// `session.resume()` behind the lease gate. In the command chain.
+    private func resumeBehindSheet() async {
+        guard await yieldToSheet() else {
+            deferStart(.resume)
+            return
+        }
+        await session.resume()
+    }
+
+    /// Before every start of the session, in the command chain (coexistence point 4). While a
+    /// share sheet holds a live lease, it is sending files on this app's ports: ask for them
+    /// (net.wanted: a sheet still connecting or waiting for an Accept hands its share to the app
+    /// at once, one whose receiver is pulling finishes, about 20 s at most), show how far it is,
+    /// and wait, looking every 250 ms and at once on net.released, for at most 60 s. Then start;
+    /// the bind decides (`followStartForSheet`). The app asks again every second while the lease
+    /// stays live, and at a start made anyway (so before each retry too): one post can go unheard
+    /// (`AppStartGate.asksForNetwork`).
+    ///
+    /// False when the app left the front during the wait: nothing starts in the background
+    /// because of a wait, so the caller leaves the start to the next foreground. Leaving ends the
+    /// wait within one look, so a suspend queued behind it is not held up.
+    private func yieldToSheet() async -> Bool {
+        guard let shareSheet else { return true }
+        var waited = false
+        defer { showSheetWait(startGate.failingSince == nil ? nil : AppStartGate.lettingGoLine) }
+        while true {
+            switch startGate.beforeStart(lease: shareSheet.lease(), now: .now, currentBoot: shareSheet.boot) {
+            case .start:
+                if waited { appendLog("The share sheet let go of the network") }
+                return true
+            case .startAnyway(let lease):
+                // The bind that follows fails while the sheet holds the ports: once more, in case
+                // it has not heard.
+                if startGate.asksForNetwork(lease: lease, now: .now) { shareSheet.askForNetwork() }
+                appendLog("The share sheet still holds the network after \(DirectFileLimits.appWait.components.seconds) "
+                          + "seconds; starting anyway")
+                return true
+            case .wait(let lease):
+                guard isInFront, !Task.isCancelled else {
+                    appendLog("Left the front while waiting for the share sheet; starting when back")
+                    startGate.reset()
+                    return false
+                }
+                if !waited {
+                    appendLog("A share sheet is sending files on this app's ports; waiting for it")
+                    waited = true
+                }
+                if startGate.asksForNetwork(lease: lease, now: .now) { shareSheet.askForNetwork() }
+                showSheetWait(AppStartGate.finishingLine(lease))
+                await shareSheet.pause(upTo: DirectFileLimits.appPoll)
+            }
+        }
+    }
+
+    /// Follows the session's state: once it runs the episode is over, and a start that failed
+    /// may be a share sheet still holding the ports.
+    private func followStartForSheet(_ status: ServiceStatus) {
+        switch status {
+        case .running: endSheetEpisode()
+        case .failed: startFailedBehindSheet()
+        default: break
+        }
+    }
+
+    /// A start ended `.failed`. If a share sheet held the ports in the last 2 minutes, it may
+    /// still hold them (frozen while bound, or not yet closed): try again after 2, 4, 8… s while
+    /// in front, until 60 s after the first failure. Otherwise, or after that, the failed state
+    /// stays, with Try Again.
+    private func startFailedBehindSheet() {
+        guard let shareSheet else { return }
+        startRetry?.cancel()
+        startRetry = nil
+        let decision = startGate.startFailed(lease: shareSheet.lease(), inFront: isInFront, now: .now,
+                                             currentBoot: shareSheet.boot)
+        switch decision {
+        case .giveUp:
+            if sheetWait != nil { appendLog("The network is still taken; not trying again by itself") }
+            showSheetWait(nil)
+        case .retry(let delay):
+            let (seconds, fraction) = delay.components
+            appendLog("Could not start while a share sheet may hold the network; trying again in "
+                      + "\(seconds + (fraction > 0 ? 1 : 0)) seconds")
+            showSheetWait(AppStartGate.lettingGoLine)
+            startRetry = Task { [weak self] in
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, let self else { return }
+                self.startRetry = nil
+                self.enqueue { [weak self] in await self?.retryStartBehindSheet() }
+            }
+        }
+    }
+
+    /// A retry, in the command chain: only of a start that is still failed (Try Again, a resume
+    /// or a settings change may have started it meanwhile), and only in front.
+    private func retryStartBehindSheet() async {
+        guard case .failed = status else { return }
+        guard isInFront else {
+            endSheetEpisode()
+            return
+        }
+        appendLog("Starting again")
+        await startBehindSheet()
+    }
+
+    /// Back in front: the start the lease gate left for now. Or, back from the background (not
+    /// merely active again) with a session that failed to start meanwhile, a series of retries,
+    /// as for a failure in front.
+    private func backInFrontForSheet(wasAway: Bool) {
+        if let deferred = deferredStart {
+            deferredStart = nil
+            enqueue { [weak self] in await self?.runDeferredStart(deferred) }
+        } else if wasAway, case .failed = status, startRetry == nil {
+            startFailedBehindSheet()
+        }
+    }
+
+    private func runDeferredStart(_ deferred: DeferredStart) async {
+        guard await yieldToSheet() else {
+            deferStart(deferred)
+            return
+        }
+        // A session suspended meanwhile must be resumed before it starts: a started session still
+        // marked suspended would ignore the next suspend.
+        await session.resume()
+        if deferred == .start { await session.start() }
+    }
+
+    private func deferStart(_ deferred: DeferredStart) {
+        deferredStart = deferredStart == .start ? .start : deferred
+    }
+
+    /// Ends the episode: no retry pending, no line shown, and the next wait starts afresh.
+    private func endSheetEpisode() {
+        startRetry?.cancel()
+        startRetry = nil
+        startGate.reset()
+        showSheetWait(nil)
+    }
+
+    private func showSheetWait(_ line: String?) {
+        if sheetWait != line { sheetWait = line }
+    }
     #endif
 
     // MARK: Settings
@@ -1016,13 +1252,40 @@ final class AppModel {
             }
             groupCodeSaveError = nil
         }
+        #if os(iOS)
+        let old = settings.configuration(hostname: hostname, downloadDirectory: downloadDirectory)
+        let next = new.configuration(hostname: hostname, downloadDirectory: downloadDirectory)
+        let portsChange = old.port != next.port || old.authPort != next.authPort
+        // What restarts a running session (`WarpSession.update`) starts it again: behind the gate.
+        let restarts = portsChange || old.groupCode != next.groupCode
+        if portsChange {
+            // Withdrawn before the change is applied, so no share sheet binds the two ports being
+            // left while the session moves (fail closed: without ports the sheet leaves its files
+            // to the app). Published again below, once the session has the new ones.
+            sessionPorts = nil
+            outbox?.publishIdentity()
+        }
+        #endif
         store.saveWithoutGroupCode(new)
         settings = new
         #if os(iOS)
         // The sheet sends under this identity; its display name may have changed.
         outbox?.publishIdentity()
+        if restarts, !(await yieldToSheet()) {
+            // Left the front during the wait: the change goes to a stopped session, which starts
+            // at the next foreground. Deferred before the stop, which can take seconds: a return
+            // to the front meanwhile then queues the start behind this commit.
+            deferStart(.start)
+            await session.stop()
+        }
         #endif
         await updateSessionConfiguration()
+        #if os(iOS)
+        if portsChange {
+            sessionPorts = AppIdentity.Ports(port: next.port, authPort: next.authPort)
+            outbox?.publishIdentity()
+        }
+        #endif
     }
 
     #if os(macOS)

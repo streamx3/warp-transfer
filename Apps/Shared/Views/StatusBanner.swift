@@ -38,7 +38,13 @@ struct StatusBanner: View {
                                title: "This network is not protected",
                                message: "You are using the default group code, so anyone on this network can send you files. Auto-accept is disabled. Set your own group code in Settings, on every device.")
                     }
-                    serviceBanner
+                    if let line = model.sheetWait {
+                        // iOS: the share sheet has the ports; the service state says nothing useful.
+                        Banner(kind: .info, title: line,
+                               message: "\(Platform.appName) goes online as soon as the share sheet lets go of the network.")
+                    } else {
+                        serviceBanner
+                    }
                     if let hint = model.networkHint(at: context.date) {
                         hintBanner(hint)
                     }

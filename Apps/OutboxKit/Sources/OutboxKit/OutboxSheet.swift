@@ -26,6 +26,24 @@ extension Outbox {
         public var unreadable: [UUID] = []
         /// Out of sheet/ but not yet in ready/: a write or move failed. The next sweep retries them.
         public var retry: [UUID] = []
+
+        /// Whether the app sweeps again in `DirectFileLimits.sheetSweep` (10 s): a job is still
+        /// in sheet/ (held by a sheet, or its move failed), or a takeover was cut short.
+        ///
+        /// - Parameter jobsInSheet: the job folders in sheet/ after this sweep, readable or not.
+        public func wantsAnotherSweep(jobsInSheet: Int) -> Bool {
+            jobsInSheet > 0 || !retry.isEmpty
+        }
+    }
+
+    /// Where a job is, for the app (`place(of:)`).
+    public enum JobPlace: Sendable, Equatable {
+        /// Held by a sheet sending it itself.
+        case sheet
+        /// Being taken over by the app's sweep.
+        case takeover
+        case ready
+        case sending
     }
 
     /// What became of a held job once the sheet settled it (`settleSheetJob`).
@@ -213,6 +231,18 @@ extension Outbox {
         case .keep:
             break
         }
+    }
+
+    /// App only: where the job is now, or nil if it is in none of sheet/, takeover/, ready/ and
+    /// sending/ (removed, or never there). The folders are looked at in the order a job moves
+    /// through them, then ready/ once more for a job given back, so a job that moves meanwhile
+    /// is found further on rather than missed.
+    public func place(of id: UUID) -> JobPlace? {
+        let places: [(JobPlace, URL)] = [
+            (.sheet, jobURL(id, in: .sheet)), (.takeover, takeoverURL(id)), (.ready, jobURL(id, in: .ready)),
+            (.sending, jobURL(id, in: .sending)), (.ready, jobURL(id, in: .ready)),
+        ]
+        return places.first { exists($0.1) }?.0
     }
 
     // MARK: Strict write (sheet only)

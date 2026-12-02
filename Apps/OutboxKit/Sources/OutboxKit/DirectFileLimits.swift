@@ -41,6 +41,20 @@ public enum DirectFileLimits {
     public static let teardown: Duration = .seconds(3)
     /// How long the app waits on a live lease before starting its session anyway.
     public static let appWait: Duration = .seconds(60)
+    /// How often the app looks at a live lease while it waits; net.released wakes it sooner.
+    public static let appPoll: Duration = .milliseconds(250)
+    /// How often the app posts net.wanted again while a lease stays live (`AppStartGate.asksForNetwork`).
+    public static let appAskAgain: Duration = .seconds(1)
+    /// The app's first retry of a start that failed while a sheet may have held the ports; each
+    /// next one waits twice as long.
+    public static let appFirstRetry: Duration = .seconds(2)
+    /// The app stops retrying a failed start this long after the first failure.
+    public static let appRetryWindow: Duration = .seconds(60)
+    /// A lease renewed or released less than this long ago is recent: the app then retries a
+    /// failed start, and keeps its stored ConnectID (`SheetLease.isRecent`).
+    public static let recentLease: Duration = .seconds(120)
+    /// How often the app sweeps sheet/ while a job is there or a takeover was cut short.
+    public static let sheetSweep: Duration = .seconds(10)
 
     /// E: how long the receiver is assumed to take to pull `bytes`.
     public static func estimate(forBytes bytes: UInt64) -> Duration {

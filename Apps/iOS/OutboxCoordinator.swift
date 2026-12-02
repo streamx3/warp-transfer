@@ -24,6 +24,10 @@ import WarpCore
 /// process holds its transfer, because Retry reads the files from there, and goes back to ready/
 /// when that record is removed. Drains and taps run one at a time, in `chain`.
 ///
+/// A share of files the sheet sends itself waits in sheet/ meanwhile (§18.10 step 2). It shows
+/// here read-only, and if the sheet dies, this takes it over into ready/ (`sweepSheet`), where
+/// it goes on as any other share. What the sheet delivered it records in `SentFilesJournal`.
+///
 /// It also writes peers.json, presence.json and identity.json, which the sheet reads.
 @Observable
 @MainActor
@@ -37,6 +41,12 @@ final class OutboxCoordinator {
 
     /// Jobs in ready/ and sending/, oldest first, without finished or declined ones.
     private(set) var entries: [Entry] = []
+    /// Jobs the share sheet holds in sheet/ while it sends them itself, oldest first, without
+    /// finished or declined ones and without any listed in `entries`. Shown read-only.
+    private(set) var sheetJobs: [OutboxJob] = []
+    /// The sheet's lease while it is live and one of `sheetJobs` is listed: its stage and
+    /// progress, for that job's card.
+    private(set) var sheetLease: SheetLease?
     /// Devices that came online since the session last started. Not `AppModel.peers`: a stopped
     /// session leaves each peer's last state in place, online included.
     private(set) var onlinePeers: Set<ConnectID> = []
@@ -79,6 +89,15 @@ final class OutboxCoordinator {
     /// Notes the sheet sent that are in `AppModel.notes` already. Their files may outlive the
     /// import if a delete fails; this keeps them from being added twice in one run.
     @ObservationIgnored private var importedNotes: Set<UUID> = []
+    /// Shares of files the sheet delivered by itself; nil without the App Group.
+    @ObservationIgnored private let sentFiles: SentFilesJournal?
+    /// Job folders in sheet/ at the last listing, readable or not.
+    @ObservationIgnored private var sheetFolders = 0
+    /// When sheet/ is swept again; nil while nothing there needs it.
+    @ObservationIgnored private var nextSheetSweep: ContinuousClock.Instant?
+    /// Runs the sweeps of `nextSheetSweep`, and reads the lease for the cards every second
+    /// meanwhile.
+    @ObservationIgnored private var sheetWatch: Task<Void, Never>?
 
     static let interruptedText = "A share was interrupted; share it again."
     private static let log = Logger(subsystem: "com.streamx3.warpcore.ios", category: "outbox")
@@ -96,6 +115,15 @@ final class OutboxCoordinator {
         }
         store = opened?.0
         root = opened?.1
+        var journal: SentFilesJournal?
+        if let root = opened?.1 {
+            do {
+                journal = try SentFilesJournal(root: root)
+            } catch {
+                Self.log.error("sent files unavailable: \(String(describing: error), privacy: .public)")
+            }
+        }
+        sentFiles = journal
         guard let store, let root else { return }
         let report = store.sweepAtLaunch()
         Self.log.notice("""
@@ -118,6 +146,9 @@ final class OutboxCoordinator {
         localNetwork = publishedIdentity?.localNetwork ?? .unknown
         publishIdentity()
         importSentNotes(sweeping: true)
+        sentFiles?.sweep()
+        // A sheet that died while the app was not running left its job in sheet/.
+        sweepSheet()
     }
 
     /// Drains whenever the extension commits a job. A suspended app gets the signal when it
@@ -133,9 +164,11 @@ final class OutboxCoordinator {
         }
     }
 
-    /// The sheet committed a job, or sent a message itself.
+    /// The sheet committed a job, sent a message itself, or ended a share of files it sent itself
+    /// (delivered, handed off, or left behind).
     private func signalled() {
         importSentNotes()
+        sweepSheet()
         if isInFront {
             // Renewed now: the sheet takes a lease not renewed since its commit for an app that
             // died in front (its lease says foreground for up to a minute) and posts its own
@@ -168,6 +201,7 @@ final class OutboxCoordinator {
         // On an iPad the sheet can be interrupted while the app runs.
         if store.removeAbandonedStaging() > 0 { interruptedNotice = Self.interruptedText }
         importSentNotes()
+        sweepSheet()
         listNow()
         drain()
     }
@@ -708,11 +742,34 @@ final class OutboxCoordinator {
 
     // MARK: Cards
 
-    var hasCards: Bool { !entries.isEmpty || interruptedNotice != nil }
+    var hasCards: Bool { !entries.isEmpty || !sheetJobs.isEmpty || interruptedNotice != nil }
 
-    /// Every job (nil), or the jobs for one device.
+    /// Every job (nil), or the jobs for one device, oldest first: the sheet's own among the rest.
     func cards(for peer: ConnectID?) -> [OutboxCard] {
-        entries.filter { peer == nil || $0.job.target?.peer == peer?.rawValue }.map(card)
+        let matches = { (job: OutboxJob) in peer == nil || job.target?.peer == peer?.rawValue }
+        let listed = sheetJobs.filter(matches).map { (job: $0, card: sheetCard($0)) }
+            + entries.filter { matches($0.job) }.map { (job: $0.job, card: card($0)) }
+        return listed
+            .sorted { ($0.job.createdAt, $0.job.id.uuidString) < ($1.job.createdAt, $1.job.id.uuidString) }
+            .map(\.card)
+    }
+
+    /// A share the sheet is sending itself: read-only, since the sheet owns it until it ends or
+    /// this takes it over. While the sheet's lease is live, its stage and progress.
+    private func sheetCard(_ job: OutboxJob) -> OutboxCard {
+        let peer = job.target.map { ConnectID(rawValue: $0.peer) }
+        let device = deviceName(job.target)
+        let progress = sheetLease?.progress(of: job.id, now: .now, boot: boot)
+        let step: String? = switch progress?.stage {
+        case .connecting?: "Connecting to \(device ?? "the device")…"
+        case .waiting?: "Waiting for \(device ?? "the device") to accept"
+        case .pulling?: progress?.fraction == nil ? "Sending…" : nil
+        case .settling?: "Finishing…"
+        default: nil
+        }
+        return OutboxCard(id: job.id, title: job.summary, detail: job.detail, device: device, peer: peer, address: nil,
+                          isOnline: peer.map { onlinePeers.contains($0) } ?? false,
+                          status: .fromShareSheet(step: step, progress: progress?.fraction), activeTransfer: nil)
     }
 
     private func card(_ entry: Entry) -> OutboxCard {
@@ -763,21 +820,38 @@ final class OutboxCoordinator {
 
     // MARK: identity.json
 
-    /// Writes identity.json if it changed: at launch, when the display name changes, and when the
-    /// Local Network permission is seen. The sheet sends messages under this identity and never
-    /// makes one of its own.
+    /// Writes identity.json if it changed: at launch, when the display name or the ports change,
+    /// and when the Local Network permission is seen. The sheet sends messages and files under
+    /// this identity and never makes one of its own.
+    ///
+    /// The ports are `AppModel.sessionPorts`: those the session was last started with, or starts
+    /// with next, and none while a change of ports is applied. A sheet sending files binds these
+    /// two, and the second bind fails: that is the lock between the two processes (§18.10 step 2,
+    /// coexistence point 2). Without ports the sheet leaves files to the app (`.noPorts`).
     func publishIdentity() {
         guard let root, let model else { return }
         // The ConnectID in use, not the stored one: after a name conflict the store already holds
         // the next one, which takes effect only at the next launch.
+        let ports = model.sessionPorts
         let identity = AppIdentity(connectID: model.session.connectID.rawValue, hostname: model.hostname,
-                                   displayName: model.settings.displayName, localNetwork: localNetwork)
+                                   displayName: model.settings.displayName, localNetwork: localNetwork,
+                                   port: ports?.port, authPort: ports?.authPort)
         guard identity != publishedIdentity else { return }
+        let file = IdentityFile(root: root)
         do {
-            try IdentityFile(root: root).write(identity)
+            try file.write(identity)
             publishedIdentity = identity
         } catch {
             Self.log.error("identity: \(String(describing: error), privacy: .public)")
+            // Fail closed: ports that could not be withdrawn must not stay for a sheet to bind
+            // while the session moves to others. Without the file the sheet sends nothing itself.
+            guard identity.ports == nil, publishedIdentity?.ports != nil else { return }
+            do {
+                try FileManager.default.removeItem(at: file.url)
+                publishedIdentity = nil
+            } catch {
+                Self.log.fault("identity keeps old ports: \(String(describing: error), privacy: .public)")
+            }
         }
     }
 
@@ -812,6 +886,136 @@ final class OutboxCoordinator {
                 Self.log.error("sent note \(note.id, privacy: .public): \(String(describing: error), privacy: .public)")
             }
         }
+    }
+
+    // MARK: Files the sheet sends itself
+
+    /// Takes over the jobs in sheet/ whose sheet has gone (killed, frozen for 30 s, another
+    /// boot), imports what a sheet delivered, and lists sheet/ for the cards. At launch, on
+    /// foreground, on the signal, and every 10 s while a job is in sheet/ or a takeover was cut
+    /// short (§18.10 step 2, coexistence point 5).
+    ///
+    /// Synchronous on the main actor, so two sweeps never overlap: the takeover is a few renames
+    /// and small writes per job. A job taken over lands in ready/ in a shape `ReofferPolicy`
+    /// knows (new with no key, or pulled and waiting for a tap), and goes on from there like any
+    /// other share; a drain after this sends it.
+    @discardableResult
+    private func sweepSheet() -> Outbox.SheetSweepReport? {
+        guard let store, let root else { return nil }
+        let report = store.takeOverSheetJobs(leaseFile: SheetLeaseFile(root: root),
+                                             isSent: { self.sentFiles?.contains($0) ?? false }, currentBoot: boot)
+        logSheetSweep(report)
+        importSentFiles()
+        reload()
+        if report.wantsAnotherSweep(jobsInSheet: sheetFolders) {
+            nextSheetSweep = ContinuousClock.now + DirectFileLimits.sheetSweep
+            watchSheet()
+        } else {
+            nextSheetSweep = nil
+        }
+        return report
+    }
+
+    private func logSheetSweep(_ report: Outbox.SheetSweepReport) {
+        guard !report.takenOver.isEmpty || !report.removed.isEmpty || !report.unreadable.isEmpty
+                || !report.retry.isEmpty else {
+            if !report.kept.isEmpty { Self.log.debug("sheet sweep: \(report.kept.count) held by a sheet") }
+            return
+        }
+        Self.log.notice("""
+            sheet sweep: \(report.kept.count) held, \(report.takenOver.count) taken over, \
+            \(report.removed.count) removed, \(report.unreadable.count) unreadable, \(report.retry.count) to retry
+            """)
+        for job in report.takenOver {
+            Self.log.notice("""
+                took over \(job.id, privacy: .public) from the sheet as \(job.lastKnownState.rawValue, privacy: .public)\
+                \(job.reachedTransfer ? ", pulled" : "", privacy: .public)
+                """)
+        }
+    }
+
+    /// Sweeps when `nextSheetSweep` comes, and reads the lease every second meanwhile, so the
+    /// card of a share the sheet is sending follows it. Ends once no sweep is due.
+    private func watchSheet() {
+        guard sheetWatch == nil else { return }
+        sheetWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled else { return }
+                guard let due = self.nextSheetSweep else {
+                    self.sheetWatch = nil
+                    return
+                }
+                guard ContinuousClock.now >= due else {
+                    self.refreshSheetLease()
+                    continue
+                }
+                if let report = self.sweepSheet(), !report.takenOver.isEmpty || !report.unreadable.isEmpty {
+                    self.drain()
+                }
+            }
+        }
+    }
+
+    /// The lease for the cards: only while one of `sheetJobs` is listed, and only while live, so a
+    /// sheet that stops renewing stops showing progress.
+    private func refreshSheetLease() {
+        var lease: SheetLease?
+        if !sheetJobs.isEmpty, let root, let read = SheetLeaseFile(root: root).read(),
+           read.isLive(now: .now, boot: boot) {
+            lease = read
+        }
+        if lease != sheetLease { sheetLease = lease }
+    }
+
+    /// Shares of files the sheet delivered by itself. Decision 9: they only mark the device used.
+    /// A job the app took over meanwhile under the same id was delivered after all, so it is
+    /// removed, and then the record (`SentFilesImport`). A record whose job is still in sheet/ or
+    /// takeover/ waits for the sweep to remove the job, and one whose job is being offered again
+    /// waits for that offer to end.
+    private func importSentFiles() {
+        guard let store, let sentFiles else { return }
+        let pending = sentFiles.pending()
+        for name in pending.unreadable where reportedUnreadable.insert("SentFiles/\(name)").inserted {
+            Self.log.error("unreadable sent files \(name, privacy: .public)")
+        }
+        var removedJob = false
+        for record in pending.records {
+            let id = record.id
+            peerUsed(ConnectID(rawValue: record.peer), at: record.sentAt)
+            let offered = transferOf[id].flatMap { model?.transfers[$0]?.state.isActive } ?? false
+            switch SentFilesImport.action(jobAt: store.place(of: id), inUse: busy.contains(id) || offered) {
+            case .keep:
+                continue
+            case .removeJob(let folder):
+                Self.log.notice("""
+                    \(id, privacy: .public) was delivered from the share sheet: removing it from \
+                    \(folder.rawValue, privacy: .public)/
+                    """)
+                if let tid = transferOf[id], let model {
+                    unmap(tid)
+                    Task { await model.forgetQueuedRecord(tid) }
+                }
+                do {
+                    // Gone meanwhile: the next import finds no job and removes the record.
+                    guard try store.remove(id, from: folder) else { continue }
+                } catch {
+                    Self.log.error("remove \(id, privacy: .public): \(String(describing: error), privacy: .public)")
+                    continue
+                }
+                model?.notifier.withdrawOutboxReady(id)
+                tapped.remove(id)
+                removedJob = true
+            case .removeRecord:
+                break
+            }
+            do {
+                try sentFiles.remove(id)
+            } catch {
+                Self.log.error("sent files \(id, privacy: .public): \(String(describing: error), privacy: .public)")
+            }
+        }
+        if removedJob { reload() }
     }
 
     // MARK: peers.json
@@ -923,15 +1127,26 @@ final class OutboxCoordinator {
 
     private func reload() {
         guard let store else { return }
+        // sheet/ first: a job the sheet hands off meanwhile is then listed twice (and shown once)
+        // rather than missed.
+        let sheet = store.jobs(in: .sheet)
         let ready = store.jobs(in: .ready)
         let sending = store.jobs(in: .sending)
         for bad in ready.unreadable + sending.unreadable where reportedUnreadable.insert(bad.folderName).inserted {
             Self.log.error("unreadable job \(bad.folderName, privacy: .public): \(bad.reason, privacy: .public)")
         }
+        for bad in sheet.unreadable where reportedUnreadable.insert("sheet/\(bad.folderName)").inserted {
+            Self.log.error("unreadable sheet job \(bad.folderName, privacy: .public): \(bad.reason, privacy: .public)")
+        }
         let listed = (ready.jobs.map { Entry(job: $0, folder: .ready) } + sending.jobs.map { Entry(job: $0, folder: .sending) })
             .filter { !$0.job.lastKnownState.isFinal }
             .sorted { ($0.job.createdAt, $0.id.uuidString) < ($1.job.createdAt, $1.id.uuidString) }
         if listed != entries { entries = listed }
+        let queued = Set(listed.map(\.id))
+        let held = sheet.jobs.filter { !$0.lastKnownState.isFinal && !queued.contains($0.id) }
+        if held != sheetJobs { sheetJobs = held }
+        sheetFolders = sheet.jobs.count + sheet.unreadable.count
+        refreshSheetLease()
         noteTargetsUsed()
     }
 
@@ -970,6 +1185,10 @@ struct OutboxCard: Identifiable, Equatable {
         case waitingForAccept
         case sending(progress: Double?)
         case notSent(reason: String?)
+        /// The share sheet is sending it itself (§18.10 step 2): read-only. `step` says how far,
+        /// while the sheet's lease is live ("Waiting for thinkbook to accept"); `progress` once
+        /// the receiver pulls.
+        case fromShareSheet(step: String?, progress: Double?)
     }
 
     let id: UUID
@@ -1044,5 +1263,94 @@ private extension WarpError {
         case .notRunning, .unknownPeer, .peerNotOnline: true
         default: false
         }
+    }
+}
+
+// MARK: - A share sheet that sends files itself
+
+/// What `AppModel` sees of a share sheet sending files on the app's ports (§18.10 step 2,
+/// coexistence point 4): the sheet's lease, net.wanted to ask for the ports back, and
+/// net.released, which ends a wait at once.
+@MainActor
+final class SheetLink {
+    /// The lease's boot is judged against this one.
+    let boot = currentBootID()
+    private let leaseFile: SheetLeaseFile
+    private var observer: OutboxSignalObserver?
+    /// The pause under way, which net.released cuts short.
+    private var pausing: Task<Void, Never>?
+    private static let log = Logger(subsystem: "com.streamx3.warpcore.ios", category: "outbox")
+
+    init(root: URL) {
+        leaseFile = SheetLeaseFile(root: root)
+        do {
+            observer = try OutboxSignalObserver(name: OutboxSignal.networkReleased, queue: .main) { [weak self] in
+                MainActor.assumeIsolated { self?.pausing?.cancel() }
+            }
+        } catch {
+            // Waits then end on the poll alone, at most 250 ms later.
+            Self.log.error("\(error.description, privacy: .public)")
+        }
+    }
+
+    /// sheet-session.json as it is now; nil if missing or unreadable, which holds nothing.
+    func lease() -> SheetLease? {
+        leaseFile.read()
+    }
+
+    /// net.wanted: a sheet still connecting or waiting for an Accept hands its share to the app
+    /// at once, and one whose receiver is pulling finishes first (about 20 s at most).
+    func askForNetwork() {
+        if !OutboxSignal.post(name: OutboxSignal.networkWanted) { Self.log.error("could not post net.wanted") }
+    }
+
+    /// Returns after `duration`, or as soon as the sheet posts net.released, or when the caller
+    /// is cancelled.
+    func pause(upTo duration: Duration) async {
+        let sleep = Task { _ = try? await Task.sleep(for: duration) }
+        pausing = sleep
+        await withTaskCancellationHandler {
+            await sleep.value
+        } onCancel: {
+            sleep.cancel()
+        }
+        if pausing == sleep { pausing = nil }
+    }
+}
+
+/// The app session's `WarpStateStore` (§18.10 step 2, P4): it keeps the stored ConnectID while a
+/// share sheet sends under it, or did in the last 2 minutes (`ConnectIDPolicy`).
+///
+/// Defence in depth: the sheet announces nothing on DNS-SD, so it cannot cause the name conflict
+/// after which the session stores a new ConnectID. But a rewrite then would put the app on a new
+/// identity at its next launch while the sheet's job was offered under the old one. A conflict
+/// that recurs later still rewrites it.
+final class SheetAwareStateStore: WarpStateStore {
+    private let base: any WarpStateStore
+    private let leaseFile: SheetLeaseFile
+    private let boot = currentBootID()
+    private static let log = Logger(subsystem: "com.streamx3.warpcore.ios", category: "identity")
+
+    init(base: any WarpStateStore, root: URL) {
+        self.base = base
+        leaseFile = SheetLeaseFile(root: root)
+    }
+
+    func loadConnectID() -> ConnectID? {
+        base.loadConnectID()
+    }
+
+    func saveConnectID(_ id: ConnectID) {
+        let stored = base.loadConnectID()
+        guard ConnectIDPolicy.mayReplace(stored: stored?.rawValue, with: id.rawValue, lease: leaseFile.read(),
+                                         now: .now, currentBoot: boot) else {
+            Self.log.notice("kept the ConnectID: a share sheet sends under it, or did in the last 2 minutes")
+            return
+        }
+        base.saveConnectID(id)
+    }
+
+    func nextAnnouncementVariant() -> Bool {
+        base.nextAnnouncementVariant()
     }
 }
