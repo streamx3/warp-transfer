@@ -69,6 +69,9 @@ final class TransferRecord {
     /// waits for the previous job to end, so it also tells a job whether it is still the record's
     /// own (`receiveEnded`).
     var stop = StopFlag()
+    /// Outgoing only: waits, once every piece is written, until the receiver has them all
+    /// (`WarpSession.sendWritten`); the record stays `.transferring` meanwhile.
+    var delivery: Task<Void, Never>?
     var transferStarted: Date?
     var lastEmit = Date.distantPast
 
@@ -109,6 +112,10 @@ struct SendJob: Sendable {
     let blockSize: Int
     let compress: Bool
     let stop: StopFlag
+    /// The stream it is served on; nil if it could not be identified.
+    let delivery: Delivery?
+    /// `WarpSession.afterPiece`.
+    let afterPiece: @Sendable () async throws -> Void
 }
 
 extension IncomingWriter.Outcome: @unchecked Sendable {}
@@ -145,7 +152,7 @@ extension WarpSession {
     /// `send(_:to:)` with `options`: the key to offer under, and whether to offer compression.
     @discardableResult
     public func send(_ urls: [URL], to peer: ConnectID, options: SendOptions) async throws -> TransferID {
-        guard case .running = status else { throw WarpError.notRunning }
+        guard case .running = status, !stopping else { throw WarpError.notRunning }
         guard let p = peerTable[peer] else { throw WarpError.unknownPeer }
         guard p.snapshot.state == .online, p.link != nil else { throw WarpError.peerNotOnline }
         guard !urls.isEmpty else { throw WarpError.nothingToSend }
@@ -183,6 +190,7 @@ extension WarpSession {
         guard let t = transferTable[id], t.snapshot.direction == .outgoing, !t.snapshot.state.isActive else {
             throw WarpError.unknownTransfer
         }
+        guard !stopping else { throw WarpError.notRunning }
         guard peerTable[id.peer]?.snapshot.state == .online else { throw WarpError.peerNotOnline }
         t.snapshot.bytesTransferred = 0
         t.transferStarted = nil
@@ -253,8 +261,11 @@ extension WarpSession {
         t.transferStarted = Date()
         t.snapshot.bytesTransferred = 0
         setTransferState(t, .transferring)
+        let delivery = warpConnections?.take(ident: ref.ident, opKey: ref.opKey)
+        if ignoresBackPressure { delivery?.hideBackPressure() }
         return SendJob(id: id, plan: plan, blockSize: configuration.blockSize,
-                       compress: ref.zlib && t.offeredZlib, stop: t.stop)
+                       compress: ref.zlib && t.offeredZlib, stop: t.stop, delivery: delivery,
+                       afterPiece: afterPiece)
     }
 
     func sendProgress(_ id: TransferID, bytes: UInt64) {
@@ -281,10 +292,71 @@ extension WarpSession {
         }
     }
 
+    /// The StartTransfer handler for `job` has handed its last piece to gRPC. True when it should
+    /// end the stream normally, which a stop since then rules out. Decided here, on the actor, so
+    /// that a session stop either fails the send first or leaves it to its delivery. The record
+    /// stays `.transferring` until the receiver has everything (`deliveryEnded`).
+    func sendWritten(_ job: SendJob, bytes: UInt64) -> Bool {
+        guard !job.stop.isSet else {
+            sendEnded(job.id, bytes: bytes, error: nil)
+            return false
+        }
+        guard let t = transferTable[job.id], t.stop === job.stop else { return true }
+        t.snapshot.bytesTransferred = bytes
+        guard t.snapshot.state == .transferring else { emitTransfer(t); return true }
+        guard let delivery = job.delivery else {
+            // Not seen in practice: the stream is registered before its handler can run.
+            log("Could not follow the delivery of \(t.snapshot.title); reporting it finished once written")
+            lastDelivery = .now
+            setTransferState(t, .finished)
+            return true
+        }
+        emitTransfer(t)
+        let id = job.id, stop = job.stop, limit = stallLimit
+        t.delivery = Task { [weak self] in
+            let outcome = await delivery.wait(stallLimit: limit)
+            // A receiver that stops resets the stream, then says so (StopTransfer, which ends
+            // this wait): give that a moment to land before calling it a cut.
+            if outcome == .cut { try? await Task.sleep(for: .milliseconds(500)) }
+            await self?.deliveryEnded(id, stop: stop, outcome)
+        }
+        return true
+    }
+
+    func deliveryEnded(_ id: TransferID, stop: StopFlag, _ outcome: Delivery.Outcome) {
+        guard let t = transferTable[id], t.stop === stop else { return }
+        t.delivery = nil
+        // A stop from either side has set the final state already.
+        guard t.snapshot.state == .transferring, !stop.isSet else { return }
+        switch outcome {
+        case .delivered:
+            lastDelivery = .now
+            setTransferState(t, .finished)
+        case .cut:
+            setTransferState(t, .failed("The transfer was cut off before the other device had all of it"))
+        case .connectionLost:
+            setTransferState(t, .failed("Connection lost before the other device confirmed it had all of it"))
+        case .stalled:
+            setTransferState(t, .failed("The other device stopped taking data"))
+            // The reset alone leaves upstream's row "transferring": it waits for the sender to
+            // say why. Failed, as a send that fails while writing says by its status.
+            if let link = peerTable[id.peer]?.link {
+                var halt = WireHalt()
+                halt.op = opRef(id.key)
+                halt.failed = true
+                Task { _ = try? await link.warp.stopTransfer(halt, options: .timeout(.seconds(10))) }
+            }
+        case .stopped:
+            setTransferState(t, .failed("Stopped before the other device confirmed it had all of it"))
+        }
+    }
+
     // MARK: Receiving
 
     /// ProcessTransferOpRequest: a peer offers us something.
     func offerReceived(_ offer: WireOffer) throws {
+        // Nothing would end it: the stop has failed every offer already.
+        guard !stopping else { throw RPCError(code: .unavailable, message: "stopping") }
         let peer = ConnectID(rawValue: offer.op.ident)
         guard let p = peerTable[peer] else {
             throw RPCError(code: .notFound, message: "unknown sender")
@@ -656,6 +728,7 @@ extension WarpSession {
 
     nonisolated func runReceive(_ job: ReceiveJob) async {
         let result: Result<IncomingWriter.Outcome, any Error>
+        let afterPiece = await self.afterPiece
         do {
             result = .success(try await job.link.warp.startTransfer(job.ref) { response in
                 let writer = try IncomingWriter(destination: job.destination, opKey: job.id.key,
@@ -667,6 +740,7 @@ extension WarpSession {
                     for try await piece in response.messages {
                         if job.stop.isSet { throw CancellationError() }
                         try writer.receive(piece)
+                        try await afterPiece()
                         if ContinuousClock.now - lastReport > .milliseconds(250) {
                             lastReport = .now
                             await self.receiveProgress(job, bytes: writer.bytesWritten)
@@ -760,6 +834,8 @@ extension WarpSession {
             _ = try? await link?.warp.cancelTransferOpRequest(ref, options: .timeout(.seconds(10)))
         case (.outgoing, .transferring):
             t.stop.set()
+            t.delivery?.cancel()
+            t.delivery = nil
             setTransferState(t, .stoppedBySender)
             await sendStop(id, link: link)
         case (.incoming, .transferring):
@@ -793,6 +869,8 @@ extension WarpSession {
         guard t.snapshot.state == .transferring || t.snapshot.state == .waitingForPermission else { return }
         t.stop.set()
         t.task?.cancel()
+        t.delivery?.cancel()
+        t.delivery = nil
         if halt.failed {
             setTransferState(t, .failed("The other device reported an error"))
         } else {
@@ -862,8 +940,10 @@ extension WarpSession {
         }
     }
 
+    /// Sends whose every piece is written are left to their delivery (`WarpSession.stop`).
     func failActiveTransfers(reason: String) {
-        for t in transferTable.values where t.snapshot.state.isActive {
+        for t in transferTable.values where t.snapshot.state.isActive
+            && !(t.snapshot.state == .transferring && t.delivery != nil) {
             t.stop.set()
             t.task?.cancel()
             setTransferState(t, .failed(reason))

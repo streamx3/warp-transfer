@@ -63,6 +63,7 @@ struct WarpService: WireWarp.SimpleServiceProtocol {
                 progress: { sent += UInt64($0) },
                 emit: { piece in
                     try await response.write(piece)
+                    try await job.afterPiece()
                     if ContinuousClock.now - lastReport > .milliseconds(250) {
                         lastReport = .now
                         await session.sendProgress(job.id, bytes: sent)
@@ -76,12 +77,12 @@ struct WarpService: WireWarp.SimpleServiceProtocol {
             // receiver treats it as a failed transfer.
             throw RPCError(code: .aborted, message: "sender failed: \(describe(error))")
         }
-        if job.stop.isSet {
+        // Every piece is handed to gRPC, not yet delivered: the trailers follow once this returns,
+        // and the session reports the transfer finished only when the receiver has it all.
+        guard await session.sendWritten(job, bytes: sent) else {
             // Stopped: say so in-band. Ending with OK would let the receiver keep a truncated file.
-            await session.sendEnded(job.id, bytes: sent, error: nil)
             throw RPCError(code: .cancelled, message: "stopped by sender")
         }
-        await session.sendEnded(job.id, bytes: sent, error: nil)
     }
 
     func cancelTransferOpRequest(request: WireOpRef, context: ServerContext) async throws -> WireNothing {

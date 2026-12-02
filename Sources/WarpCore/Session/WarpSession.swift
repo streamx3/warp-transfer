@@ -23,6 +23,8 @@ public actor WarpSession {
     var identity: LocalIdentity?
     var localAddresses: [LocalAddress] = []
     var servers: [any ServerHandle] = []
+    /// The TLS server's connections and StartTransfer streams, while it runs.
+    var warpConnections: ServerConnections?
     var discovery: DNSSDDiscovery?
     var discoveryTask: Task<Void, Never>?
     var pathMonitor: NWPathMonitor?
@@ -30,6 +32,12 @@ public actor WarpSession {
     var suspended = false
     /// Whether `resume()` restarts the service: set by `suspend()` when it stopped a running one.
     var resumeStarts = false
+    /// The latest `start()` or `stop()` called; each runs once the one before it has ended
+    /// (`inTurn`).
+    private var lifecycle: Task<Void, Never>?
+    /// Set while `stop()` runs, which can take seconds (`drainDeliveries`): no new sends or
+    /// offers are taken, which nothing would end.
+    var stopping = false
     var announceVariant = false
     /// When our real (post-flush) DNS-SD record went out; nil while the flush dance runs.
     var announcedAt: Date?
@@ -48,6 +56,30 @@ public actor WarpSession {
     /// interrupt and whose length a peer can stretch (with many links, say). Does nothing; tests
     /// replace it to hold a job there.
     var beforeFinish: @Sendable () async -> Void = {}
+    /// Awaited by every receive job after each piece it writes, and by every send after each
+    /// piece it hands to gRPC. Does nothing; tests replace it to slow or hold a receiver so that
+    /// sent data piles up in flight, or a sender so that it is still writing when stopped.
+    var afterPiece: @Sendable () async throws -> Void = {}
+    /// Tests: every send ignores its stream's back-pressure (`Delivery.hideBackPressure`).
+    var ignoresBackPressure = false
+    /// How long `stop()` lets sends whose every piece is written finish delivering. Several
+    /// seconds of LAN throughput, enough for what gRPC and the socket typically still hold when
+    /// a sender is not held back by its receiver; within the time iOS leaves the app after its
+    /// background grace; short enough that a stuck receiver cannot hold a stop for long.
+    var drainTimeout: Duration = .seconds(5)
+    /// How long a delivery may see no progress on its connection before it fails (`Delivery`).
+    /// Twice the keepalive's 15 s, which ends a peer that is gone; this ends one that is stuck.
+    var stallLimit: Duration = .seconds(30)
+    /// How long `stop()` stays connected after a send was delivered (`lastDelivery`). Delivered
+    /// means the receiver's TCP stack has every byte, not that its app has read them: upstream's
+    /// gRPC can hold far more than a stream window unread, and our GOAWAY makes it cancel the
+    /// call and delete the file. Two seconds is a heuristic, and measured too short for many tiny
+    /// files (2026-12-02, upstream 2.0.4 on a laptop: 2,000 files of up to 8 KiB finished 0.5 s
+    /// before the GOAWAY; of 5,000 files of up to 1.5 KiB, 1,947 were written when it came and
+    /// the folder was deleted). A settle derived from what was sent replaces it (vault §18.10).
+    var deliverySettle: Duration = .seconds(2)
+    /// When a send was last reported finished (`deliveryEnded`).
+    var lastDelivery: ContinuousClock.Instant?
 
     public init(configuration: WarpConfiguration, store: WarpStateStore = DefaultsStateStore()) {
         var sink: AsyncStream<WarpEvent>.Continuation!
@@ -71,7 +103,19 @@ public actor WarpSession {
     // MARK: Lifecycle
 
     /// Starts both servers and discovery. Safe to call again after `stop()`.
-    public func start() async {
+    public func start() async { await inTurn { await $0.startNow() } }
+
+    /// Runs `step` once every `start()` and `stop()` called before it has ended. A stop can take
+    /// seconds (`drainDeliveries`), and a start or second stop beside it would take the servers
+    /// from under it or bring them up while it still stops.
+    private func inTurn(_ step: @escaping @Sendable (isolated WarpSession) async -> Void) async {
+        let previous = lifecycle
+        let mine = Task { await previous?.value; await step(self) }
+        lifecycle = mine
+        await mine.value
+    }
+
+    private func startNow() async {
         switch status {
         case .running, .starting: return
         default: break
@@ -95,17 +139,56 @@ public actor WarpSession {
         for id in peerTable.keys { restartConnection(id) }
     }
 
-    /// Stops everything. Active transfers fail.
-    public func stop() async {
+    /// Stops everything. Active transfers fail, except sends whose every piece is written: those
+    /// get `drainTimeout` to reach their receiver first, and its app `deliverySettle` to read
+    /// what it got.
+    public func stop() async { await inTurn { await $0.stopNow() } }
+
+    private func stopNow() async {
+        stopping = true
+        defer { stopping = false }
         pathMonitor?.cancel(); pathMonitor = nil
         pathDebounce?.cancel(); pathDebounce = nil
         stopDiscovery()
         // Before the channels go, which would fail waiting offers as "Connection lost".
         failActiveTransfers(reason: "Stopped")
+        // Before the servers' GOAWAY: upstream closes its whole channel when it gets one, which
+        // cancels a receive still running on it.
+        await drainDeliveries()
+        await settleDeliveries()
+        // Again, with no wait before the links go: an offer already on its way when the stop
+        // began can have reached a peer meanwhile.
+        failActiveTransfers(reason: "Stopped")
         for id in peerTable.keys { dropConnection(id, reason: nil) }
         await stopServers()
         identity = nil
         setStatus(.stopped)
+    }
+
+    /// Waits for every send's delivery (`TransferRecord.delivery`), cancelling those still
+    /// running at `drainTimeout`, which resets their streams and fails them.
+    private func drainDeliveries() async {
+        let deadline = ContinuousClock.now + drainTimeout
+        var awaited = Set<Task<Void, Never>>()
+        // Again until none is left: a handler that finished writing meanwhile adds one. Each
+        // task once: a record left holding an ended one must not keep this looping.
+        while case let pending = transferTable.values
+            .filter({ $0.snapshot.state == .transferring }).compactMap(\.delivery)
+            .filter({ !awaited.contains($0) }), !pending.isEmpty {
+            let cutoff = Task {
+                guard (try? await Task.sleep(until: deadline)) != nil else { return }
+                for task in pending { task.cancel() }
+            }
+            for task in pending { await task.value }
+            cutoff.cancel()
+            awaited.formUnion(pending)
+        }
+    }
+
+    /// Stays up until `deliverySettle` has passed since the last delivery.
+    private func settleDeliveries() async {
+        guard let last = lastDelivery, ContinuousClock.now < last + deliverySettle else { return }
+        try? await Task.sleep(until: last + deliverySettle, clock: .continuous)
     }
 
     /// Mobile lifecycle: withdraw from the network but keep transfer records.
@@ -138,6 +221,8 @@ public actor WarpSession {
             || old.addressOverride != new.addressOverride || old.bindAddress != new.bindAddress
         if needsRestart, case .running = status {
             await stop()
+            // Suspended meanwhile: resume() starts it.
+            if suspended { resumeStarts = true; return }
             await start()
         }
     }
@@ -177,17 +262,26 @@ public actor WarpSession {
             bindIsV6 ? .ipv6(host: bind, port: Int(port)) : .ipv4(host: bind, port: Int(port))
         }
 
+        let warpConnections = ServerConnections()
         let warpTransport = PosixServer(
             address: address(configuration.port),
             transportSecurity: .tls(
                 certificateChain: [.bytes(Array(id.certificatePEM.utf8), format: .pem)],
                 privateKey: .bytes(Array(id.privateKeyPEM.utf8), format: .pem)),
-            config: .defaults { $0.connection.keepalive = Keepalive.server })
-        let warp = RunningServer(transport: warpTransport, services: [WarpService(session: self)])
+            config: .defaults {
+                $0.connection.keepalive = Keepalive.server
+                warpConnections.install(in: &$0)
+            })
+        let warp = RunningServer(transport: warpTransport, services: [WarpService(session: self)],
+                                 connections: warpConnections)
         servers.append(warp)
+        self.warpConnections = warpConnections
 
-        let regTransport = PosixServer(address: address(configuration.authPort), transportSecurity: .plaintext)
-        let reg = RunningServer(transport: regTransport, services: [RegistrationService(session: self)])
+        let regConnections = ServerConnections()
+        let regTransport = PosixServer(address: address(configuration.authPort), transportSecurity: .plaintext,
+                                       config: .defaults { regConnections.install(in: &$0) })
+        let reg = RunningServer(transport: regTransport, services: [RegistrationService(session: self)],
+                                connections: regConnections)
         servers.append(reg)
 
         let boundWarp = try await warp.bound()
@@ -198,6 +292,7 @@ public actor WarpSession {
     private func stopServers() async {
         let running = servers
         servers = []
+        warpConnections = nil
         for s in running { s.shutdown() }
         for s in running { await s.finished() }
     }
@@ -287,6 +382,8 @@ public actor WarpSession {
         guard now != Set(localAddresses.map(\.address)) else { return }
         log("Network addresses changed; restarting with a new certificate.")
         await stop()
+        // Suspended meanwhile (this runs outside the app's own ordering): resume() starts it.
+        if suspended { resumeStarts = true; return }
         await start()
     }
 
@@ -359,9 +456,12 @@ final class RunningServer: ServerHandle, Sendable {
     let server: GRPCServer<PosixServer>
     let transport: PosixServer
     let task: Task<Void, Never>
+    /// The transport's, when it was made with `ServerConnections.install`. Only `finished` uses it.
+    let connections: ServerConnections?
 
-    init(transport: PosixServer, services: [any RegistrableRPCService]) {
+    init(transport: PosixServer, services: [any RegistrableRPCService], connections: ServerConnections? = nil) {
         self.transport = transport
+        self.connections = connections
         let server = GRPCServer(transport: transport, services: services)
         self.server = server
         task = Task { try? await server.serve() }
@@ -377,13 +477,17 @@ final class RunningServer: ServerHandle, Sendable {
 
     func finished() async {
         // Streams in flight (a long transfer) would hold a graceful shutdown open; give them a
-        // moment, then cut them.
+        // moment, then cut them by closing their connections. Cancelling the task alone only
+        // stops the connections reading: their streams then wait for the peer's keepalive, about
+        // 15 s, and the peer never gets the end of what was queued.
         let t = task
-        await withTaskGroup(of: Bool.self) { group in
-            group.addTask { await t.value; return true }
-            group.addTask { (try? await Task.sleep(for: .seconds(2))) != nil ? false : true }
-            if await group.next() == false { t.cancel() }
-            group.cancelAll()
+        let connections = connections
+        let cutoff = Task {
+            guard (try? await Task.sleep(for: .seconds(2))) != nil else { return }
+            connections?.closeAll()
+            t.cancel()
         }
+        await t.value
+        cutoff.cancel()
     }
 }
