@@ -2,14 +2,17 @@
 
 import Foundation
 import OutboxKit
+import SheetSend
 import SwiftUI
 import UniformTypeIdentifiers
 
 /// The sheet's state. It stages the shared items into a job in the App Group outbox. On Send, a
-/// text or a link to a device it can dial goes out from here (`DirectSend`); everything else, and
-/// anything that send cannot confirm, is committed for the app to send. One path per share: a
-/// share is committed as new only when the send proved that nothing arrived. Besides the job it
-/// persists only a sent-notes record, for the app's conversation view.
+/// text or a link to a device it can dial goes out from here (`DirectSend`), and so does a share of
+/// files small enough to be pulled in about 20 s while the app is not running (`FileSend`);
+/// everything else, and anything those sends cannot confirm, is committed for the app to send.
+/// One path per share: a share goes to the app as new only when the send proved that nothing
+/// arrived, and anything that may have arrived waits there for a tap. Besides the job it persists
+/// only the sent-notes and sent-files records, for the app.
 @MainActor
 @Observable
 final class ShareModel {
@@ -22,6 +25,18 @@ final class ShareModel {
         case committing
         /// Sending a text or a link from the sheet. No Cancel: the share settles either way.
         case sending(device: String)
+        /// Files from the sheet: checking the device, binding, registering, offering. Cancel drops
+        /// the share.
+        case connecting(device: String)
+        /// Files from the sheet: the device asks, and has not accepted within a second. Cancel
+        /// drops the share; "Continue in Warp Transfer" hands it to the app.
+        case awaitingAccept(device: String, since: Date)
+        /// Files from the sheet: the device pulls. Stop keeps the share for a tap. `finishing`: every
+        /// piece is out, and the device has yet to confirm it has them.
+        case pulling(device: String, bytes: UInt64, total: UInt64, bytesPerSecond: Double, finishing: Bool)
+        /// Files from the sheet: settled. The offer is being withdrawn, the share saved for the app or
+        /// tidied up; nothing on screen can change it now, so there is no Cancel, Stop or Continue.
+        case settling(device: String)
         case handedOff(Ending)
         case failed(String)
     }
@@ -41,6 +56,34 @@ final class ShareModel {
         /// Sent from the sheet, but not confirmed: it may have arrived. Saved in the app, which
         /// sends it again only on a tap.
         case unconfirmed(device: String)
+        /// Files: the device declined them. Nothing is kept.
+        case declined(device: String)
+        /// Files: the offer was withdrawn before an Accept (the host left, the app wanted its
+        /// network); the app offers it again by itself.
+        case notAccepted(device: String)
+        /// Files: "Continue in Warp Transfer", or the sheet swiped away, while the device asked.
+        case continuedInApp(device: String)
+        /// Files: the pull was cut before every piece went out. Saved for a tap.
+        case notCompleted(device: String)
+        /// Files: Stop during the pull. Saved for a tap.
+        case stopped(device: String)
+    }
+
+    /// What the host app does, forwarded by the view controller.
+    enum HostEvent: String {
+        case willResignActive = "will resign active"
+        case didEnterBackground = "did enter background"
+        case willEnterForeground = "will enter foreground"
+        case didBecomeActive = "did become active"
+
+        var watched: HostWatch.Event {
+            switch self {
+            case .willResignActive: .willResignActive
+            case .didEnterBackground: .didEnterBackground
+            case .willEnterForeground: .willEnterForeground
+            case .didBecomeActive: .didBecomeActive
+            }
+        }
     }
 
     enum Destination: Hashable {
@@ -114,6 +157,15 @@ final class ShareModel {
     @ObservationIgnored private let stagingOwner = SendSettlement()
     /// The sheet was swiped away during a send: close as soon as the share is settled.
     @ObservationIgnored private var dismissedWhileSending = false
+    /// The send of files from the sheet, while it runs.
+    @ObservationIgnored private var fileSend: FileSend?
+    /// The notification for the send of files, posted once by whichever path gets there first.
+    @ObservationIgnored private var fileNotice: FileNotice?
+    /// The host app, as its events tell: a share of files never starts from the sheet while it is in
+    /// the background, and a running one hands off when it leaves.
+    @ObservationIgnored private var host = HostWatch()
+    /// Stop was tapped: the pull is being cut (at most `DirectFileLimits.cancelRPC`).
+    private(set) var stoppingFiles = false
 
     private static let relativeDates: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
@@ -357,6 +409,28 @@ final class ShareModel {
     private func deliver() async {
         guard let root, !committed, !closed, phase == .committing else { return }
         let identity = IdentityFile(root: root).read()
+        if !files.isEmpty {
+            // Read fresh at Send: the app may have come or gone, and another sheet may be sending.
+            let route = ShareRouting.routeFiles(files: files, totalBytes: totalBytes, peer: chosenPeer,
+                                                identity: identity, presence: PresenceFile(root: root).read(),
+                                                lease: SheetLeaseFile(root: root).read(),
+                                                currentBoot: currentBootID(), now: .now)
+            switch route {
+            case .queue(let reason):
+                Diagnostics.log.notice("route files: outbox (\(reason.rawValue, privacy: .public))")
+                await commit()
+            case .directFiles(let fileRoute):
+                guard let identity, let peer = chosenPeer else { return await commit() }
+                guard host.mayStartFileSend else {
+                    // Send was tapped while staging ran, and the host left before it ended: no
+                    // later host event would hand the share off, so it goes to the app.
+                    Diagnostics.log.notice("route files: outbox (the host is in the background)")
+                    return await commit()
+                }
+                await sendFiles(fileRoute, as: identity, to: peer)
+            }
+            return
+        }
         switch ShareRouting.route(textOnly: files.isEmpty, text: text, peer: chosenPeer, identity: identity) {
         case .queue(let reason):
             Diagnostics.log.notice("route: outbox (\(reason.rawValue, privacy: .public))")
@@ -460,6 +534,224 @@ final class ShareModel {
         return mayHaveArrived ? .unconfirmed(device: device) : .queued(device: device)
     }
 
+    // MARK: Files from the sheet
+
+    /// Sends the files from here, with a session of the sheet's own on the app's ports (vault
+    /// 18.10, step 2; `FileSend`). Whatever it does not deliver goes to the app in a shape the app
+    /// already handles: nothing pulled → new, which it sends by itself; anything pulled → saved for
+    /// a tap. Modelled on `sendDirect`: the same staging hand-over, one-shot settlement and
+    /// expiring activity, whose expiry settles the share synchronously (`settleExpiredFiles`).
+    private func sendFiles(_ route: FileRoute, as identity: AppIdentity, to peer: PeerEntry) async {
+        guard let root else { return }
+        // From here the send settles the staged job; the staging activity must not mark it.
+        guard stagingOwner.claim() else { return fail(Self.interruptedMessage) }
+        let target = OutboxJob.Target(peer: peer.id, title: peer.title, address: peer.address)
+        let device = deviceName(target) ?? peer.title
+        let job = OutboxJob(id: jobID, target: target, payload: .files(files), compress: !Self.isMediaOnly(files))
+        let send: FileSend
+        do {
+            send = try FileSend(request: FileSend.Request(root: root, job: job, identity: identity, route: route,
+                                                          groupCode: Self.readGroupCode))
+        } catch {
+            Diagnostics.log.error("files: \(String(describing: error), privacy: .public)")
+            return await commit()
+        }
+        fileSend = send
+        let notice = FileNotice(job: jobID, summary: noticeSummary(for: job), items: files.count, device: device,
+                                appName: Self.appName)
+        fileNotice = notice
+        let settlement = SendSettlement()
+        setPhase(.connecting(device: device))
+        sendActivity.begin(reason: "Sending a share") { [self] in
+            // Out of time (the host left, the phone locked). Synchronous: the process may be
+            // suspended as soon as this returns, and must not hold the app's ports then. The
+            // notification goes now too, or it may never go.
+            let result = Self.settleExpiredFiles(send)
+            Self.postNoticeNow(for: result, notice)
+            guard settlement.claim() else { return }
+            Task { @MainActor in await filesEnded(result, device: device) }
+        }
+        // The send's activity holds the time now; the staging one has nothing left to guard.
+        activity.end()
+
+        let result = await send.run { [weak self] update in
+            Task { @MainActor in self?.apply(update, device: device) }
+        }
+        guard settlement.claim() else { return }   // the expiry settled it
+        await filesEnded(result, device: device)
+    }
+
+    /// The send's expiry handler, synchronously (flow step 11): the gate settles for the stage
+    /// reached, so no pull starts after it; the share is settled where it is; the session is cut
+    /// at the socket and the ports are free; the lease is released. Also safe once the send has
+    /// ended: it returns how it ended.
+    nonisolated private static func settleExpiredFiles(_ send: FileSend) -> FileSend.Result {
+        let result = send.expire()
+        Diagnostics.log.notice("expired files: \(String(describing: result.outcome), privacy: .public), \(String(describing: result.placement), privacy: .public)")
+        return result
+    }
+
+    /// The share's notification, synchronously, unless it has been posted: for the expiry handler
+    /// and a hand-off that cannot wait, after which the process may be suspended (and killed)
+    /// before the last screen's own `notice` runs. Returns whether one is up; nil if the result
+    /// gets none.
+    @discardableResult
+    nonisolated private static func postNoticeNow(for result: FileSend.Result, _ notice: FileNotice) -> Bool? {
+        guard let kind = FileSendEnding.notice(for: result) else { return nil }
+        return notice.postNow(kind)
+    }
+
+    /// The group code for `FileSend`, read off the main thread (it may block on the Keychain).
+    nonisolated private static func readGroupCode() -> String? {
+        let code = AppGroupCode.read()
+        Diagnostics.log.notice("files: \(code.description, privacy: .public)")
+        if case .code(let value) = code { return value }
+        return nil
+    }
+
+    /// The sheet's screen for where the send has got to. Updates come from any thread and may
+    /// arrive late: a pull never goes back to waiting, and nothing changes once the share is
+    /// settled.
+    private func apply(_ update: FileSend.Update, device: String) {
+        let pulling = if case .pulling = phase { true } else { false }
+        switch phase {
+        case .connecting, .awaitingAccept, .pulling: break
+        default: return
+        }
+        switch update {
+        case .connecting:
+            guard !pulling else { return }
+            setPhase(.connecting(device: device))
+        case .awaitingAccept:
+            guard !pulling else { return }
+            setPhase(.awaitingAccept(device: device, since: .now))
+            // Swiping the sheet away now means "Continue in Warp Transfer".
+            onBusy?(false)
+        case .pulling(let bytes, let total, let rate):
+            showPull(device: device, bytes: bytes, total: total, rate: rate, finishing: false, first: !pulling)
+        case .finishing:
+            var bytes: UInt64 = 0, total: UInt64 = 0
+            if case .pulling(_, let b, let t, _, _) = phase { bytes = b; total = t }
+            showPull(device: device, bytes: max(bytes, total), total: total, rate: 0, finishing: true, first: !pulling)
+        case .settling:
+            setPhase(.settling(device: device))
+        }
+    }
+
+    private func showPull(device: String, bytes: UInt64, total: UInt64, rate: Double, finishing: Bool, first: Bool) {
+        let next = Phase.pulling(device: device, bytes: bytes, total: total, bytesPerSecond: rate, finishing: finishing)
+        if first {
+            setPhase(next)
+            // Not swiped away mid-pull, if the system honours it (F16); else it finishes, then closes.
+            onBusy?(true)
+        } else {
+            phase = next   // progress: not logged as a phase
+        }
+    }
+
+    /// How a send of files from the sheet ended, on the sheet's last screen (flow step 9). What it
+    /// says, and which notification it leaves, is `FileSendEnding`'s: the same as job.json.
+    private func filesEnded(_ result: FileSend.Result, device: String) async {
+        fileSend = nil
+        stoppingFiles = false
+        guard !closed, let outbox else { return }
+        Diagnostics.log.notice("""
+            files: \(String(describing: result.outcome), privacy: .public), \
+            \(String(describing: result.placement), privacy: .public), \(result.reason.description, privacy: .public)
+            """)
+        switch FileSendEnding.screen(for: result, notified: false) {
+        case .interrupted:
+            return fail(Self.interruptedMessage)
+        case .failed:
+            return fail("Couldn't hand this to \(Self.appName).")
+        case .asCommitted:
+            // Nothing went to the device: as if committed at Send.
+            settled(device: device)
+            return await handOff(result.job, outbox: outbox, committedAt: .now)
+        default:
+            settled(device: device)
+        }
+        var notified = false
+        if let kind = FileSendEnding.notice(for: result) {
+            switch await notice(result.job, outbox: outbox, kind: kind) {
+            case .claimed: return end(.claimed)
+            case .posted: notified = true
+            case .notPosted: break
+            }
+        }
+        switch FileSendEnding.screen(for: result, notified: notified) {
+        case .sent: end(.sent(device: device))
+        case .declined: end(.declined(device: device))
+        case .closed: closeDiscarded()
+        case .queued: end(.queued(device: device))
+        case .notAccepted: end(.notAccepted(device: device))
+        case .continuedInApp: end(.continuedInApp(device: device))
+        case .notCompleted: end(.notCompleted(device: device))
+        case .unconfirmed: end(.unconfirmed(device: device))
+        case .stopped: end(.stopped(device: device))
+        case .asCommitted, .interrupted, .failed: end(.queued(device: device))   // handled above
+        }
+    }
+
+    /// The share is settled: it is the app's now, or gone. Nothing on screen may act on it while
+    /// the last screen is decided.
+    private func settled(device: String) {
+        committed = true
+        heartbeatTask?.cancel()
+        if isSendingFiles { setPhase(.settling(device: device)) }
+    }
+
+    /// Cancel while the device asked: the job is gone; the sheet closes as on Cancel.
+    private func closeDiscarded() {
+        guard !closed else { return }
+        closed = true
+        stopTasks()
+        activity.end()
+        sendActivity.end()
+        onBusy?(false)
+        Diagnostics.phase("cancelled")
+        onCancel?(CocoaError(.userCancelled))
+    }
+
+    /// Cancel while connecting or waiting for Accept: the share is dropped (once pulling, as Stop).
+    func cancelSending() {
+        fileSend?.cancel()
+    }
+
+    /// Stop during the pull: cut, and saved for a tap.
+    func stopSending() {
+        guard let fileSend, !stoppingFiles else { return }
+        stoppingFiles = true
+        fileSend.stop()
+    }
+
+    /// "Continue in Warp Transfer" while the device asks: the app offers it, and keeps the screen
+    /// on while the device decides.
+    func continueInApp() {
+        fileSend?.handOff(.continueInApp)
+    }
+
+    /// The host's lifecycle (`HostWatch`). While files are sent from here, leaving the host (Home,
+    /// the lock, an app switch) hands the share to the app before the pull, and during it lets it
+    /// finish only if little is left. Without an expiring activity, leaving or resigning active
+    /// (Control Center, a call) settles the share at once and cuts the session, since the sheet
+    /// may be suspended as soon as this returns; its notification goes at once too.
+    func hostEvent(_ event: HostEvent) {
+        Diagnostics.hostEvent(event.rawValue)
+        let action = host.record(event.watched, activityHeld: sendActivity.isHeld)
+        guard let fileSend, isSendingFiles else { return }
+        switch action {
+        case .none:
+            if event == .willResignActive { Diagnostics.log.notice("resign active: the activity holds the time") }
+        case .handOff(let why):
+            fileSend.handOff(why)
+        case .handOffNow(let why):
+            Diagnostics.log.notice("\(event.rawValue, privacy: .public) with no activity: settling at once")
+            let result = fileSend.handOffNow(why)
+            if let fileNotice { Self.postNoticeNow(for: result, fileNotice) }
+        }
+    }
+
     /// The send's activity ran out and its handler settled the share.
     private func sendExpired(_ ending: Ending?) {
         guard !closed else { return }
@@ -486,8 +778,7 @@ final class ShareModel {
             } else {
                 payload = .files(files)
             }
-            // HEIC, HEVC and JPEG do not compress; zlib would only cost the phone CPU.
-            let mediaOnly = if case .files(let list) = payload { list.allSatisfy { ItemKind(uti: $0.uti).isMedia } } else { false }
+            let mediaOnly = if case .files(let list) = payload { Self.isMediaOnly(list) } else { false }
             job = OutboxJob(id: jobID,
                             target: peer.map { OutboxJob.Target(peer: $0.id, title: $0.title, address: $0.address) },
                             payload: payload, compress: !mediaOnly, lastKnownState: state, lastError: lastError)
@@ -513,10 +804,15 @@ final class ShareModel {
         Diagnostics.phase("committed")
         if state == .failed, let device = deviceName(job.target) {
             // The app does not send a failed text by itself, so there is nothing to wait for.
-            guard await notice(job, outbox: outbox) else { return end(.claimed) }
+            guard await notice(job, outbox: outbox) != .claimed else { return end(.claimed) }
             return end(.unconfirmed(device: device))
         }
         await handOff(job, outbox: outbox, committedAt: committedAt)
+    }
+
+    /// HEIC, HEVC and JPEG do not compress; zlib would only cost the phone CPU.
+    static func isMediaOnly(_ files: [OutboxJob.File]) -> Bool {
+        files.allSatisfy { ItemKind(uti: $0.uti).isMedia }
     }
 
     /// Tells the sheet's last screen apart: taken or sent by the app, listed by the app in front,
@@ -560,22 +856,32 @@ final class ShareModel {
 
     /// The app is not there to act: the sheet posts its own notification, if the app has not.
     private func queue(_ job: OutboxJob, outbox: Outbox) async {
-        guard await notice(job, outbox: outbox) else { return end(.claimed) }
+        guard await notice(job, outbox: outbox) != .claimed else { return end(.claimed) }
         end(.queued(device: deviceName(job.target)))
     }
 
-    /// Posts the job's notification unless the app has. False if the app took the job meanwhile.
-    private func notice(_ job: OutboxJob, outbox: Outbox) async -> Bool {
-        guard !outbox.isNoticed(jobID) else { return true }
-        await ShareNotice.post(job: jobID, summary: noticeSummary(for: job), device: deviceName(job.target))
+    enum NoticeResult { case posted, notPosted, claimed }
+
+    /// Posts the job's notification unless the app has, or (files from the sheet) the expiry
+    /// handler or a hand-off that could not wait has. `kind` is for files from the sheet; any
+    /// other share gets "Ready to send". `.claimed` if the app took the job meanwhile.
+    private func notice(_ job: OutboxJob, outbox: Outbox, kind: FileSendEnding.Notice = .ready) async -> NoticeResult {
+        let posted: Bool
+        if outbox.isNoticed(jobID) {
+            posted = true
+        } else if let fileNotice {
+            posted = await fileNotice.post(kind)
+        } else {
+            posted = await ShareNotice.post(job: jobID, summary: noticeSummary(for: job), device: deviceName(job.target))
+        }
         // The app may have sent the job, and withdrawn its notification, while this one was
         // on its way. The app removes the job before it withdraws, so whichever comes last
         // removes the notification.
         if !isPending(outbox) {
             ShareNotice.withdraw(job: jobID)
-            return false
+            return .claimed
         }
-        return true
+        return posted ? .posted : .notPosted
     }
 
     /// In ready/ or sending/. ready/ is read again after sending/: a requeue between the first
@@ -655,7 +961,7 @@ final class ShareModel {
                 try? await Task.sleep(for: .seconds(1.2))
                 done()
             }
-        case .notified, .queued, .unconfirmed:
+        case .notified, .queued, .unconfirmed, .declined, .notAccepted, .continuedInApp, .notCompleted, .stopped:
             break   // waits for Done
         }
     }
@@ -683,11 +989,13 @@ final class ShareModel {
 
     /// The sheet went away without Cancel or Done (swiped down). A committed job is the app's
     /// now; anything else is removed as on Cancel. A send is never cut short: the share still
-    /// settles, and then the sheet closes.
+    /// settles, and then the sheet closes. Files not yet pulled go to the app at once, as on
+    /// "Continue in Warp Transfer"; a pull finishes first.
     func sheetDismissed() {
         guard !closed else { return }
         if isSending {
             dismissedWhileSending = true
+            if let fileSend, !isPullingFiles { fileSend.handOff(.dismissed) }
             return
         }
         if committed { done() } else { cancel() }
@@ -728,7 +1036,31 @@ final class ShareModel {
     }
 
     private var isSending: Bool {
-        if case .sending = phase { true } else { false }
+        if case .sending = phase { return true }
+        return isSendingFiles
+    }
+
+    /// Files are being sent from the sheet, or the send is being settled.
+    private var isSendingFiles: Bool {
+        switch phase {
+        case .connecting, .awaitingAccept, .pulling, .settling: true
+        default: false
+        }
+    }
+
+    /// The sheet has finished: `completeRequest` or `cancelRequest` has been called, or is.
+    var isClosed: Bool { closed }
+
+    private var isPullingFiles: Bool {
+        if case .pulling = phase { true } else { false }
+    }
+
+    /// Cancel in the toolbar while files are being offered: it drops the share.
+    var canCancelSending: Bool {
+        switch phase {
+        case .connecting, .awaitingAccept: !closed
+        default: false
+        }
     }
 
     // MARK: For the view
@@ -761,6 +1093,28 @@ final class ShareModel {
         // Text beside files becomes one more file.
         let others = plannedKinds.filter { $0 != .text && $0 != .link }
         return Self.describe(others + (others.count < plannedKinds.count ? [.file] : []), name: nil)
+    }
+
+    /// The files' total size, once staged.
+    private var totalBytes: UInt64 {
+        files.reduce(UInt64(0)) { total, file in
+            let (sum, overflow) = total.addingReportingOverflow(file.bytes)
+            return overflow ? .max : sum
+        }
+    }
+
+    /// "about 15 s": how long a device would take to pull the files at the rate the sheet assumes
+    /// (`DirectFileLimits`), once staging is done. Nil for text, or for a share too large to go
+    /// from the sheet (`isOverDirectLimit`).
+    var estimateText: String? {
+        guard stagingDone, !files.isEmpty, DirectFileLimits.fits(bytes: totalBytes) else { return nil }
+        let seconds = max(1, Int((Double(totalBytes) / Double(DirectFileLimits.rate)).rounded(.up)))
+        return "about \(seconds) s"
+    }
+
+    /// Too large to send from the sheet: it always goes to the app.
+    var isOverDirectLimit: Bool {
+        stagingDone && !files.isEmpty && !DirectFileLimits.fits(bytes: totalBytes)
     }
 
     /// "Preparing 2 of 3…", "Getting video… 37%", or nil when nothing is in progress.
@@ -869,12 +1223,21 @@ final class ShareModel {
         case .choosing: "choosing"
         case .committing: "committing"
         case .sending: "sending"
+        case .connecting: "files: connecting"
+        case .awaitingAccept: "files: waiting for Accept"
+        case .pulling: "files: pulling"
+        case .settling: "files: settling"
         case .handedOff(.claimed): "handed off: claimed"
         case .handedOff(.sent): "handed off: sent"
         case .handedOff(.waitingInApp): "handed off: waiting in the app"
         case .handedOff(.notified): "handed off: notified"
         case .handedOff(.queued): "handed off: queued"
         case .handedOff(.unconfirmed): "handed off: unconfirmed"
+        case .handedOff(.declined): "handed off: declined"
+        case .handedOff(.notAccepted): "handed off: not accepted"
+        case .handedOff(.continuedInApp): "handed off: continued in the app"
+        case .handedOff(.notCompleted): "handed off: not completed"
+        case .handedOff(.stopped): "handed off: stopped"
         case .failed: "failed"
         }
         Diagnostics.phase(name)

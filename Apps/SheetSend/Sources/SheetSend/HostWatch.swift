@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Part of Warp Transfer, a third-party, Warpinator-compatible app.
+// Not affiliated with Linux Mint or the Warpinator developers.
+
+/// The share sheet's host app, as its NSExtensionHost* notifications tell, and what a send of
+/// files from the sheet does on each (vault 18.10, step 2: flow steps 7-8, failure rows 16-17).
+///
+/// - The host leaving (DidEnterBackground: Home, the lock, an app switch) hands the share to the
+///   app. While the expiring activity holds the time, gently (`FileSend.handOff`: the offer is
+///   withdrawn with a CancelTransferOpRequest, and a pull with little left finishes). Without it
+///   the sheet may be suspended at once, so at once (`FileSend.handOffNow`).
+/// - A resign-active alone (Control Center, a call) changes nothing while the activity holds the
+///   time; without it, the same as leaving, at once.
+/// - A share of files never starts from the sheet while the host is in the background: Send can
+///   be tapped while staging still runs, and staging finishes under its own activity after the
+///   host has gone, when no later event would hand the share off.
+public struct HostWatch: Sendable, Equatable {
+    public enum Event: Sendable, Equatable {
+        case willResignActive, didEnterBackground, willEnterForeground, didBecomeActive
+    }
+
+    public enum Action: Sendable, Equatable {
+        case none
+        /// `FileSend.handOff`: the activity holds the time.
+        case handOff(FileSend.HandOff)
+        /// `FileSend.handOffNow`: nothing holds the time.
+        case handOffNow(FileSend.HandOff)
+    }
+
+    /// The host went to the background and has not come back.
+    public private(set) var inBackground = false
+
+    public init() {}
+
+    /// Notes the event, and returns what a send of files running now does. `activityHeld` is
+    /// whether the send's expiring activity holds extra time now.
+    public mutating func record(_ event: Event, activityHeld: Bool) -> Action {
+        switch event {
+        case .didEnterBackground:
+            inBackground = true
+            return activityHeld ? .handOff(.hostLeft) : .handOffNow(.hostLeft)
+        case .willResignActive:
+            return activityHeld ? .none : .handOffNow(.resignedActive)
+        case .willEnterForeground, .didBecomeActive:
+            inBackground = false
+            return .none
+        }
+    }
+
+    /// Whether a share of files may start from the sheet now.
+    public var mayStartFileSend: Bool { !inBackground }
+}

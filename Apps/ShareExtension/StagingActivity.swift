@@ -10,7 +10,7 @@ import os
 /// the block returns, and again with `expired` when the time is up. The first call therefore
 /// waits until `end()` or the expiry.
 final class StagingActivity: Sendable {
-    private enum State: Sendable { case idle, running, ended }
+    private enum State: Sendable { case idle, running, refused, ended }
 
     private let state = OSAllocatedUnfairLock(initialState: State.idle)
     private let release = DispatchSemaphore(value: 0)
@@ -31,6 +31,7 @@ final class StagingActivity: Sendable {
                 } else {
                     // Refused at the start, or already ended. The sheet is on screen, so the work
                     // goes on; it just has no extra time if the host leaves.
+                    state.withLock { if $0 == .idle { $0 = .refused } }
                     Diagnostics.phase("activity not granted")
                 }
                 release.signal()
@@ -43,6 +44,13 @@ final class StagingActivity: Sendable {
             }
             if started { release.wait() }
         }
+    }
+
+    /// Whether the activity holds extra time now: false before the system has started it, once
+    /// it was refused ("activity not granted"), and after it ended or expired. Without it, the
+    /// sheet may be suspended as soon as its host resigns active.
+    var isHeld: Bool {
+        state.withLock { $0 == .running }
     }
 
     /// Lets the activity go. Safe to call more than once, and before the block has run.

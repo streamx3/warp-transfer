@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Part of Warp Transfer, a third-party, Warpinator-compatible app.
+// Not affiliated with Linux Mint or the Warpinator developers.
+
+/// How a send of files from the sheet ends: the sheet's last screen, and the notification it
+/// leaves for a share the app now has (vault 18.10, step 2, flow step 9). Pure, so that what the
+/// user reads follows the job: the notification never says less or more than job.json does, and
+/// no screen points at a notification that was not posted.
+public enum FileSendEnding {
+    /// The notification for a share the sheet left in ready/.
+    public enum Notice: Sendable, Equatable {
+        /// "Ready to send": nothing went to the device, or the offer could not be followed.
+        case ready
+        /// The offer was withdrawn before an Accept: the app offers it again by itself.
+        case waiting
+        /// The pull was cut before every piece went out.
+        case notCompleted
+        /// Every piece went out, without the device's confirmation (stopped or not).
+        case unconfirmed
+    }
+
+    /// The sheet's last screen.
+    public enum Screen: Sendable, Equatable {
+        case sent, declined
+        /// Cancel while the device asked: the share is dropped and the sheet closes.
+        case closed
+        /// Nothing went to the device: the sheet's usual hand-off, as for a share committed at Send.
+        case asCommitted
+        /// "Saved for <host>. Open Warp Transfer to send."
+        case queued
+        /// "<host> hasn't accepted yet. Saved in Warp Transfer."
+        case notAccepted
+        /// "Tap the notification to keep going…": only when one is up.
+        case continuedInApp
+        case notCompleted, unconfirmed, stopped
+        /// The staging folder was marked interrupted, or (tests) nothing was settled.
+        case interrupted
+        /// The share could not be handed to the app.
+        case failed
+    }
+
+    /// Which notification the sheet posts for `result`; nil for none: delivered, declined or
+    /// dropped, a share the app took over (it announces it), or one that went nowhere and takes
+    /// the sheet's usual hand-off (`Screen.asCommitted`), which decides for itself.
+    public static func notice(for result: FileSend.Result) -> Notice? {
+        switch result.placement {
+        case .handedOff, .committed: break
+        case .removed, .takenOver, .leftForTakeover, .interrupted, .failed, .abandoned: return nil
+        }
+        switch result.outcome {
+        case .sent, .declined, .discarded:
+            return nil
+        case .new:
+            guard result.offered else { return .ready }
+            return withdrawnBeforeAccept(result.reason) ? .waiting : .ready
+        case .reached(let allWritten, _):
+            // As job.json's lastError (`SheetPolicy`): a stop after every piece went out may
+            // still have arrived.
+            return allWritten ? .unconfirmed : .notCompleted
+        }
+    }
+
+    /// The sheet's last screen for `result`. `notified`: a notification for the share is up
+    /// (the sheet's or the app's).
+    public static func screen(for result: FileSend.Result, notified: Bool) -> Screen {
+        switch result.placement {
+        case .interrupted, .abandoned: return .interrupted
+        case .failed: return .failed
+        case .removed, .handedOff, .committed, .takenOver, .leftForTakeover: break
+        }
+        switch result.outcome {
+        case .sent:
+            return .sent
+        case .declined:
+            return .declined
+        case .discarded:
+            return .closed
+        case .new where !result.offered:
+            return result.placement == .handedOff || result.placement == .committed ? .asCommitted : .queued
+        case .new:
+            switch result.reason {
+            case .handOff(.continueInApp), .handOff(.dismissed):
+                return notified ? .continuedInApp : .queued
+            case let reason where withdrawnBeforeAccept(reason):
+                return .notAccepted
+            default:
+                // The offer failed, or a pull was refused (the sheet was frozen, or the app took
+                // the share over): the device may have accepted, so not "hasn't accepted yet".
+                return .queued
+            }
+        case .reached(let allWritten, let stopped):
+            if stopped { return .stopped }
+            return allWritten ? .unconfirmed : .notCompleted
+        }
+    }
+
+    /// The offer was out and nothing was pulled when the sheet gave the share to the app: the
+    /// device has not accepted (yet).
+    static func withdrawnBeforeAccept(_ reason: FileSend.Reason) -> Bool {
+        switch reason {
+        case .handOff, .expired: true
+        default: false
+        }
+    }
+
+    /// The notification's title and body. `summary` is "Photo", "3 photos", "report.pdf"…;
+    /// `items` how many files the share has.
+    public static func text(for notice: Notice, summary: String, items: Int, device: String,
+                            appName: String) -> (title: String, body: String) {
+        switch notice {
+        case .ready:
+            ("Ready to send", "\(summary) to \(device). Tap to send.")
+        case .waiting:
+            ("Ready to send", "Waiting for \(device). Tap to send \(inSentence(summary)) from \(appName).")
+        case .notCompleted:
+            ("Not sent completely",
+             "\(summary) \(items > 1 ? "weren't" : "wasn't") sent completely to \(device). Tap to send again.")
+        case .unconfirmed:
+            ("Not confirmed", "Not confirmed by \(device); \(inSentence(summary)) may have arrived. Tap to send again.")
+        }
+    }
+
+    /// "Photo" reads "the photo" inside a sentence; "3 photos" and "report.pdf" stay as they are.
+    public static func inSentence(_ summary: String) -> String {
+        switch summary {
+        case "Photo", "Video", "File": "the " + summary.lowercased()
+        default: summary
+        }
+    }
+}

@@ -26,11 +26,27 @@ struct ShareView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .choosing, .committing:
             ChooserForm(model: model)
-        case .sending(let device):
+        case .sending(let device), .connecting(let device):
             VStack(spacing: 16) {
                 ProgressView()
                     .controlSize(.large)
                 Text("Sending to \(device)…")
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .awaitingAccept(let device, let since):
+            WaitingCard(device: device, since: since) { model.continueInApp() }
+        case .pulling(let device, let bytes, let total, let rate, let finishing):
+            PullCard(device: device, bytes: bytes, total: total, bytesPerSecond: rate, finishing: finishing,
+                     stopping: model.stoppingFiles)
+        case .settling:
+            // A moment: the share is being saved for the app, or tidied up. No actions.
+            VStack(spacing: 16) {
+                ProgressView()
+                    .controlSize(.large)
+                Text("Finishing up…")
                     .font(.headline)
                     .multilineTextAlignment(.center)
             }
@@ -58,6 +74,19 @@ struct ShareView: View {
             case .unconfirmed(let device):
                 EndScreen(symbol: "exclamationmark.circle.fill", tint: .orange,
                           message: "Not confirmed by \(device). Saved in \(app).")
+            case .declined(let device):
+                EndScreen(symbol: "xmark.circle.fill", tint: .orange, message: "\(device) declined.")
+            case .notAccepted(let device):
+                EndScreen(symbol: "tray.full.fill", tint: .accentColor,
+                          message: "\(device) hasn't accepted yet. Saved in \(app).")
+            case .continuedInApp(let device):
+                EndScreen(symbol: "bell.badge.fill", tint: .accentColor,
+                          message: "Tap the notification to keep going. \(app) keeps the screen on while \(device) decides.")
+            case .notCompleted(let device):
+                EndScreen(symbol: "exclamationmark.circle.fill", tint: .orange,
+                          message: "Not sent completely to \(device). Saved in \(app).")
+            case .stopped:
+                EndScreen(symbol: "stop.circle.fill", tint: .orange, message: "Stopped. Saved in \(app).")
             }
         case .failed(let message):
             EndScreen(symbol: "exclamationmark.triangle.fill", tint: .orange, message: message)
@@ -70,18 +99,113 @@ struct ShareView: View {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Cancel") { model.cancel() }
             }
+        } else if model.canCancelSending {
+            // Before the pull: the share is dropped.
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { model.cancelSending() }
+            }
+        } else if case .pulling = model.phase {
+            // During the pull: cut, and saved for a tap.
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Stop", role: .destructive) { model.stopSending() }
+                    .disabled(model.stoppingFiles)
+            }
         }
         ToolbarItem(placement: .confirmationAction) {
             switch model.phase {
             case .preparing, .choosing:
                 Button("Send") { model.send() }
                     .disabled(!model.canSend)
-            case .committing, .sending:
+            case .committing, .sending, .connecting, .settling:
                 ProgressView()
+            case .awaitingAccept, .pulling:
+                EmptyView()
             case .handedOff, .failed:
                 Button("Done") { model.done() }
             }
         }
+    }
+}
+
+/// Files from the sheet: the device asks. It may take a while, so the time waited shows after
+/// 5 s, and the share can go to the app instead.
+private struct WaitingCard: View {
+    let device: String
+    let since: Date
+    let continueInApp: () -> Void
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "hourglass")
+                .font(.system(size: 44))
+                .foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
+            Text("Waiting for \(device) to accept")
+                .font(.headline)
+                .multilineTextAlignment(.center)
+            Text("Accept on \(device) to start.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            TimelineView(.periodic(from: since, by: 1)) { context in
+                let waited = Int(context.date.timeIntervalSince(since))
+                Text(waited >= 5 ? Duration.seconds(waited).formatted(.time(pattern: .minuteSecond)) : " ")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(waited >= 5 ? "Waiting for \(waited) seconds" : "")
+                    // Blank for the first 5 s: not a stop for VoiceOver.
+                    .accessibilityHidden(waited < 5)
+            }
+            Button("Continue in \(ShareModel.appName)", action: continueInApp)
+                .buttonStyle(.bordered)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Files from the sheet: the device pulls. "Sending to thinkbook · 84 MB of 190 MB · 7 s left";
+/// "Finishing…" once every piece is out.
+private struct PullCard: View {
+    let device: String
+    let bytes: UInt64
+    let total: UInt64
+    let bytesPerSecond: Double
+    let finishing: Bool
+    let stopping: Bool
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "arrow.up.circle")
+                .font(.system(size: 44))
+                .foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
+            Text("Sending to \(device)")
+                .font(.headline)
+                .multilineTextAlignment(.center)
+            ProgressView(value: fraction)
+            Text(detail)
+                .font(.subheadline.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var fraction: Double {
+        guard total > 0 else { return finishing ? 1 : 0 }
+        return min(1, Double(bytes) / Double(total))
+    }
+
+    private var detail: String {
+        if stopping { return "Stopping…" }
+        if finishing || (total > 0 && bytes >= total) { return "Finishing…" }
+        let sizes = "\(ShareModel.byteText(bytes)) of \(ShareModel.byteText(total))"
+        guard bytesPerSecond > 1, total > bytes else { return sizes }
+        let seconds = Int((Double(total - bytes) / bytesPerSecond).rounded(.up))
+        let left = seconds < 60 ? "\(seconds) s left" : "\((seconds + 59) / 60) min left"
+        return "\(sizes) · \(left)"
     }
 }
 
@@ -142,6 +266,8 @@ private struct ChooserForm: View {
     private var footer: some View {
         let lines = [
             model.peers.isEmpty ? "Open \(ShareModel.appName) once so it can find your devices." : nil,
+            model.isOverDirectLimit
+                ? "Large shares are sent from \(ShareModel.appName), which keeps the screen on until it's done." : nil,
             model.pendingLine,
         ].compactMap { $0 }
         if !lines.isEmpty {
@@ -172,7 +298,7 @@ private struct ItemsHeader: View {
                     }
                 }
             }
-            Text(model.title)
+            Text(model.estimateText.map { "\(model.title) · \($0)" } ?? model.title)
                 .font(.headline)
                 .lineLimit(2)
                 .truncationMode(.middle)

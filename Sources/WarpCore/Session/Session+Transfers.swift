@@ -830,8 +830,9 @@ extension WarpSession {
     nonisolated func runReceive(_ job: ReceiveJob) async {
         let result: Result<IncomingWriter.Outcome, any Error>
         let afterPiece = await self.afterPiece
+        let metadata: Metadata = await self.startTransferUserAgent.map { ["user-agent": .string($0)] } ?? [:]
         do {
-            result = .success(try await job.link.warp.startTransfer(job.ref) { response in
+            result = .success(try await job.link.warp.startTransfer(job.ref, metadata: metadata) { response in
                 let writer = try IncomingWriter(destination: job.destination, opKey: job.id.key,
                                                 topLevelNames: job.names, expectedCount: job.count,
                                                 offeredBytes: job.bytes, decompress: job.decompress,

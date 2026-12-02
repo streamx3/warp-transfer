@@ -18,9 +18,11 @@ final class ShareViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         model.onComplete = { [weak self] in
+            self?.removeHostObservers()
             self?.extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
         }
         model.onCancel = { [weak self] error in
+            self?.removeHostObservers()
             self?.extensionContext?.cancelRequest(withError: error)
         }
         // A send from the sheet settles the share either way; it is not swiped away meanwhile.
@@ -54,24 +56,32 @@ final class ShareViewController: UIViewController {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        for observer in hostObservers { NotificationCenter.default.removeObserver(observer) }
-        hostObservers = []
         // Swiped down rather than Cancel or Done: clean up the same way.
         model.sheetDismissed()
+        // A send of files goes on after a swipe-down until its share is settled, and still hands
+        // the share off if the host leaves meanwhile: the host's events go only once the model has
+        // closed (`onComplete`, `onCancel`).
+        if model.isClosed { removeHostObservers() }
+    }
+
+    private func removeHostObservers() {
+        for observer in hostObservers { NotificationCenter.default.removeObserver(observer) }
+        hostObservers = []
     }
 
     /// The extension may be suspended once its host resigns active (a call, Control Center, a
-    /// lock). Staging carries on under the expiring activity; these are logged for spike S3.
+    /// lock). Staging carries on under the expiring activity. The model logs each event, and a
+    /// share of files the sheet is sending itself acts on them (hands off, or finishes).
     private func observeHost() {
-        let events: [(Notification.Name, String)] = [
-            (.NSExtensionHostWillResignActive, "will resign active"),
-            (.NSExtensionHostDidEnterBackground, "did enter background"),
-            (.NSExtensionHostWillEnterForeground, "will enter foreground"),
-            (.NSExtensionHostDidBecomeActive, "did become active"),
+        let events: [(Notification.Name, ShareModel.HostEvent)] = [
+            (.NSExtensionHostWillResignActive, .willResignActive),
+            (.NSExtensionHostDidEnterBackground, .didEnterBackground),
+            (.NSExtensionHostWillEnterForeground, .willEnterForeground),
+            (.NSExtensionHostDidBecomeActive, .didBecomeActive),
         ]
-        hostObservers = events.map { name, label in
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
-                Diagnostics.hostEvent(label)
+        hostObservers = events.map { name, event in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.model.hostEvent(event) }
             }
         }
     }

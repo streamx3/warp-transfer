@@ -55,6 +55,7 @@
 		F49F6C20E6F52416E1CA20BE /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 4081B67E82A64A0A38B505DE /* AppIcon.icon */; };
 		FA5EBEFDC69DF259CC9313ED /* WarpCore in Frameworks */ = {isa = PBXBuildFile; productRef = 8525142979FF97172BAB264D /* WarpCore */; };
 		FB552CCF6F8A458BB55D0EF1 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = F34A62006746B0B85BC02168 /* Keychain.swift */; };
+		FEB3E7FA4D0248B59279A07D /* SheetSend in Frameworks */ = {isa = PBXBuildFile; productRef = 567FFFEE93C8F0E87735A5B0 /* SheetSend */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -103,6 +104,7 @@
 		9B7FDA690C80D9C70BB2EBAA /* OutboxCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutboxCoordinator.swift; sourceTree = "<group>"; };
 		9DF0421AEFCF545DE965C17C /* Notifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Notifier.swift; sourceTree = "<group>"; };
 		A069D838334690968532E67D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		A8CFD4B27297A7252A259086 /* SheetSend */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SheetSend; path = SheetSend; sourceTree = SOURCE_ROOT; };
 		B410751E3EC983E1B46AD28B /* ShareModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareModel.swift; sourceTree = "<group>"; };
 		B57FACFA551C9C66532826DE /* WarpCoreiOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WarpCoreiOSApp.swift; sourceTree = "<group>"; };
 		B6FC0C46CFE8D2104DC55080 /* ShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareView.swift; sourceTree = "<group>"; };
@@ -139,6 +141,7 @@
 			files = (
 				642D9DBFD47AF234B753572A /* OutboxKit in Frameworks */,
 				9A1040F2F4AEC4726DB87F5E /* WarpCore in Frameworks */,
+				FEB3E7FA4D0248B59279A07D /* SheetSend in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -267,6 +270,7 @@
 			isa = PBXGroup;
 			children = (
 				412D96B8788241A4B103E7A6 /* OutboxKit */,
+				A8CFD4B27297A7252A259086 /* SheetSend */,
 				C20806DFCB8074F87E1EFAD1 /* warpinator-cpp */,
 			);
 			name = Packages;
@@ -290,6 +294,7 @@
 			packageProductDependencies = (
 				0D3B75CDB99881D2529431A2 /* OutboxKit */,
 				037C13E014EBC35D798421B6 /* WarpCore */,
+				567FFFEE93C8F0E87735A5B0 /* SheetSend */,
 			);
 			productName = WarpCoreShare;
 			productReference = DC6ED9FD08B5FA965115F3AE /* WarpCoreShare.appex */;
@@ -369,6 +374,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				D38D722C8BEC8D0551B4CC32 /* XCLocalSwiftPackageReference "OutboxKit" */,
+				ED7A5D6999CDAB28ECEBF3E8 /* XCLocalSwiftPackageReference "SheetSend" */,
 				9A55FC271A8E3C8B08E54FA6 /* XCLocalSwiftPackageReference ".." */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -782,6 +788,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = OutboxKit;
 		};
+		ED7A5D6999CDAB28ECEBF3E8 /* XCLocalSwiftPackageReference "SheetSend" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = SheetSend;
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -792,6 +802,10 @@
 		0D3B75CDB99881D2529431A2 /* OutboxKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = OutboxKit;
+		};
+		567FFFEE93C8F0E87735A5B0 /* SheetSend */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = SheetSend;
 		};
 		8525142979FF97172BAB264D /* WarpCore */ = {
 			isa = XCSwiftPackageProductDependency;

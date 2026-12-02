@@ -36,6 +36,10 @@ packages:
   # Shared by the iOS app and its share extension; system frameworks only, extension-safe.
   OutboxKit:
     path: OutboxKit
+  # The share extension sending files itself (vault ch.18 §18.10, step 2); WarpCore and OutboxKit,
+  # no UIKit, extension-safe.
+  SheetSend:
+    path: SheetSend
 
 # Listed here so the file gets a stable object ID (as a config file alone it gets a random one).
 fileGroups:
@@ -156,8 +160,9 @@ targets:
 
   # The share sheet target. It writes each share into the App Group outbox and closes; the app
   # sends it. A text or a link to a device it can dial it sends itself, as the app, and falls back
-  # to the outbox on any failure (vault ch.18 §18.10). It reads the app's identity and group code
-  # and never writes either.
+  # to the outbox on any failure (vault ch.18 §18.10). So does a share of files small enough to be
+  # pulled in about 20 s while the app is not running: a short-lived session of its own on the
+  # app's ports (SheetSend). It reads the app's identity and group code and never writes either.
   WarpCoreShare:
     type: app-extension
     platform: iOS
@@ -169,9 +174,10 @@ targets:
       - path: ShareExtension
     dependencies:
       - package: OutboxKit
-      # Only ShareExtension/DirectSend.swift uses it, and only once Send is tapped.
+      # DirectSend.swift and SheetSend use it, and only once Send is tapped.
       - package: WarpCore
         product: WarpCore
+      - package: SheetSend
     info:
       path: ShareExtension/Info.plist
       properties:
@@ -179,8 +185,11 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSHumanReadableCopyright: "Third-party, Warpinator-compatible. Not affiliated with Linux Mint or the Warpinator developers. MPL-2.0."
-        # No NSLocalNetworkUsageDescription or NSBonjourServices: the extension only dials devices for
-        # a text or a link, never browses, and shares the app's Local Network grant (TN3179).
+        # No NSLocalNetworkUsageDescription or NSBonjourServices: the extension never browses or
+        # announces. It dials devices (a text, a link), and for files it listens on the app's ports
+        # and registers directly with the device; it shares the app's Local Network grant
+        # (TN3179). The spike's extension (2026-12-01) was called back without a prompt; check F14
+        # confirms it without these keys.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"

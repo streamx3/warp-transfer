@@ -82,6 +82,10 @@ public actor WarpSession {
     /// Awaited by every incoming offer before it is looked at. Does nothing; tests replace it to
     /// hold an offer in flight, as upstream's checks and notification do.
     var beforeOffer: @Sendable () async -> Void = {}
+    /// The user-agent every receive's StartTransfer call names; nil names none, as gRPC Swift
+    /// does. Tests set another stack's (grpc-java, say), so that the sender judges this session as
+    /// that kind of receiver (`ReceiverKind`).
+    var startTransferUserAgent: String?
     /// Tests: every send ignores its stream's back-pressure (`Delivery.hideBackPressure`).
     var ignoresBackPressure = false
     /// How long `stop()` lets sends whose every piece is written finish delivering before it cuts
