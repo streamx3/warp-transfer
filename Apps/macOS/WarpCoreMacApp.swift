@@ -72,14 +72,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
-    /// Lets the session withdraw its announcement and close connections, for at most two seconds.
+    /// Lets the session withdraw its announcement and close connections, for at most two seconds,
+    /// or ten while a send is under way: `stop()` then lets it finish delivering (up to its 5 s
+    /// drain, a released send's settle and a second more, then 2 s for the servers to close).
+    /// Cut shorter, the process exits with the connection open mid-send, and a receiver such as
+    /// upstream deletes what it got.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let sending = model.transfers.values.contains { $0.direction == .outgoing && $0.state == .transferring }
+        let cap: Duration = sending ? .seconds(10) : .seconds(2)
         Task {
             await model.shutdown()
             replyToTermination()
         }
         Task {
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: cap)
             replyToTermination()
         }
         return .terminateLater
