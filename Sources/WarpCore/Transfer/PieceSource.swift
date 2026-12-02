@@ -19,8 +19,9 @@ struct PieceSource {
         case read(String, String)
     }
 
-    /// Calls `emit` for every frame. `progress` receives uncompressed payload byte counts.
-    /// Returns early, without error, when `isCancelled` reports true.
+    /// Calls `emit` for every frame. `progress` receives uncompressed payload byte counts: each
+    /// file frame's, just before `emit` gets that frame. Returns early, without error, when
+    /// `isCancelled` reports true.
     func run(isCancelled: @Sendable () -> Bool,
              progress: (Int) -> Void,
              emit: (WirePiece) async throws -> Void) async throws {

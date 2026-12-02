@@ -58,6 +58,16 @@ private struct RogueRegistration: WireWarpRegistration.SimpleServiceProtocol {
     }
 }
 
+/// Runs its jobs on a queue of its own, not on the pool every test shares.
+private final class OwnQueueExecutor: TaskExecutor {
+    private let queue = DispatchQueue(label: "warpcore.tests.own-queue", qos: .userInitiated)
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
+    }
+}
+
 /// The `warp` binary itself. Errors a command throws were printed by ArgumentParser, raw: the
 /// sanitizer covered only what the CLI printed itself.
 @Suite struct CommandLineOutputTests {
@@ -77,27 +87,42 @@ private struct RogueRegistration: WireWarpRegistration.SimpleServiceProtocol {
         return nil
     }
 
+    /// Runs `tool` to its end on a thread of its own, rather than holding one of the pool's few
+    /// threads while it runs.
+    static func run(_ tool: URL, _ arguments: [String]) async throws -> (status: Int32, out: String, err: String) {
+        try await withCheckedThrowingContinuation { done in
+            Thread.detachNewThread {
+                let process = Process()
+                process.executableURL = tool
+                process.arguments = arguments
+                let stderr = Pipe(), stdout = Pipe()
+                process.standardError = stderr
+                process.standardOutput = stdout
+                do { try process.run() } catch { return done.resume(throwing: error) }
+                // Both are short: neither pipe fills while the other is read.
+                let err = stderr.fileHandleForReading.readDataToEndOfFile()
+                let out = stdout.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                done.resume(returning: (process.terminationStatus, String(decoding: out, as: UTF8.self),
+                                        String(decoding: err, as: UTF8.self)))
+            }
+        }
+    }
+
     @Test func errorsFromAPeerAreSanitized() async throws {
         let tool = try #require(Self.warpTool(), "build the warp tool first")
 
         let transport = PosixServer(address: .ipv4(host: "127.0.0.1", port: 0), transportSecurity: .plaintext)
-        let server = RunningServer(transport: transport, services: [RogueRegistration()])
-        defer { server.shutdown() }
+        let server = GRPCServer(transport: transport, services: [RogueRegistration()])
+        // Served on a queue of its own: `warp cert` gives it 5 s, and in a full run the other
+        // tests can hold every thread of the shared pool for longer (hdiutil, child processes).
+        _ = Task(executorPreference: OwnQueueExecutor()) { try? await server.serve() }
+        defer { server.beginGracefulShutdown() }
         let port = try #require(try await transport.listeningAddress.ipv4?.port)
 
-        let process = Process()
-        process.executableURL = tool
-        process.arguments = ["cert", "127.0.0.1", "--auth-port", "\(port)", "--group-code", "SomeGroup"]
-        let stderr = Pipe(), stdout = Pipe()
-        process.standardError = stderr
-        process.standardOutput = stdout
-        try process.run()
-        let err = stderr.fileHandleForReading.readDataToEndOfFile()
-        _ = stdout.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        let text = String(decoding: err, as: UTF8.self)
-        #expect(process.terminationStatus != 0)
+        let (status, _, text) = try await Self.run(tool, ["cert", "127.0.0.1", "--auth-port", "\(port)",
+                                                          "--group-code", "SomeGroup"])
+        #expect(status != 0)
         #expect(text.contains("PWNED-TITLE"), "the error reached stderr: \(text.debugDescription)")
         // Nothing a terminal obeys, but the line break that ends the message.
         #expect(text.unicodeScalars.filter(TerminalText.isUnsafe) == ["\n"], "\(text.debugDescription)")
@@ -108,20 +133,11 @@ private struct RogueRegistration: WireWarpRegistration.SimpleServiceProtocol {
     /// Help is ArgumentParser's text: real line breaks on stdout, exit 0. It used to go through
     /// the sanitizer, which printed every line break as "\u{A}".
     @Test(arguments: [["--help"], ["help", "send"], ["send", "--help"]])
-    func helpPrintsAsItIs(_ arguments: [String]) throws {
+    func helpPrintsAsItIs(_ arguments: [String]) async throws {
         let tool = try #require(Self.warpTool(), "build the warp tool first")
-        let process = Process()
-        process.executableURL = tool
-        process.arguments = arguments
-        let stderr = Pipe(), stdout = Pipe()
-        process.standardError = stderr
-        process.standardOutput = stdout
-        try process.run()
-        let out = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        _ = stderr.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        let (status, out, _) = try await Self.run(tool, arguments)
 
-        #expect(process.terminationStatus == 0)
+        #expect(status == 0)
         #expect(out.contains("USAGE: warp"), "\(out.debugDescription)")
         #expect(out.split(separator: "\n").count > 3)
         #expect(!out.contains("\\u{A}"))

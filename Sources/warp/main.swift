@@ -240,8 +240,9 @@ extension Warp {
             while true {
                 try await Task.sleep(for: .milliseconds(250))
                 guard let t = await session.transfers().first(where: { $0.id == id }) else { throw ExitCode(1) }
+                // Finished once the receiver has it all (for upstream, once its app has read
+                // it), so stop() can hang up at once.
                 if !t.state.isActive {
-                    try await Task.sleep(for: .milliseconds(300))
                     await session.stop()
                     if t.state != .finished { throw ExitCode(1) }
                     return

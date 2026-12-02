@@ -56,13 +56,21 @@ struct WarpService: WireWarp.SimpleServiceProtocol {
     func startTransfer(request: WireOpRef, response: RPCWriter<WirePiece>, context: ServerContext) async throws {
         let job = try await session.beginSending(request)
         var sent: UInt64 = 0
+        // The piece about to go out, before compression (zero for folders and links).
+        var payload = 0
         var lastReport = ContinuousClock.now
         do {
             try await PieceSource(plan: job.plan, blockSize: job.blockSize, compress: job.compress).run(
                 isCancelled: { job.stop.isSet },
-                progress: { sent += UInt64($0) },
+                progress: {
+                    sent += UInt64($0)
+                    payload = $0
+                },
                 emit: { piece in
+                    job.delivery?.willWrite(payload: payload)
+                    payload = 0
                     try await response.write(piece)
+                    try await job.afterPiece()
                     if ContinuousClock.now - lastReport > .milliseconds(250) {
                         lastReport = .now
                         await session.sendProgress(job.id, bytes: sent)
@@ -76,12 +84,13 @@ struct WarpService: WireWarp.SimpleServiceProtocol {
             // receiver treats it as a failed transfer.
             throw RPCError(code: .aborted, message: "sender failed: \(describe(error))")
         }
-        if job.stop.isSet {
+        // Every piece is handed to gRPC, not yet delivered: the trailers follow once this returns
+        // (for a grpc-core receiver, once its app has read every piece), and the session reports
+        // the transfer finished only when the receiver has it all.
+        guard await session.sendWritten(job, bytes: sent), await job.delivery?.trailersReleased() ?? true else {
             // Stopped: say so in-band. Ending with OK would let the receiver keep a truncated file.
-            await session.sendEnded(job.id, bytes: sent, error: nil)
             throw RPCError(code: .cancelled, message: "stopped by sender")
         }
-        await session.sendEnded(job.id, bytes: sent, error: nil)
     }
 
     func cancelTransferOpRequest(request: WireOpRef, context: ServerContext) async throws -> WireNothing {
