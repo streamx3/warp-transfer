@@ -21,14 +21,9 @@ extension SheetSendSuites {
 
         @Test(arguments: steps, [true, false])
         func aKilledSheetIsTakenOverAndSentOnce(killedAt step: FileSend.Step, autoAccept: Bool) async throws {
-            let f = try await Fixture(autoAccept: autoAccept)
-            do {
+            try await Fixture.with(autoAccept: autoAccept) { f in
                 try await run(f, killedAt: step, autoAccept: autoAccept)
-            } catch {
-                await f.cleanUp()
-                throw error
             }
-            await f.cleanUp()
         }
 
         private func run(_ f: Fixture, killedAt step: FileSend.Step, autoAccept: Bool) async throws {
@@ -56,6 +51,9 @@ extension SheetSendSuites {
             }
             let result = await send.run()
             acceptor.cancel()
+            // What the sheet's offer left on the laptop, waiting for an Accept, and its key.
+            let leftover = await f.waitingRows().map(\.id)
+            let sheetKey = (try? f.outbox.readJob(job.id, in: .sheet))?.offer?.key
             #expect(killed.value == 1, "never reached \(step.rawValue)")
             #expect(result.placement == .abandoned)
             // The kernel closed its sockets: the app can bind at once.
@@ -70,12 +68,30 @@ extension SheetSendSuites {
 
             let report = f.appTakesOver(after: 31)
             let taken = try #require(report.takenOver.first { $0.id == job.id }, "not taken over: \(report)")
-            let decisions = try await f.appDrains(acceptAll: !autoAccept)
-            let decision = try #require(decisions[job.id])
+            let drain = try await f.appDrains(acceptAll: !autoAccept)
+            let decision = try #require(drain.decisions[job.id])
             try await until("the laptop settled") {
                 await f.incoming().allSatisfy { $0.state != .transferring && $0.state != .calculating }
             }
             try await Task.sleep(for: .milliseconds(300))
+
+            if step == .offered && !autoAccept {
+                // Killed with its offer out to a laptop that asks: the row still waited for an
+                // Accept when the app came, and that Accept reached the app's session (the same
+                // ConnectID and ports), which knows no such offer and refuses it.
+                let key = try #require(sheetKey, "the sheet recorded no offer")
+                let row = try #require(leftover.first { $0.key == key },
+                                       "the sheet's offer was not waiting: \(leftover)")
+                try #require(drain.accepted.contains(row),
+                             "the sheet's row was not waiting when the app's drain accepted")
+                let ended = try #require(await f.incoming().first { $0.id == row })
+                if case .failed(let why) = ended.state {
+                    #expect(why.contains("no such pending transfer"), "\(why)")
+                } else {
+                    Issue.record("the sheet's row ended \(ended.state)")
+                }
+                #expect(ended.bytesTransferred == 0)
+            }
 
             let copies = f.received()
             #expect(copies.count <= 1, "two copies after a kill at \(step.rawValue): \(copies)")

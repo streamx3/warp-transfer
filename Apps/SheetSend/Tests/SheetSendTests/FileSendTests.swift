@@ -13,14 +13,7 @@ extension SheetSendSuites {
     /// where the job ended up, what the receiver has, and that the ports are free.
     @Suite struct FileSendTests {
         func withFixture(autoAccept: Bool, _ body: (Fixture) async throws -> Void) async throws {
-            let fixture = try await Fixture(autoAccept: autoAccept)
-            do {
-                try await body(fixture)
-            } catch {
-                await fixture.cleanUp()
-                throw error
-            }
-            await fixture.cleanUp()
+            try await Fixture.with(autoAccept: autoAccept, body)
         }
 
         /// The sheet's ports are free and its lease released.
@@ -542,8 +535,12 @@ extension SheetSendSuites {
                     // The laptop's row can no longer be pulled: the sheet's listeners are gone, so
                     // its StartTransfer fails at connect. (A StartTransfer that reaches a sheet
                     // that has settled is `anAcceptAfterTheWithdrawalIsRefused`.)
-                    if let row = await f.waitingRows().first { await f.receiver.accept(row.id) }
-                    try await Task.sleep(for: .milliseconds(500))
+                    let row = try #require(await f.waitingRows().first, "the offer was not waiting on the laptop")
+                    await f.receiver.accept(row.id)
+                    try await until("the laptop's pull failed") {
+                        if case .failed = await f.incoming().first(where: { $0.id == row.id })?.state { true } else { false }
+                    }
+                    #expect(await f.incoming().first { $0.id == row.id }?.bytesTransferred == 0)
                     #expect(f.received().isEmpty)
                 case .pulling:
                     #expect(result.outcome == .reached(allWritten: false, stopped: false))
@@ -633,8 +630,8 @@ extension SheetSendSuites {
                 #expect(result.outcome == .new)
                 #expect(result.placement == .takenOver)
                 #expect(f.received().isEmpty)
-                let decisions = try await f.appDrains(acceptAll: true)
-                #expect(decisions[job.id] == .offer(reuseKey: nil))
+                let drain = try await f.appDrains(acceptAll: true)
+                #expect(drain.decisions[job.id] == .offer(reuseKey: nil))
                 try await until("one copy") { f.received().count == 1 }
                 try await Task.sleep(for: .milliseconds(300))
                 #expect(f.received() == ["photo.bin"])

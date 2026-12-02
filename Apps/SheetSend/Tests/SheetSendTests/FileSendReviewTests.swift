@@ -53,6 +53,13 @@ extension SheetSendSuites.FileSendTests {
             #expect(await running.value == now)
             latch.open()
             expectLetGo(f)
+            if stage == .pulling {
+                // The pull was cut. The receiver hides a file in progress, so its folder says
+                // nothing until it has let go of the pull.
+                try await until("the receiver let go") { await f.incoming().first?.state.isActive == false }
+                let row = try #require(await f.incoming().first)
+                #expect(row.bytesTransferred < job.totalBytes, "the pull went on: \(row.state)")
+            }
             #expect(f.received().isEmpty)
         }
     }
@@ -191,6 +198,94 @@ extension SheetSendSuites.FileSendTests {
             #expect(stops.value == 1)
             #expect(result.outcome == .reached(allWritten: false, stopped: true))
             #expect(result.placement == .handedOff)
+            let ready = try f.outbox.readJob(job.id, in: .ready)
+            #expect(ready.lastKnownState == .stopped)
+            #expect(ready.reachedTransfer)
+            #expect(FileSendEnding.screen(for: result, notified: false) == .stopped)
+            expectLetGo(f)
+        }
+    }
+
+    enum SettledFirst: String, CaseIterable, Sendable { case handOffNow, expiry, lateTick }
+
+    /// The user taps Stop, and before its StopTransfer goes out a settlement that cannot wait
+    /// comes: the host leaves with no activity held, the activity expires, or the sheet is frozen
+    /// and the late tick lands first. The share is still kept as stopped, the user's word, rather
+    /// than as cut.
+    @Test(arguments: SettledFirst.allCases)
+    func aStopIsKeptWhenTheShareIsSettledAtOnce(_ first: SettledFirst) async throws {
+        try await withFixture(autoAccept: true) { f in
+            let latch = Latch()
+            await f.receiver.setAfterPieceForSheetTest { await latch.wait() }
+            let job = try f.stage([("video.mov", 40_000_000)])
+            let updates = Updates()
+            let box = Box<FileSend>()
+            let settled = Box<FileSend.Result>()
+            let send = try f.makeSend(job) { options in
+                if first == .lateTick {
+                    // Every tick is late: the first, 2.5 s after connecting, finds the sheet frozen.
+                    options.tick = .milliseconds(2500)
+                    options.frozenAfter = .seconds(2)
+                }
+                options.onStep = { step in
+                    guard step == .stopping, let send = box.current else { return }
+                    // The user's stop has begun; it has not cut the pull yet.
+                    switch first {
+                    case .handOffNow:
+                        settled.set(send.handOffNow(.hostLeft))
+                    case .expiry:
+                        settled.set(send.expire())
+                    case .lateTick:
+                        // Frozen in the StopTransfer: the tick gets there first, and settles and
+                        // tears down by itself. `expire()` then returns how it ended.
+                        try? await until("the late tick") { send.isFinishedForTest }
+                        settled.set(send.expire())
+                    }
+                }
+            }
+            box.set(send)
+            let running = Task { await send.run { updates.add($0) } }
+            try await until("pulling") { updates.sawPull }
+            send.stop()
+            let result = await running.value
+            latch.open()
+            try await until("the settlement returned") { settled.current != nil }
+            #expect(settled.current == result)
+            #expect(result.outcome == .reached(allWritten: false, stopped: true))
+            #expect(result.reason == .stopped)
+            #expect(result.placement == .handedOff)
+            let ready = try f.outbox.readJob(job.id, in: .ready)
+            #expect(ready.lastKnownState == .stopped)
+            #expect(ready.reachedTransfer)
+            #expect(FileSendEnding.screen(for: result, notified: false) == .stopped)
+            expectLetGo(f)
+        }
+    }
+
+    /// The user taps Stop once an automatic stop (a stall) has cut the pull, before that stop
+    /// settles: the share is kept as stopped. `stop()` notes the user's word before it returns.
+    @Test func aStopJustAfterAnAutomaticCutIsKept() async throws {
+        try await withFixture(autoAccept: true) { f in
+            let latch = Latch()
+            await f.receiver.setAfterPieceForSheetTest { await latch.wait() }
+            let job = try f.stage([("video.mov", 40_000_000)])
+            let box = Box<FileSend>()
+            let cuts = Counter()
+            let send = try f.makeSend(job) { options in
+                options.stall = .seconds(1)
+                options.onStep = { step in
+                    guard step == .cut else { return }
+                    cuts.add()
+                    // The stall's StopTransfer has returned; it settles as soon as this returns.
+                    box.current?.stop()
+                }
+            }
+            box.set(send)
+            let result = await send.run()
+            latch.open()
+            #expect(cuts.value == 1)
+            #expect(result.outcome == .reached(allWritten: false, stopped: true))
+            #expect(result.reason == .stopped)
             let ready = try f.outbox.readJob(job.id, in: .ready)
             #expect(ready.lastKnownState == .stopped)
             #expect(ready.reachedTransfer)
@@ -366,20 +461,29 @@ extension SheetSendSuites {
         }
 
         /// Without an expiring activity, leaving or resigning active settles at once; with one,
-        /// leaving hands off gently and resigning active does nothing. A share of files never
-        /// starts while the host is in the background.
+        /// leaving hands off gently and resigning active does nothing. A share of files starts
+        /// only while the host is active: not after a resign-active, and not on the way back from
+        /// the background until the host is active again.
         @Test func theHostsEvents() {
             var host = HostWatch()
             #expect(host.mayStartFileSend)
             #expect(host.record(.willResignActive, activityHeld: true) == .none)
-            #expect(host.record(.willResignActive, activityHeld: false) == .handOffNow(.resignedActive))
+            #expect(!host.mayStartFileSend)
+            // A resign-active and back (Control Center opened and closed).
+            #expect(host.record(.didBecomeActive, activityHeld: true) == .none)
             #expect(host.mayStartFileSend)
+            #expect(host.record(.willResignActive, activityHeld: false) == .handOffNow(.resignedActive))
+            #expect(!host.mayStartFileSend)
             #expect(host.record(.didEnterBackground, activityHeld: true) == .handOff(.hostLeft))
             #expect(!host.mayStartFileSend)
             #expect(host.record(.didEnterBackground, activityHeld: false) == .handOffNow(.hostLeft))
             #expect(host.record(.willEnterForeground, activityHeld: false) == .none)
+            #expect(!host.mayStartFileSend, "still inactive until DidBecomeActive")
+            #expect(host.record(.didBecomeActive, activityHeld: false) == .none)
             #expect(host.mayStartFileSend)
+            // A DidEnterBackground with no resign-active before it.
             _ = host.record(.didEnterBackground, activityHeld: true)
+            #expect(!host.mayStartFileSend)
             #expect(host.record(.didBecomeActive, activityHeld: true) == .none)
             #expect(host.mayStartFileSend)
         }

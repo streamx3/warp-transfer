@@ -296,6 +296,60 @@ final class TestWriter: Sendable {
         #expect(await outcome == .new)
     }
 
+    // MARK: The user's Stop
+
+    /// Once the user has stopped the pull, whatever cuts it keeps it as stopped: a late tick (the
+    /// sheet was frozen during the stop), an expiry, the stop's own `new`, a failure or the
+    /// receiver's cancel.
+    @Test func whateverCutsAPullTheUserStoppedKeepsItStopped() {
+        let frozen = pulling()
+        #expect(frozen.markUserStopped())
+        clock.advance(by: .seconds(30))
+        #expect(frozen.tick() == .reached(allWritten: false, stopped: true))
+        #expect(frozen.stage == .settled(.reached(allWritten: false, stopped: true)))
+
+        let expired = pulling()
+        expired.markAllWritten()
+        #expect(expired.markUserStopped())
+        #expect(expired.expire() == .reached(allWritten: true, stopped: true))
+
+        let cut = pulling()
+        #expect(cut.markUserStopped())
+        #expect(cut.settle(.new) == .reached(allWritten: false, stopped: true))
+
+        let declined = pulling()
+        #expect(declined.markUserStopped())
+        #expect(declined.settle(.declined) == .reached(allWritten: false, stopped: true))
+    }
+
+    /// An ending the pull reached before the Stop could cut it stands: delivered, or finished
+    /// without the receiver's confirmation.
+    @Test func aPullThatEndedFirstIsKeptAsItEnded() {
+        let sent = pulling()
+        #expect(sent.markUserStopped())
+        #expect(sent.settle(.sent) == .sent)
+
+        let unconfirmed = pulling()
+        #expect(unconfirmed.markUserStopped())
+        let ended = FileSendGate.Outcome.reached(allWritten: true, stopped: false)
+        #expect(unconfirmed.settle(ended) == ended)
+    }
+
+    /// A Stop is recorded only while pulling: before the pull the offer is withdrawn instead, and
+    /// once the share is settled the first outcome stands.
+    @Test func aStopIsRecordedOnlyWhilePulling() {
+        let offered = offered()
+        #expect(!offered.markUserStopped())
+        #expect(offered.startPull())
+        #expect(offered.expire() == .reached(allWritten: false, stopped: false))
+
+        let settled = pulling()
+        clock.advance(by: .seconds(30))
+        #expect(settled.tick() == .reached(allWritten: false, stopped: false))
+        #expect(!settled.markUserStopped())
+        #expect(settled.expire() == .reached(allWritten: false, stopped: false))
+    }
+
     // MARK: The race
 
     /// The receiver's Accept against Continue: exactly one wins, every time. Two threads of their

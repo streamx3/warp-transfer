@@ -10,7 +10,7 @@ import Synchronization
 /// It records `reachedTransfer` in job.json before it says yes, so a job that may have been
 /// pulled is never offered again without a tap, and once the gate is settled or withdrawn no pull
 /// can start. Pulling never goes back: an outcome that would forget a pull is turned into
-/// `reached`.
+/// `reached`, stopped if the user has stopped the pull (`markUserStopped`).
 ///
 /// Writes into sheet/<job> happen here, under the lock, only until the gate settles; the sheet's
 /// settlement writes come after. So the last write before the hand-off is always the
@@ -43,6 +43,8 @@ public final class FileSendGate: Sendable {
         /// The job as last written into sheet/ by the gate.
         var job: OutboxJob?
         var allWritten = false
+        /// The user stopped the pull (`markUserStopped`).
+        var userStopped = false
         /// The monotonic time of the last tick (or of the start of connecting).
         var lastTick: ContinuousClock.Instant
         var waiters: [CheckedContinuation<Outcome, Never>] = []
@@ -157,6 +159,21 @@ public final class FileSendGate: Sendable {
         state.withLock { $0.allWritten = true }
     }
 
+    /// The user stopped the pull (Stop, or Cancel once pulling). From now on whatever cuts the
+    /// pull keeps it as stopped: `new` or `declined` (a stop, a failure, the receiver's own stop
+    /// or cancel), an expiry, or a tick that finds the sheet was frozen. An ending the pull
+    /// reached first stands as given: `sent`, or a `reached` the sender passes for a pull that
+    /// finished unconfirmed. True if recorded; false before the pull (withdraw the offer instead)
+    /// and once settled (the first outcome stands), when there is nothing to stop.
+    @discardableResult
+    public func markUserStopped() -> Bool {
+        state.withLock { state in
+            guard case .pulling = state.stage else { return false }
+            state.userStopped = true
+            return true
+        }
+    }
+
     /// Every `DirectFileLimits.leaseRenew` (2 s). Returns the outcome if this tick found a gap
     /// longer than `frozenAfter` since the last one (the sheet was frozen) and so expired the
     /// gate; the caller then settles as on an expiry. Nil otherwise. Renew the lease only after
@@ -212,7 +229,8 @@ public final class FileSendGate: Sendable {
 
     /// Out of time: the activity expired, or the sheet was frozen. Settles the share for the
     /// stage reached, unless it already is, and returns the outcome that stands: `new` before
-    /// the pull, `reached` once pulling. No pull starts afterwards.
+    /// the pull, `reached` once pulling (stopped if the user has stopped it). No pull starts
+    /// afterwards.
     @discardableResult
     public func expire() -> Outcome {
         settle { state in Self.expiry(of: state) }
@@ -221,7 +239,8 @@ public final class FileSendGate: Sendable {
     /// The send's own outcome. Ignored once the share is settled; returns the outcome that stands.
     ///
     /// Never forgets a pull, and never drops a share that was not offered: while pulling, `new`
-    /// and `declined` become `reached`, and `discarded` (Cancel) becomes a stopped `reached`;
+    /// and `declined` become `reached` (stopped if the user has stopped the pull), and
+    /// `discarded` (Cancel) becomes a stopped `reached`;
     /// before any pull, `sent` becomes `reached(allWritten: true)` (tap only, never lost or sent
     /// twice by itself); `declined` before an offer becomes `new`.
     @discardableResult
@@ -259,7 +278,7 @@ public final class FileSendGate: Sendable {
         let standing: Outcome
         switch (state.stage, outcome) {
         case (.pulling, .new), (.pulling, .declined):
-            standing = .reached(allWritten: state.allWritten, stopped: false)
+            standing = .reached(allWritten: state.allWritten, stopped: state.userStopped)
         case (.pulling, .discarded):
             standing = .reached(allWritten: state.allWritten, stopped: true)
         case (.preparing, .sent), (.connecting, .sent), (.offered, .sent):
@@ -275,7 +294,7 @@ public final class FileSendGate: Sendable {
     }
 
     private static func expiry(of state: State) -> Outcome {
-        if case .pulling = state.stage { return .reached(allWritten: state.allWritten, stopped: false) }
+        if case .pulling = state.stage { return .reached(allWritten: state.allWritten, stopped: state.userStopped) }
         return .new
     }
 }

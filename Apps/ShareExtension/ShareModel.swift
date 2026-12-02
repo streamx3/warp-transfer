@@ -161,8 +161,8 @@ final class ShareModel {
     @ObservationIgnored private var fileSend: FileSend?
     /// The notification for the send of files, posted once by whichever path gets there first.
     @ObservationIgnored private var fileNotice: FileNotice?
-    /// The host app, as its events tell: a share of files never starts from the sheet while it is in
-    /// the background, and a running one hands off when it leaves.
+    /// The host app, as its events tell: a share of files starts from the sheet only while it is
+    /// active, and a running one hands off when it leaves.
     @ObservationIgnored private var host = HostWatch()
     /// Stop was tapped: the pull is being cut (at most `DirectFileLimits.cancelRPC`).
     private(set) var stoppingFiles = false
@@ -421,12 +421,7 @@ final class ShareModel {
                 await commit()
             case .directFiles(let fileRoute):
                 guard let identity, let peer = chosenPeer else { return await commit() }
-                guard host.mayStartFileSend else {
-                    // Send was tapped while staging ran, and the host left before it ended: no
-                    // later host event would hand the share off, so it goes to the app.
-                    Diagnostics.log.notice("route files: outbox (the host is in the background)")
-                    return await commit()
-                }
+                // Only while the host is active: `sendFiles` checks.
                 await sendFiles(fileRoute, as: identity, to: peer)
             }
             return
@@ -543,6 +538,15 @@ final class ShareModel {
     /// expiring activity, whose expiry settles the share synchronously (`settleExpiredFiles`).
     private func sendFiles(_ route: FileRoute, as identity: AppIdentity, to peer: PeerEntry) async {
         guard let root else { return }
+        // Checked here, with no suspension point between this and the send being set and shown
+        // below: every host event from then on finds the send and acts on it (`hostEvent`).
+        guard host.mayStartFileSend else {
+            // Send was tapped while staging ran, and the host resigned active or left before it
+            // ended: no later host event would hand the share off, and if the send's own activity
+            // were refused, nothing would hold the time (failure row 17). So it goes to the app.
+            Diagnostics.log.notice("route files: outbox (the host is not active)")
+            return await commit()
+        }
         // From here the send settles the staged job; the staging activity must not mark it.
         guard stagingOwner.claim() else { return fail(Self.interruptedMessage) }
         let target = OutboxJob.Target(peer: peer.id, title: peer.title, address: peer.address)

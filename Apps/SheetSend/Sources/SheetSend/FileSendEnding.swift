@@ -41,8 +41,11 @@ public enum FileSendEnding {
     }
 
     /// Which notification the sheet posts for `result`; nil for none: delivered, declined or
-    /// dropped, a share the app took over (it announces it), or one that went nowhere and takes
-    /// the sheet's usual hand-off (`Screen.asCommitted`), which decides for itself.
+    /// dropped, a share the app took over (it announces it), or one that could not be handed to
+    /// the app at all. A share that went nowhere (`Screen.asCommitted`) gets `.ready`, as a share
+    /// committed at Send does: the expiry handler and a hand-off that cannot wait post it at
+    /// once, and the last screen leaves it to the sheet's usual hand-off, which posts it only if
+    /// the app is not there to act.
     public static func notice(for result: FileSend.Result) -> Notice? {
         switch result.placement {
         case .handedOff, .committed: break

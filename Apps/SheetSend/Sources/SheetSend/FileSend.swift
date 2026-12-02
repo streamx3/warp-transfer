@@ -226,6 +226,9 @@ public final class FileSend: Sendable {
         case probing, leased, held, bound, online, offering, offered, pulling
         /// A stop of the pull begins (`stopPull`), before its StopTransfer.
         case stopping
+        /// That stop's StopTransfer has returned (or there was none to make); it settles next,
+        /// as stopped if the user has asked by then.
+        case cut
         /// The gate has its outcome; before the offer is withdrawn and the share settled, while
         /// the session still answers.
         case settling
@@ -260,9 +263,6 @@ public final class FileSend: Sendable {
         var announcedWaiting = false
         var sawPull = false
         var stopping = false
-        /// The user asked to stop the pull (Stop, or Cancel once pulling), perhaps while another
-        /// stop was already under way: the share is then kept as stopped.
-        var userStopped = false
         var progress: Progress
         var status: ServiceStatus?
         var peerState: PeerState?
@@ -367,18 +367,31 @@ public final class FileSend: Sendable {
 
     /// Stop: the pull is cut and the share kept for a tap ("Stopped"). Before the pull it is kept
     /// for the app to send, as on a hand-off.
+    ///
+    /// During the pull the user's word is recorded in the gate before this returns
+    /// (`FileSendGate.markUserStopped`), so whatever settles the share next keeps it as stopped:
+    /// this stop, an automatic one already under way (a stall, a hand-off), a failure, or a
+    /// settlement that cannot wait (`handOffNow`, `expire()`, a late tick, a lost lease). A pull
+    /// that finished first is kept as it ended. A Stop that comes once the share is settled
+    /// changes nothing, by design: the first outcome stands, as everywhere else (a pull that
+    /// finished stays sent, one already kept as cut stays so).
     public func stop() {
         switch gate.stage {
         case .settled:
             return
         case .pulling:
-            Task.detached { await self.stopPull(byUser: true, reason: .stopped) }
+            stopPullForUser()
         case .preparing, .connecting, .offered:
             noteReason(.stopped)
-            if gate.withdraw(.handOff) == nil {
-                Task.detached { await self.stopPull(byUser: true, reason: .stopped) }
-            }
+            if gate.withdraw(.handOff) == nil { stopPullForUser() }
         }
+    }
+
+    /// The user's Stop once pulling: recorded in the gate at once, then the pull is cut off this
+    /// thread. Nothing to cut if the share has settled meanwhile.
+    private func stopPullForUser() {
+        guard gate.markUserStopped() else { return }
+        Task.detached { await self.stopPull(byUser: true, reason: .stopped) }
     }
 
     /// The app should send the share instead. Before the pull it is withdrawn and handed to the
@@ -406,11 +419,12 @@ public final class FileSend: Sendable {
     /// A hand-off that cannot wait (failure row 17): the host left, or resigned active, while no
     /// expiring activity holds the time, so the sheet may be suspended as soon as this returns.
     /// Synchronously, as on an expiry: the gate settles for the stage reached (before the pull:
-    /// new, which the app sends by itself; pulling: reached, kept for a tap), the share is settled
-    /// where it is, the session is cut at the socket and the lease released. No offer, pull or
-    /// port is left to a frozen sheet. Nothing waits for a CancelTransferOpRequest, so the
-    /// receiver's row ends "Connection lost" rather than "cancelled". Returns how the share ended,
-    /// also if it had ended already. Blocks for file I/O and at most 500 ms of `abortNow`.
+    /// new, which the app sends by itself; pulling: reached, kept for a tap, as stopped if the
+    /// user has asked), the share is settled where it is, the session is cut at the socket and
+    /// the lease released. No offer, pull or port is left to a frozen sheet. Nothing waits for a
+    /// CancelTransferOpRequest, so the receiver's row ends "Connection lost" rather than
+    /// "cancelled". Returns how the share ended, also if it had ended already. Blocks for file
+    /// I/O and at most 500 ms of `abortNow`.
     @discardableResult
     public func handOffNow(_ reason: HandOff) -> Result {
         note("hand-off now: \(reason.rawValue) at \(gate.stage)")
@@ -419,10 +433,10 @@ public final class FileSend: Sendable {
     }
 
     /// Flow step 11, from the expiring activity's handler, synchronously: the gate settles for
-    /// the stage reached (before the pull: new; pulling: reached) and no pull can start, the
-    /// share is settled, the session is cut at the socket, and the lease released. Returns how
-    /// the share ended, also if it had ended already. Blocks for file I/O and at most 500 ms of
-    /// `abortNow`.
+    /// the stage reached (before the pull: new; pulling: reached, stopped if the user has asked)
+    /// and no pull can start, the share is settled, the session is cut at the socket, and the
+    /// lease released. Returns how the share ended, also if it had ended already. Blocks for file
+    /// I/O and at most 500 ms of `abortNow`.
     @discardableResult
     public func expire() -> Result {
         note("expire at \(gate.stage)")
@@ -726,6 +740,8 @@ public final class FileSend: Sendable {
             case (.sent, _): return .delivered
             case (.declined, _): return .declined
             case (.discarded, _): return .cancelled
+            // The user's Stop, kept over a stall, hand-off, failure or late tick noted first.
+            case (.reached(_, stopped: true), _): return .stopped
             default: return reason
             }
         }
@@ -1009,9 +1025,10 @@ public final class FileSend: Sendable {
     /// Cuts the pull (StopTransfer, at most `cancelRPC`), then settles: reached, stopped if the
     /// user asked. A pull that ended first is settled as it ended.
     private func stopPull(byUser: Bool, reason: Reason) async {
+        // A user's stop that comes while another stop runs is not lost: the gate keeps it as
+        // stopped. (`stopPullForUser` has recorded it already; this only backs that up.)
+        if byUser { gate.markUserStopped() }
         let (go, id) = control.withLock { c -> (Bool, TransferID?) in
-            // A user's stop that comes while another stop runs is not lost: it is kept as stopped.
-            if byUser { c.userStopped = true }
             guard !c.stopping else { return (false, nil) }
             c.stopping = true
             return (true, c.transferID)
@@ -1033,8 +1050,9 @@ public final class FileSend: Sendable {
                 if state == .finished { observe(snapshot) }
             }
         }
-        let stopped = control.withLock { $0.userStopped }
-        gate.settle(stopped ? .discarded : .new)
+        await step(.cut)
+        // Reached; stopped if the user has asked by now, which the gate decides under its lock.
+        gate.settle(.new)
     }
 
     // MARK: Details
@@ -1137,4 +1155,7 @@ public final class FileSend: Sendable {
 
     /// Tests: the sheet's session, to fake a network change on it.
     var sessionForTest: WarpSession? { currentSession() }
+
+    /// Tests: the share is settled and torn down (or the sheet was killed).
+    var isFinishedForTest: Bool { finishedResult() != nil }
 }

@@ -9,8 +9,12 @@ import Testing
 @testable import WarpCore
 
 /// Every suite of this package, one at a time: the loopback sessions are timing-sensitive. A test
-/// that hangs (a send that never settles) fails after a minute rather than holding the run, and
-/// its ports, for good.
+/// still running after a minute fails, and its task is cancelled. Through `Fixture.with` that
+/// expires every send its fixture made, which settles it synchronously, so a `run` the test waits
+/// on returns within `Options.teardown`, and an `until` ends at once; the test then fails on its
+/// expectations instead of holding the run and its ports. It does not reach a hang inside the
+/// settlement itself (`finishNow`), a step hook that never returns, or an await that ignores
+/// cancellation (`Latch.wait`, until its safety net).
 @Suite(.serialized, .timeLimit(.minutes(1))) enum SheetSendSuites {}
 
 /// Port pairs for the sessions of one test run: one sequence from a random even base, so no two
@@ -153,6 +157,8 @@ final class Fixture: Sendable {
     let names: (wanted: String, released: String, outbox: String)
     let sources: URL
     private let payloads = Mutex<[String: Data]>([:])
+    /// Every send `makeSend` made, to expire those still running when the test ends or is cut.
+    private let sends = Mutex<[FileSend]>([])
 
     init(autoAccept: Bool, code: String = "SheetGroup") async throws {
         let base = FileManager.default.temporaryDirectory
@@ -160,11 +166,16 @@ final class Fixture: Sendable {
         root = base.appending(path: "group", directoryHint: .isDirectory)
         receiverDownloads = base.appending(path: "laptop", directoryHint: .isDirectory)
         sources = base.appending(path: "sources", directoryHint: .isDirectory)
-        for folder in [root, receiverDownloads, sources] {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        do {
+            for folder in [root, receiverDownloads, sources] {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            }
+            outbox = try Outbox(root: root)
+            journal = try SentFilesJournal(root: root)
+        } catch {
+            try? FileManager.default.removeItem(at: base)
+            throw error
         }
-        outbox = try Outbox(root: root)
-        journal = try SentFilesJournal(root: root)
         leaseFile = SheetLeaseFile(root: root)
         appID = ConnectID.generate(hostname: "phone")
         port = TestPorts.takePair()
@@ -183,11 +194,30 @@ final class Fixture: Sendable {
         Task { for await _ in receiver.events {} }
         await receiver.start()
         guard case .running = await receiver.statusForSheetTest else {
+            await receiver.stop()
+            try? FileManager.default.removeItem(at: base)
             throw FixtureError.receiverDidNotStart
         }
     }
 
     enum FixtureError: Error { case receiverDidNotStart }
+
+    /// Runs `body` with a fixture of its own, and cleans up after it however it ends. If the test
+    /// is cancelled (the suite's time limit), every send the fixture made is expired at once.
+    static func with(autoAccept: Bool, _ body: (Fixture) async throws -> Void) async throws {
+        let fixture = try await Fixture(autoAccept: autoAccept)
+        do {
+            try await withTaskCancellationHandler {
+                try await body(fixture)
+            } onCancel: {
+                fixture.expireUnfinishedSends()
+            }
+        } catch {
+            await fixture.cleanUp()
+            throw error
+        }
+        await fixture.cleanUp()
+    }
 
     var identity: AppIdentity {
         AppIdentity(connectID: appID.rawValue, hostname: "phone", displayName: "Phone", localNetwork: .allowed,
@@ -226,7 +256,17 @@ final class Fixture: Sendable {
         adjust(&options)
         let request = FileSend.Request(root: root, job: job, identity: identity, route: route ?? self.route,
                                        groupCode: { groupCode })
-        return try FileSend(request: request, options: options)
+        let send = try FileSend(request: request, options: options)
+        sends.withLock { $0.append(send) }
+        return send
+    }
+
+    /// Expires every send made here that has not finished. Synchronous, as the expiry handler: the
+    /// share is settled, the ports freed, and whatever awaits its `run` gets the result.
+    func expireUnfinishedSends() {
+        for send in sends.withLock({ $0 }) where !send.isFinishedForTest {
+            send.expire()
+        }
     }
 
     // MARK: The receiver
@@ -278,36 +318,45 @@ final class Fixture: Sendable {
         return app
     }
 
-    /// The app sends what ReofferPolicy lets it send by itself from ready/ (a drain after the
-    /// takeover), and returns the decisions. Accepts every waiting row on the receiver if
-    /// `acceptAll`, the one the sheet left included.
-    func appDrains(acceptAll: Bool) async throws -> [UUID: ReofferDecision] {
+    /// What the app's drain did: its decision for each job in ready/, and the receiver's rows it
+    /// accepted, each of them waiting for an Accept when it was.
+    struct Drain {
         var decisions: [UUID: ReofferDecision] = [:]
+        var accepted: [TransferID] = []
+    }
+
+    /// The app sends what ReofferPolicy lets it send by itself from ready/ (a drain after the
+    /// takeover). Accepts every waiting row on the receiver if `acceptAll`, the one the sheet left
+    /// included.
+    func appDrains(acceptAll: Bool) async throws -> Drain {
+        var report = Drain()
         let listing = outbox.jobs(in: .ready)
         for job in listing.jobs {
-            decisions[job.id] = ReofferPolicy.decide(job: job, currentBoot: currentBootID(), heldTransfer: .none,
-                                                     now: .now, trigger: .automatic)
+            report.decisions[job.id] = ReofferPolicy.decide(job: job, currentBoot: currentBootID(), heldTransfer: .none,
+                                                            now: .now, trigger: .automatic)
         }
         let toSend = listing.jobs.filter {
-            if case .offer = decisions[$0.id] { true } else { false }
+            if case .offer = report.decisions[$0.id] { true } else { false }
         }
-        guard !toSend.isEmpty else { return decisions }
+        guard !toSend.isEmpty else { return report }
         guard let app = try await startApp() else {
             Issue.record("the app could not bind its ports")
-            return decisions
+            return report
         }
         do {
-            try await drain(toSend, decisions: decisions, with: app, acceptAll: acceptAll)
+            report.accepted = try await drain(toSend, decisions: report.decisions, with: app, acceptAll: acceptAll)
         } catch {
             await app.stop()
             throw error
         }
         await app.stop()
-        return decisions
+        return report
     }
 
+    /// Returns the receiver's rows it accepted.
     private func drain(_ toSend: [OutboxJob], decisions: [UUID: ReofferDecision], with app: WarpSession,
-                       acceptAll: Bool) async throws {
+                       acceptAll: Bool) async throws -> [TransferID] {
+        var accepted: [TransferID] = []
         // As the laptop would once its pings to the sheet's dead session fail.
         await receiver.reconnect(appID)
         try await app.connect(toAddress: "127.0.0.1:\(receiverPort + 1)")
@@ -322,19 +371,27 @@ final class Fixture: Sendable {
             let id = try await app.send(files.map { items.appending(path: $0.name) }, to: receiver.connectID,
                                         options: SendOptions(reuseKey: reuse, compress: job.compress))
             if acceptAll {
-                try await until("the offer listed") { await !waitingRows().isEmpty }
-                for row in await waitingRows() { await receiver.accept(row.id) }
+                // The app's own row, by its key: a row the sheet left may be waiting already.
+                try await until("the offer listed") { await waitingRows().contains { $0.id.key == id.key } }
+                for row in await waitingRows() {
+                    await receiver.accept(row.id)
+                    accepted.append(row.id)
+                }
             }
             try await until("the app's send ended", timeout: 30) {
                 await app.transfers().first { $0.id == id }?.state.isActive == false
             }
         }
+        return accepted
     }
 
     /// Warpinator for Android's gRPC: a receiver no rule confirms (`deliveryConfirmed` false).
     static let grpcJava = "grpc-java-okhttp/1.57.2"
 
+    /// A send still running (a test that failed or was cut short) is expired first, so that none
+    /// outlives its test holding ports or keeping a `run` waiting.
     func cleanUp() async {
+        expireUnfinishedSends()
         await receiver.stop()
         try? FileManager.default.removeItem(at: root.deletingLastPathComponent())
     }
