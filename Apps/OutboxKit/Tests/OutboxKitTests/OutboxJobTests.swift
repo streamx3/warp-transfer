@@ -27,6 +27,20 @@ import Testing
         #expect(back.reachedTransfer == false && back.lastKnownState == .new && back.autoAttempts == 0)
     }
 
+    /// Decision 10 keeps "withdrawn" as a job that was offered and names no key: job.json must
+    /// say so as null, and read back exactly, or a new process would find a key to reuse.
+    @Test func aWithdrawnJobRoundTrips() throws {
+        let offered = OutboxJob(createdAt: t0, target: .init(peer: "thinkbook-1A2B3C", title: "thinkbook"),
+                                payload: .files([.init(name: "IMG_0001.HEIC", bytes: 3_145_728)]), compress: false,
+                                offer: .init(key: 1_234_567_890_123, boot: "6F1A0C2E-0000-4000-8000-000000000001"),
+                                lastKnownState: .waiting, autoAttempts: 2)
+        let withdrawn = ReofferPolicy.afterWithdrawal(of: offered, pullStarted: false)
+        #expect(withdrawn.offer == nil && withdrawn.lastKnownState == .waiting && withdrawn.autoAttempts == 2)
+        let data = try withdrawn.encoded()
+        #expect(String(decoding: data, as: UTF8.self).contains(#""offer":null"#))
+        #expect(try OutboxJob.decoded(from: data) == withdrawn)
+    }
+
     @Test func largestKeyRoundTrips() throws {
         let job = OutboxJob(createdAt: t0, payload: .text("x"), compress: false, offer: .init(key: .max, boot: "b"))
         #expect(try OutboxJob.decoded(from: job.encoded()).offer?.key == .max)

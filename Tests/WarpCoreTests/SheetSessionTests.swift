@@ -225,6 +225,60 @@ import WarpWire
         await b.stop()
     }
 
+    // MARK: Decision 10
+
+    /// How the offer under the old key ended.
+    enum OldKey: String, CaseIterable, Sendable {
+        /// Withdrawn by a cancel (CancelTransferOpRequest).
+        case cancelled
+        /// Failed by a suspend, in a session that has resumed since.
+        case suspendedAndResumed
+        /// Cancelled, then forgotten.
+        case forgotten
+    }
+
+    /// The iOS app withdraws its offers still waiting for Accept when it leaves the network, and
+    /// offers them again under new keys (vault 18.10, decision 10). It relies on this: a pull of
+    /// the old key, after a cancel, after a suspend and a resume in the same process, or once the
+    /// record is forgotten, is answered "no such pending transfer" before anything is read, and
+    /// leaves the record as it ended. Only a `retry` or a `send` reusing the key would offer it
+    /// again, and the app does neither with a withdrawn key.
+    @Test(arguments: OldKey.allCases)
+    func aWithdrawnOrSuspendedOfferIsNeverPulledUnderItsKey(_ how: OldKey) async throws {
+        let receipt = HeldTrailersTests.Receipt()
+        receipt.gate.open()
+        try await HeldTrailersTests.withOffer { f in
+            defer { receipt.openAll() }
+            let a = f.a
+            switch how {
+            case .cancelled:
+                #expect(await a.cancel(f.id, rpcTimeout: .seconds(2)) == .cancelledBySender)
+            case .suspendedAndResumed:
+                await a.suspend()
+                await a.resume()
+                try await Loopback.until("running again") {
+                    if case .running = await a.status { true } else { false }
+                }
+                #expect(await Self.transfer(a, f.id)?.state == .failed("Stopped"))
+            case .forgotten:
+                #expect(await a.cancel(f.id, rpcTimeout: .seconds(2)) == .cancelledBySender)
+                await a.remove(f.id)
+                #expect(await Self.transfer(a, f.id) == nil)
+            }
+            let ended = await Self.transfer(a, f.id)?.state
+
+            // The receiver accepts the old row now, in B's name.
+            receipt.hangUp.open()
+            await HeldTrailersTests.receive(f, userAgent: HeldTrailersTests.upstream, into: receipt)
+            let outcome = receipt.outcome ?? "none"
+            #expect(outcome.hasPrefix("error") && outcome.contains("no such pending transfer"), "\(outcome)")
+            #expect(receipt.read == 0)
+            let after = await Self.transfer(a, f.id)
+            #expect(after?.state == ended)
+            #expect((after?.bytesTransferred ?? 0) == 0)
+        }
+    }
+
     // MARK: C2, test 3
 
     /// A session that takes nothing refuses offers and notes before anything else, and keeps

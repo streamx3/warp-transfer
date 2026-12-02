@@ -18,7 +18,7 @@ import WarpCore
 /// - in front: any job whose device is online;
 /// - in the grace period: texts only, one short call. A file job gets a "Ready to send"
 ///   notification instead, because suspension would kill its offer before anyone accepts it;
-/// - suspended: nothing.
+/// - suspended, or back in front before the queued suspend has run: nothing.
 ///
 /// A job is claimed by renaming ready/<job> to sending/<job>. It stays in sending/ while this
 /// process holds its transfer, because Retry reads the files from there, and goes back to ready/
@@ -27,6 +27,10 @@ import WarpCore
 /// A share of files the sheet sends itself waits in sheet/ meanwhile (§18.10 step 2). It shows
 /// here read-only, and if the sheet dies, this takes it over into ready/ (`sweepSheet`), where
 /// it goes on as any other share. What the sheet delivered it records in `SentFilesJournal`.
+///
+/// An offer still waiting for Accept when the app leaves the network is withdrawn, and its key
+/// is never offered again (decision 10, `networkSuspended`): the device gets a new row with a
+/// fresh prompt, where a same-key re-offer would revive the old one without telling anyone.
 ///
 /// It also writes peers.json, presence.json and identity.json, which the sheet reads.
 @Observable
@@ -59,6 +63,9 @@ final class OutboxCoordinator {
     /// Jobs whose "Ready to send" notification was tapped. That tap is the user's: the job goes
     /// out as a tap, past the 24 h and attempt limits, once its device is online.
     private var tapped: Set<UUID> = []
+    /// The gate of each job's latest offer: its `mayStart`, which `networkSuspended` shuts. None
+    /// opens from then until the suspend has run (`networkLeft`).
+    @ObservationIgnored private var gates = OfferGates()
 
     @ObservationIgnored private weak var model: AppModel?
     private let store: Outbox?
@@ -100,6 +107,11 @@ final class OutboxCoordinator {
     @ObservationIgnored private var sheetWatch: Task<Void, Never>?
 
     static let interruptedText = "A share was interrupted; share it again."
+    /// Why a share's offer ended when the app left the network (decision 10).
+    static let withdrawnText = "Withdrawn when \(Platform.appName) went to the background."
+    /// How long withdrawing an offer waits for its device to hear of it: as long as the share
+    /// sheet's (287 ms seen live against upstream, vault §18.10).
+    nonisolated static let withdrawRPC = DirectFileLimits.cancelRPC
     private static let log = Logger(subsystem: "com.streamx3.warpcore.ios", category: "outbox")
 
     /// Opens the outbox and sweeps what the last run left. Runs before launch finishes, so
@@ -214,12 +226,74 @@ final class OutboxCoordinator {
     }
 
     /// Written at once: the process may be frozen before any later write.
-    func networkSuspended() {
-        guard store != nil else { return }
+    ///
+    /// Withdraws every share's offer that no pull has reached (decision 10, `withdrawOffers`) and
+    /// returns the transfers whose devices must be told: `AppModel` cancels them before the
+    /// session suspends. Whether that call goes out or not, their keys are cleared already.
+    /// Nothing is offered from now until that suspend has run (`networkLeft`).
+    func networkSuspended() -> [TransferID] {
+        guard store != nil else { return [] }
         stopLease()
         writePresence(.suspended())
+        let withdrawals = withdrawOffers()
         wentOffline(onlinePeers)
         saveDirectoryNow()
+        return withdrawals
+    }
+
+    /// The suspend queued after `networkSuspended` has run. Until then the session was still on
+    /// the network, even with the app back in front, and an offer made meanwhile would have been
+    /// cut off by the suspend without being withdrawn, then offered again under its key after the
+    /// resume. The next offer goes once the session runs again (its status drains).
+    func networkLeft() {
+        guard store != nil else { return }
+        gates.left()
+    }
+
+    /// Shuts each offer's gate, so no pull starts from now on, and records the outcome in job.json
+    /// before the process may be frozen. A pull that started first wins: the job records
+    /// `reachedTransfer` and waits for a tap, as today. Otherwise its key is cleared
+    /// (`ReofferPolicy.afterWithdrawal`), and the next offer goes under a new one.
+    ///
+    /// Returns the records still offered, which the caller cancels so the device's row reads
+    /// "cancelled by sender"; their events settle them in `apply`. A record that has ended
+    /// already (the offer failed, or the connection was lost, in this stay in front) is released
+    /// now: it could never be pulled again, and its job goes back to ready/. An offer still on its
+    /// way is settled by `sendFiles` once the call returns.
+    private func withdrawOffers() -> [TransferID] {
+        var cancels: [TransferID] = []
+        for (id, found) in gates.leave() {
+            let pulled = found == .pulled
+            guard let entry = locate(id) else {
+                gates.forget(id)
+                continue
+            }
+            let settled = ReofferPolicy.afterWithdrawal(of: entry.job, pullStarted: pulled)
+            if settled != entry.job { write(settled, in: entry.folder) }
+            guard !pulled, let tid = transferOf[id], let transfer = model?.transfers[tid] else { continue }
+            if transfer.state.isActive {
+                cancels.append(tid)
+            } else {
+                settleWithdrawn(id, settled, reason: nil)
+            }
+        }
+        return cancels
+    }
+
+    /// A withdrawn offer's record has ended: the job forgets its key and the record, and goes back
+    /// to ready/ for an offer under a new key. Without the record there is no Retry under the
+    /// old key either.
+    private func settleWithdrawn(_ id: UUID, _ job: OutboxJob, reason: String?) {
+        var job = job
+        job.offer = nil
+        job.lastKnownState = .failed
+        if let reason { job.lastError = reason }
+        write(job, in: .sending)
+        if let tid = transferOf[id], let model {
+            unmap(tid)
+            Task { await model.forgetQueuedRecord(tid) }
+        }
+        requeue(id)
     }
 
     private func holdLease() {
@@ -308,10 +382,21 @@ final class OutboxCoordinator {
             finish(id)
             return
         case .cancelledBySender:
+            // The app withdrew it as it left the network, or refused a pull after that: it goes
+            // out again under a new key (decision 10).
+            if gates[id]?.isWithdrawn == true {
+                settleWithdrawn(id, job, reason: Self.withdrawnText)
+                return
+            }
             // The user cancelled it in the app.
             finish(id)
             return
         case .failed(let reason):
+            // Withdrawn, then failed before the cancel reached it (the suspend, a lost connection).
+            if gates[id]?.isWithdrawn == true {
+                settleWithdrawn(id, job, reason: Self.withdrawnText)
+                return
+            }
             job.lastKnownState = .failed
             job.lastError = reason
         case .stoppedBySender:
@@ -330,6 +415,7 @@ final class OutboxCoordinator {
     private func finish(_ id: UUID) {
         if let tid = transferOf[id] { unmap(tid) }
         tapped.remove(id)
+        gates.forget(id)
         do {
             try store?.remove(id, from: .sending)
         } catch {
@@ -401,7 +487,7 @@ final class OutboxCoordinator {
 
     /// Sends the job if its device is online and the re-offer rules allow it.
     private func act(on id: UUID, trigger: ReofferTrigger) async {
-        guard let model, let entry = locate(id), let target = entry.job.target else { return }
+        guard let model, var entry = locate(id), let target = entry.job.target else { return }
         let peer = ConnectID(rawValue: target.peer)
         // A device that is not online leaves the job as it is.
         guard onlinePeers.contains(peer), let snapshot = model.peers[peer] else { return }
@@ -414,8 +500,16 @@ final class OutboxCoordinator {
         guard isInFront || (goesAsText && model.backgroundPhase == .grace) else { return }
         // A removed record whose event has not arrived yet: wait for it to requeue the job.
         if let tid = transferOf[id], model.transfers[tid] == nil { return }
+        // Back in front with a suspend still queued (`networkLeft`): what goes out now would be
+        // cut off by it, offer or retry alike. A tap waits for the resume, as a notification's does.
+        guard !gates.isLeaving else {
+            if trigger == .userTap { tapped.insert(id) }
+            return
+        }
         // The device is online and the job may go now: a tap on its notification is used up.
         if trigger == .userTap { tapped.remove(id) }
+        // A withdrawn offer's key is never used again, even if job.json could not be written.
+        if gates[id]?.isWithdrawn == true { entry.job.offer = nil }
         let decision = ReofferPolicy.decide(job: entry.job, currentBoot: boot, heldTransfer: heldTransfer(for: id),
                                             now: .now, trigger: trigger)
         switch decision {
@@ -516,18 +610,47 @@ final class OutboxCoordinator {
         finish(job.id)
     }
 
+    /// `job` is the job as it was before the call. What `networkSuspended` records meanwhile comes
+    /// from the offer's gate, which every write below consults, so none of them undoes it. Only an
+    /// offer the core refused before anything went out takes back the count of a new job as offered.
     private func sendFiles(_ job: OutboxJob, to peer: ConnectID, reuseKey: UInt64?) async {
         guard let store, let model, case .files(let files) = job.payload else { return }
         var job = job
         let items = store.itemsURL(job.id, in: .sending)
         let urls = files.map { items.appending(path: $0.name, directoryHint: .inferFromPath) }
         var key = reuseKey
+        // This offer's gate: the receiver's pull starts only through it (decision 10). None while
+        // the app is leaving the network, which may have begun since `act` looked (`offer` may
+        // wait to forget an old record first): a gate opened then would miss `networkSuspended`,
+        // or the offer would go out before the queued suspend. Nothing went out; the job goes
+        // back as is. Opened in the same main-actor turn as the check of the phase, so a suspend
+        // from now on withdraws it.
+        guard model.backgroundPhase != .suspended, let opened = gates.open(job.id) else {
+            requeue(job.id)
+            return
+        }
+        let gate = opened.gate
         while true {
             do {
                 let tid = try await model.sendQueued(urls, to: peer,
-                                                     options: SendOptions(reuseKey: key, compress: job.compress))
+                                                     options: SendOptions(reuseKey: key, compress: job.compress),
+                                                     mayStart: { gate.startPull() })
+                if gate.isWithdrawn {
+                    // The app left the network while the offer was on its way: no pull can start,
+                    // so it is withdrawn and goes out again under a new key.
+                    job = ReofferPolicy.afterWithdrawal(of: job, pullStarted: false)
+                    job.lastKnownState = .failed
+                    job.lastError = Self.withdrawnText
+                    write(job, in: .sending)
+                    await model.withdrawQueued([tid])
+                    await model.forgetQueuedRecord(tid)
+                    requeue(job.id)
+                    return
+                }
                 map(tid, to: job.id)
                 setOffer(tid.key, on: &job)
+                // Its events before `map` were dropped, and `setOffer` cleared the flag for the new key.
+                if gate.wasPulled { job.reachedTransfer = true }
                 job.lastKnownState = .waiting
                 job.lastError = nil
                 write(job, in: .sending)
@@ -536,20 +659,34 @@ final class OutboxCoordinator {
                 return
             } catch {
                 let warp = error.underlying as? WarpError
-                if key != nil, warp == .keyNotReusable {
+                if key != nil, warp == .keyNotReusable, !gate.isWithdrawn {
                     // Held under that key already, or not handed out in this boot: use a new one.
                     key = nil
                     job.offer = nil
                     continue
                 }
                 if error.key == nil, warp?.isPreflight == true {
-                    requeue(job.id)   // nothing went out
+                    // Nothing went out, so a suspend finds nothing of this offer to withdraw.
+                    gates.refused(opened)
+                    // One came during the call and counted a new job as offered: it was not.
+                    if gate.isWithdrawn, job.lastKnownState == .new, var current = locate(job.id),
+                       current.job.lastKnownState == .waiting, current.job.offer == nil {
+                        current.job.lastKnownState = .new
+                        write(current.job, in: current.folder)
+                    }
+                    requeue(job.id)
                     return
                 }
-                // The offer may have reached the device under this key: the next one reuses it.
-                if let left = error.key { setOffer(left, on: &job) }
+                if gate.isWithdrawn {
+                    // Withdrawn meanwhile: whatever reached the device, its key is never reused.
+                    job.offer = nil
+                } else if let left = error.key {
+                    // The offer may have reached the device under this key: the next one reuses it.
+                    setOffer(left, on: &job)
+                }
+                if gate.wasPulled { job.reachedTransfer = true }
                 job.lastKnownState = .failed
-                job.lastError = error.underlying.localizedDescription
+                job.lastError = gate.isWithdrawn ? Self.withdrawnText : error.underlying.localizedDescription
                 write(job, in: .sending)
                 requeue(job.id)
                 return
@@ -569,7 +706,7 @@ final class OutboxCoordinator {
     /// Offers the ended transfer again under its key.
     private func retry(_ job: OutboxJob, as tid: TransferID, decision: ReofferDecision,
                        trigger: ReofferTrigger) async {
-        guard let store, let model else { return }
+        guard store != nil, let model else { return }
         let id = job.id
         let attempts = ReofferPolicy.autoAttempts(afterActingOn: decision, for: job, trigger: trigger)
         busy.insert(id)
@@ -577,21 +714,22 @@ final class OutboxCoordinator {
             busy.remove(id)
             reload()
         }
-        // Events during the call update job.json, so it is read again afterwards.
+        // Events during the call update job.json, so it is read again afterwards, wherever it is
+        // now: a withdrawal (decision 10) may have sent it back to ready/ meanwhile.
         do {
             try await model.retryQueued(tid)
         } catch let error as WarpError where error.isPreflight {
             return
         } catch {
-            guard var current = try? store.readJob(id, in: .sending) else { return }
-            current.autoAttempts = attempts
-            current.lastError = error.localizedDescription
-            write(current, in: .sending)
+            guard var current = locate(id) else { return }
+            current.job.autoAttempts = attempts
+            current.job.lastError = error.localizedDescription
+            write(current.job, in: current.folder)
             return
         }
-        guard var current = try? store.readJob(id, in: .sending) else { return }
-        current.autoAttempts = attempts
-        write(current, in: .sending)
+        guard var current = locate(id) else { return }
+        current.job.autoAttempts = attempts
+        write(current.job, in: current.folder)
     }
 
     /// A text the device cannot take as a message goes as "Shared text.txt", which needs an
@@ -672,6 +810,7 @@ final class OutboxCoordinator {
             guard let moved = locate(id) else { return false }
             entry = moved
         }
+        gates.forget(id)
         var job = entry.job
         job.target = OutboxJob.Target(peer: peer.id.rawValue, title: peer.title, address: peer.address)
         // What the old key or device saw says nothing about this one.
@@ -703,6 +842,7 @@ final class OutboxCoordinator {
         }
         model.notifier.withdrawOutboxReady(id)
         tapped.remove(id)
+        gates.forget(id)
         reload()
     }
 
@@ -1005,6 +1145,7 @@ final class OutboxCoordinator {
                 }
                 model?.notifier.withdrawOutboxReady(id)
                 tapped.remove(id)
+                gates.forget(id)
                 removedJob = true
             case .removeRecord:
                 break

@@ -72,6 +72,12 @@ import Testing
         Case(state: .waiting, offer: .none, expected: .offer(reuseKey: nil)),
         Case(state: .failed, offer: .sameBoot, expected: .offer(reuseKey: key)),
         Case(state: .failed, offer: .otherBoot, held: .ended, expected: .retryExisting),
+        // Withdrawn when the app left the network (decision 10): no key, so the ended record is
+        // replaced under a new one, never retried under its own.
+        Case(state: .waiting, offer: .none, held: .ended, expected: .offer(reuseKey: nil)),
+        Case(state: .failed, offer: .none, held: .ended, expected: .offer(reuseKey: nil)),
+        Case(state: .waiting, offer: .none, held: .ended, trigger: .userTap, expected: .offer(reuseKey: nil)),
+        Case(state: .failed, offer: .none, held: .ended, trigger: .userTap, expected: .offer(reuseKey: nil)),
         Case(state: .new, expected: .offer(reuseKey: nil)),
         Case(state: .new, trigger: .userTap, expected: .offer(reuseKey: nil)),
 
@@ -86,6 +92,7 @@ import Testing
         Case(state: .waiting, offer: .sameBoot, attempts: 2, expected: .offer(reuseKey: key)),
         Case(state: .waiting, offer: .sameBoot, attempts: 3, expected: .waitForTap),
         Case(state: .waiting, offer: .sameBoot, held: .ended, attempts: 3, expected: .waitForTap),
+        Case(state: .waiting, offer: .none, held: .ended, attempts: 3, expected: .waitForTap),
         Case(state: .new, attempts: 7, expected: .waitForTap),
         Case(state: .waiting, offer: .sameBoot, attempts: 3, trigger: .userTap, expected: .offer(reuseKey: key)),
         Case(state: .new, attempts: 7, trigger: .userTap, expected: .offer(reuseKey: nil)),
@@ -152,6 +159,124 @@ import Testing
                                        trigger: .userTap)
         #expect(tap == .offer(reuseKey: Self.key))
         #expect(ReofferPolicy.autoAttempts(afterActingOn: tap, for: job, trigger: .userTap) == job.autoAttempts)
+    }
+
+    // MARK: Withdrawn on leaving the network (decision 10)
+
+    static func decideBoth(_ job: OutboxJob, held: HeldTransfer = .none) -> (automatic: ReofferDecision, tap: ReofferDecision) {
+        (ReofferPolicy.decide(job: job, currentBoot: Self.boot, heldTransfer: held, now: t0 + 60, trigger: .automatic),
+         ReofferPolicy.decide(job: job, currentBoot: Self.boot, heldTransfer: held, now: t0 + 60, trigger: .userTap))
+    }
+
+    static func offered(_ state: OutboxJob.State, attempts: Int = 1, reached: Bool = false,
+                        text: Bool = false) -> OutboxJob {
+        OutboxJob(createdAt: t0, payload: text ? .text("x") : .files([.init(name: "a.jpg", bytes: 1)]), compress: false,
+                  offer: .init(key: Self.key, boot: Self.boot), lastKnownState: state, autoAttempts: attempts,
+                  lastError: "Stopped", reachedTransfer: reached)
+    }
+
+    /// An offer waiting for Accept when the app left: its key goes, nothing else changes, and the
+    /// next offer, retry or not, goes under a new key and counts as a re-offer.
+    @Test func aWithdrawnOfferLosesItsKey() {
+        let job = Self.offered(.waiting)
+        let settled = ReofferPolicy.afterWithdrawal(of: job, pullStarted: false)
+        #expect(settled.offer == nil)
+        var expected = job
+        expected.offer = nil
+        #expect(settled == expected)
+        for held in [HeldTransfer.none, .ended] {
+            let (automatic, tap) = Self.decideBoth(settled, held: held)
+            #expect(automatic == .offer(reuseKey: nil), "held: \(held)")
+            #expect(tap == .offer(reuseKey: nil), "held: \(held)")
+        }
+        #expect(ReofferPolicy.autoAttempts(afterActingOn: .offer(reuseKey: nil), for: settled, trigger: .automatic)
+                == job.autoAttempts + 1)
+        // Failed (the suspend stopped it) is the same.
+        #expect(ReofferPolicy.afterWithdrawal(of: Self.offered(.failed), pullStarted: false).offer == nil)
+    }
+
+    /// A first offer withdrawn while still on its way, before job.json said waiting: it counts as
+    /// offered, so the re-offers that follow stay within the limit.
+    @Test func aWithdrawnFirstOfferCounts() {
+        let job = Self.offered(.new, attempts: 0)
+        let settled = ReofferPolicy.afterWithdrawal(of: job, pullStarted: false)
+        #expect(settled.lastKnownState == .waiting)
+        #expect(settled.offer == nil)
+        #expect(settled.autoAttempts == 0)
+        #expect(ReofferPolicy.autoAttempts(afterActingOn: .offer(reuseKey: nil), for: settled, trigger: .automatic) == 1)
+    }
+
+    /// The receiver started pulling before the withdrawal: the job may arrive, so it waits for a
+    /// tap, and a tap sends it under a new key.
+    @Test(arguments: [OutboxJob.State.waiting, .new, .failed, .transferring])
+    func aPullThatStartedFirstWaitsForATap(_ state: OutboxJob.State) {
+        let job = Self.offered(state)
+        let settled = ReofferPolicy.afterWithdrawal(of: job, pullStarted: true)
+        #expect(settled.reachedTransfer)
+        #expect(settled.offer == job.offer)
+        #expect(settled.lastKnownState == job.lastKnownState)
+        for held in [HeldTransfer.none, .ended] {
+            let (automatic, tap) = Self.decideBoth(settled, held: held)
+            #expect(automatic == .waitForTap, "held: \(held)")
+            #expect(tap == .offer(reuseKey: nil), "held: \(held)")
+        }
+    }
+
+    /// Finished and declined jobs are left as they are, pulled or not.
+    @Test(arguments: [OutboxJob.State.finished, .declined], [false, true])
+    func anEndedJobIsUnchanged(_ state: OutboxJob.State, pulled: Bool) {
+        let job = Self.offered(state)
+        #expect(ReofferPolicy.afterWithdrawal(of: job, pullStarted: pulled) == job)
+    }
+
+    /// A job that may have arrived already keeps everything, its key included: it waits for a tap,
+    /// which uses a new key, and the withdrawal must not turn that wait into an automatic offer.
+    @Test func aJobThatMayHaveArrivedIsUnchanged() {
+        let jobs = [Self.offered(.stopped), Self.offered(.transferring), Self.offered(.failed, reached: true),
+                    Self.offered(.waiting, reached: true), Self.offered(.failed, text: true)]
+        for job in jobs {
+            let settled = ReofferPolicy.afterWithdrawal(of: job, pullStarted: false)
+            #expect(settled == job, "\(job.lastKnownState) reached: \(job.reachedTransfer)")
+            #expect(Self.decideBoth(settled).automatic == .waitForTap)
+        }
+    }
+
+    /// 18.10 with decision 10: the user leaves before Accept every time. The job still goes out
+    /// once plus three times by itself, and never under a key it was offered under before.
+    @Test func aWithdrawnJobGoesOutOncePlusThreeReoffersUnderNewKeys() {
+        var job = OutboxJob(createdAt: t0, payload: .files([.init(name: "a.jpg", bytes: 1)]), compress: false)
+        var sent = 0
+        var used: Set<UInt64> = []
+        for round in 0..<10 {
+            // A record kept in this process (same process) or not (a new one, same boot).
+            let held: HeldTransfer = round.isMultiple(of: 2) ? .none : .ended
+            let decision = ReofferPolicy.decide(job: job, currentBoot: Self.boot, heldTransfer: held, now: t0 + 60,
+                                                trigger: .automatic)
+            guard case .offer(let reuse) = decision else {
+                #expect(decision == .waitForTap)
+                break
+            }
+            #expect(reuse == nil, "round \(round)")
+            sent += 1
+            job.autoAttempts = ReofferPolicy.autoAttempts(afterActingOn: decision, for: job, trigger: .automatic)
+            // Offered under a new key, as `sendFiles` records it.
+            let key = Self.key + UInt64(round)
+            #expect(used.insert(key).inserted)
+            job.offer = .init(key: key, boot: Self.boot)
+            job.lastKnownState = .waiting
+            // The user left before Accept: withdrawn, and the suspend ended the record.
+            job = ReofferPolicy.afterWithdrawal(of: job, pullStarted: false)
+            job.lastKnownState = .failed
+        }
+        #expect(sent == 1 + ReofferPolicy.maxAutomaticAttempts)
+        #expect(job.autoAttempts == ReofferPolicy.maxAutomaticAttempts)
+        // A tap still sends, under a new key, and does not count.
+        for held in [HeldTransfer.none, .ended] {
+            let tap = ReofferPolicy.decide(job: job, currentBoot: Self.boot, heldTransfer: held, now: t0 + 60,
+                                           trigger: .userTap)
+            #expect(tap == .offer(reuseKey: nil))
+            #expect(ReofferPolicy.autoAttempts(afterActingOn: tap, for: job, trigger: .userTap) == job.autoAttempts)
+        }
     }
 
     @Test func onlyAutomaticReoffersCount() {

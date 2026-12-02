@@ -425,7 +425,9 @@ final class AppModel {
         backgroundPhase = .suspended
         appendLog("\(reason): leaving the network")
         #if os(iOS)
-        outbox?.networkSuspended()
+        // Shares' offers still waiting for Accept: their gates are shut and their keys cleared
+        // now, synchronously; the devices are told below (decision 10).
+        let withdrawals = outbox?.networkSuspended() ?? []
         // Off the network on purpose: no retry of a start that failed while a sheet ran.
         endSheetEpisode()
         #endif
@@ -442,10 +444,21 @@ final class AppModel {
                                 + "Ask \(transfer.peerName) to send it again.")
         }
         let session = session
-        enqueue { await session.suspend() }
         #if os(iOS)
+        // While the links are still up, so that each device's row reads "cancelled by sender".
+        // On the expiration path this runs only after the next thaw, when the row has usually died
+        // with the connection ("Connection has been lost"); the keys are cleared either way.
+        if !withdrawals.isEmpty { enqueue { [weak self] in await self?.withdrawQueued(withdrawals) } }
+        enqueue { [weak self] in
+            await session.suspend()
+            // The outbox offers nothing until now, even if the app is in front again: the resume
+            // waits behind this, and an offer made before it would be cut off (decision 10).
+            await self?.outbox?.networkLeft()
+        }
         let task = backgroundTask
         enqueue { [weak self] in await self?.endBackgroundTask(ifStill: task) }
+        #else
+        enqueue { await session.suspend() }
         #endif
     }
 
@@ -929,13 +942,14 @@ final class AppModel {
 
     /// Offers a queued share's items and returns the transfer's id. Like `send`, but the outbox
     /// coordinator needs the id and the error. The grant has no temporary items: the job folder
-    /// belongs to the outbox, and the coordinator deletes it when the job is done.
-    func sendQueued(_ urls: [URL], to peer: ConnectID,
-                    options: SendOptions) async throws(QueuedSendError) -> TransferID {
+    /// belongs to the outbox, and the coordinator deletes it when the job is done. `mayStart` is
+    /// the core's: the coordinator's `OfferGate`, which refuses a pull once the offer is withdrawn.
+    func sendQueued(_ urls: [URL], to peer: ConnectID, options: SendOptions,
+                    mayStart: (@Sendable () -> Bool)? = nil) async throws(QueuedSendError) -> TransferID {
         let grant = OutgoingFiles.Grant.begin(urls)
         let calledAt = Date.now
         do {
-            let id = try await session.send(urls, to: peer, options: options)
+            let id = try await session.send(urls, to: peer, options: options, mayStart: mayStart)
             hold(grant, for: id)
             return id
         } catch {
@@ -983,6 +997,21 @@ final class AppModel {
     /// Offers a queued share's ended transfer again, under its key.
     func retryQueued(_ id: TransferID) async throws {
         try await session.retry(id)
+    }
+
+    /// Withdraws queued shares' offers as the app leaves the network (decision 10), all at once,
+    /// each waiting at most `OutboxCoordinator.withdrawRPC` for its device to hear of it, so the
+    /// step takes about that long however many there are. No pull of these can start (their gates
+    /// said so), so a cancel only withdraws. Not through `cancel(_:)` and its `mayCancel` guard: a
+    /// retry still building its plan is withdrawn as well, and the core then never offers it.
+    func withdrawQueued(_ ids: [TransferID]) async {
+        let session = session
+        let bound = OutboxCoordinator.withdrawRPC
+        await withTaskGroup(of: Void.self) { group in
+            for id in ids {
+                group.addTask { _ = await session.cancel(id, rpcTimeout: bound) }
+            }
+        }
     }
 
     /// A queued share's text: like `sendText`, but the error goes to the caller, which tells a
