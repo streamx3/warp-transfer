@@ -293,9 +293,11 @@ extension WarpSession {
     }
 
     /// The StartTransfer handler for `job` has handed its last piece to gRPC. True when it should
-    /// end the stream normally, which a stop since then rules out. Decided here, on the actor, so
-    /// that a session stop either fails the send first or leaves it to its delivery. The record
-    /// stays `.transferring` until the receiver has everything (`deliveryEnded`).
+    /// end the stream normally, which a stop since then rules out; for a grpc-core receiver only
+    /// once its delivery releases the trailers (`Delivery.trailersReleased`). Decided here, on
+    /// the actor, so that a session stop either fails the send first or leaves it to its
+    /// delivery. The record stays `.transferring` until the receiver has everything
+    /// (`deliveryEnded`).
     func sendWritten(_ job: SendJob, bytes: UInt64) -> Bool {
         guard !job.stop.isSet else {
             sendEnded(job.id, bytes: bytes, error: nil)
@@ -305,16 +307,20 @@ extension WarpSession {
         t.snapshot.bytesTransferred = bytes
         guard t.snapshot.state == .transferring else { emitTransfer(t); return true }
         guard let delivery = job.delivery else {
-            // Not seen in practice: the stream is registered before its handler can run.
-            log("Could not follow the delivery of \(t.snapshot.title); reporting it finished once written")
-            lastDelivery = .now
-            setTransferState(t, .finished)
-            return true
+            // Not seen in practice: the stream is registered before its handler can run. Nothing
+            // would tell when the receiver has it all (upstream's app can be thousands of files
+            // behind its TCP stack), so it is not reported finished on the word of this side;
+            // and the stream ends with an error, so that both sides call it failed.
+            log("Could not follow the delivery of \(t.snapshot.title); failing it")
+            setTransferState(t, .failed("Could not follow the delivery to the other device"))
+            return false
         }
         emitTransfer(t)
-        let id = job.id, stop = job.stop, limit = stallLimit
+        let id = job.id, stop = job.stop, limit = stallLimit, settle = deliverySettle
+        // Before the handler can end the stream: its trailers may have to wait for the receiver.
+        delivery.holdTrailersIfNeeded()
         t.delivery = Task { [weak self] in
-            let outcome = await delivery.wait(stallLimit: limit)
+            let outcome = await delivery.wait(stallLimit: limit, settle: settle)
             // A receiver that stops resets the stream, then says so (StopTransfer, which ends
             // this wait): give that a moment to land before calling it a cut.
             if outcome == .cut { try? await Task.sleep(for: .milliseconds(500)) }
@@ -330,7 +336,6 @@ extension WarpSession {
         guard t.snapshot.state == .transferring, !stop.isSet else { return }
         switch outcome {
         case .delivered:
-            lastDelivery = .now
             setTransferState(t, .finished)
         case .cut:
             setTransferState(t, .failed("The transfer was cut off before the other device had all of it"))

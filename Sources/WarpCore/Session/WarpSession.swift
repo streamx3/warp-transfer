@@ -62,24 +62,26 @@ public actor WarpSession {
     var afterPiece: @Sendable () async throws -> Void = {}
     /// Tests: every send ignores its stream's back-pressure (`Delivery.hideBackPressure`).
     var ignoresBackPressure = false
-    /// How long `stop()` lets sends whose every piece is written finish delivering. Several
-    /// seconds of LAN throughput, enough for what gRPC and the socket typically still hold when
-    /// a sender is not held back by its receiver; within the time iOS leaves the app after its
-    /// background grace; short enough that a stuck receiver cannot hold a stop for long.
+    /// How long `stop()` lets sends whose every piece is written finish delivering before it cuts
+    /// them, and they fail. Finishing can take as long as the receiver's app needs for what it
+    /// holds (`Delivery`; upstream: about 2 ms a file, 37 s for 20,000 small files), which no
+    /// stop can promise: callers stop on lifecycle events that leave seconds (iOS suspends the
+    /// app after its 20 s background grace, of the about 30 s iOS grants; an app quitting; the
+    /// share extension being dismissed). A caller that can wait longer waits for `.finished`
+    /// first, which `hasActiveTransfers()` reports until then.
     var drainTimeout: Duration = .seconds(5)
-    /// How long a delivery may see no progress on its connection before it fails (`Delivery`).
-    /// Twice the keepalive's 15 s, which ends a peer that is gone; this ends one that is stuck.
+    /// How long a delivery may see no progress before it fails (`Delivery`): on its connection,
+    /// or while a grpc-core receiver's app reads, in the window it gives back. Twice the
+    /// keepalive's 15 s, which ends a peer that is gone; this ends one that is stuck.
     var stallLimit: Duration = .seconds(30)
-    /// How long `stop()` stays connected after a send was delivered (`lastDelivery`). Delivered
-    /// means the receiver's TCP stack has every byte, not that its app has read them: upstream's
-    /// gRPC can hold far more than a stream window unread, and our GOAWAY makes it cancel the
-    /// call and delete the file. Two seconds is a heuristic, and measured too short for many tiny
-    /// files (2026-12-02, upstream 2.0.4 on a laptop: 2,000 files of up to 8 KiB finished 0.5 s
-    /// before the GOAWAY; of 5,000 files of up to 1.5 KiB, 1,947 were written when it came and
-    /// the folder was deleted). A settle derived from what was sent replaces it (vault §18.10).
-    var deliverySettle: Duration = .seconds(2)
-    /// When a send was last reported finished (`deliveryEnded`).
-    var lastDelivery: ContinuousClock.Instant?
+    /// How long a send to a grpc-core receiver stays connected after its trailers were
+    /// acknowledged, before it is finished, on top of what may be left of its last messages
+    /// (`Delivery.settle(for:)`): its app had taken every message before them when they were
+    /// released, and its gRPC completes the call once the app has those too; a GOAWAY before
+    /// then would still cancel it. Live against upstream 2.0.4 (2026-12-02) it logged the
+    /// receipt finished within 5 ms of our trailers. Receivers other than gRPC Swift get it too,
+    /// within `Delivery.fallbackFloor` and `Delivery.fallbackCap`.
+    var deliverySettle: Duration = .milliseconds(300)
 
     public init(configuration: WarpConfiguration, store: WarpStateStore = DefaultsStateStore()) {
         var sink: AsyncStream<WarpEvent>.Continuation!
@@ -140,8 +142,9 @@ public actor WarpSession {
     }
 
     /// Stops everything. Active transfers fail, except sends whose every piece is written: those
-    /// get `drainTimeout` to reach their receiver first, and its app `deliverySettle` to read
-    /// what it got.
+    /// get `drainTimeout` to finish (`Delivery`), and fail if they have not by then; one whose
+    /// receiver's app has already taken all but its last messages gets its short settle and a
+    /// second more (`Delivery.afterRelease`). No connection closes before.
     public func stop() async { await inTurn { await $0.stopNow() } }
 
     private func stopNow() async {
@@ -155,7 +158,6 @@ public actor WarpSession {
         // Before the servers' GOAWAY: upstream closes its whole channel when it gets one, which
         // cancels a receive still running on it.
         await drainDeliveries()
-        await settleDeliveries()
         // Again, with no wait before the links go: an offer already on its way when the stop
         // began can have reached a peer meanwhile.
         failActiveTransfers(reason: "Stopped")
@@ -183,12 +185,6 @@ public actor WarpSession {
             cutoff.cancel()
             awaited.formUnion(pending)
         }
-    }
-
-    /// Stays up until `deliverySettle` has passed since the last delivery.
-    private func settleDeliveries() async {
-        guard let last = lastDelivery, ContinuousClock.now < last + deliverySettle else { return }
-        try? await Task.sleep(until: last + deliverySettle, clock: .continuous)
     }
 
     /// Mobile lifecycle: withdraw from the network but keep transfer records.

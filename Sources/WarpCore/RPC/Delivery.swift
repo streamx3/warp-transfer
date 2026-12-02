@@ -5,6 +5,7 @@ import GRPCCore
 import GRPCNIOTransportHTTP2
 import GRPCProtobuf
 import NIOCore
+import NIOHTTP2
 import Synchronization
 import WarpWire
 
@@ -51,7 +52,7 @@ final class ServerConnections: Sendable {
         stream.eventLoop.makeCompletedFuture {
             let delivery = Delivery(stream: stream)
             let pipeline = stream.pipeline.syncOperations
-            try pipeline.addHandler(EndWatch(delivery), position: .first)
+            try pipeline.addHandler(StreamWatch(delivery), position: .first)
             try pipeline.addHandler(RequestWatch(owner: self, delivery: delivery), position: .last)
         }
     }
@@ -92,18 +93,133 @@ final class ServerConnections: Sendable {
     }
 }
 
+/// What a receiver's flow control tells about its app, judged by the user-agent of its
+/// StartTransfer call.
+enum ReceiverKind: Sendable, Equatable {
+    /// gRPC Swift (our apps), or a client that names none: it reads on after the connection
+    /// ends, so a send is finished once its TCP stack has everything.
+    case grpcSwift
+    /// grpc-core 1.48 or later ("grpc-c/26.0.0" on): it gives window back as its app takes
+    /// messages, and only then (chttp2's flow_control.cc, `DesiredAnnounceSize`).
+    case grpcCore
+    /// Anything else: grpc-java, other stacks, and grpc-core before 1.48, whose window comes
+    /// back as fast as it receives once its app takes any message (`IncomingByteStreamUpdate`),
+    /// so its credits say nothing about its app (`creditsFollowApp` false).
+    case other(creditsFollowApp: Bool)
+
+    /// The first grpc-core version with the flow control `grpcCore` relies on: 1.48.0 (core
+    /// 26.0.0) has `min_progress_size` and `pending_size`; 1.47.0 (core 25.0.0) does not.
+    static let firstExactCore = 26
+
+    /// Upstream 2.0.4 sends "grpc-python/1.73.1 grpc-c/48.0.0 (linux; chttp2)"; gRPC Swift none.
+    init(userAgent: some Sequence<String>) {
+        let agent = userAgent.joined(separator: " ")
+        if agent.allSatisfy(\.isWhitespace) || agent.contains("grpc-swift") {
+            self = .grpcSwift
+        } else if agent.contains("chttp2") {
+            self = Self.coreMajor(agent).map { $0 >= Self.firstExactCore } == true ? .grpcCore : .other(creditsFollowApp: false)
+        } else {
+            self = .other(creditsFollowApp: true)
+        }
+    }
+
+    /// N in "grpc-c/N.x.y", grpc-core's own version, which every wrapping language reports.
+    private static func coreMajor(_ agent: String) -> Int? {
+        guard let marker = agent.range(of: "grpc-c/") else { return nil }
+        return Int(agent[marker.upperBound...].prefix { $0.isASCII && $0.isNumber })
+    }
+}
+
+/// Where the gRPC messages of a stream end, in the bytes of its DATA frames: parsed from their
+/// 5-byte prefixes as they are written. Keeps the last `capacity` ends, which is more than a
+/// settle ever needs (`Delivery.settle(for:)` reaches its cap long before).
+struct MessageLog: Sendable {
+    static let capacity = 8192
+    /// DATA bytes seen, and messages ended.
+    private(set) var total: UInt64 = 0
+    private(set) var messages = 0
+    /// Something not parsed as messages was written: every tail then counts as unbounded.
+    private var broken = false
+    private var headerSeen = 0, length: UInt64 = 0, bodyLeft: UInt64 = 0
+    /// Message `n` ends at `ends[n % capacity]`; filled as messages end, as most streams carry
+    /// only a few.
+    private var ends: [UInt64] = []
+
+    mutating func scan(_ data: IOData) {
+        guard case .byteBuffer(let buffer) = data else {
+            broken = true
+            total += UInt64(data.readableBytes)
+            return
+        }
+        let view = buffer.readableBytesView
+        var i = view.startIndex
+        while i < view.endIndex {
+            if bodyLeft > 0 {
+                let take = min(UInt64(view.endIndex - i), bodyLeft)
+                i += Int(take)
+                total += take
+                bodyLeft -= take
+                if bodyLeft == 0 { ended() }
+                continue
+            }
+            // A prefix: the compression flag, then the length, big-endian.
+            if headerSeen > 0 { length = length << 8 | UInt64(view[i]) }
+            headerSeen += 1
+            i += 1
+            total += 1
+            if headerSeen == 5 {
+                bodyLeft = length
+                headerSeen = 0
+                length = 0
+                if bodyLeft == 0 { ended() }
+            }
+        }
+    }
+
+    private mutating func ended() {
+        if ends.count < Self.capacity { ends.append(total) } else { ends[messages % Self.capacity] = total }
+        messages += 1
+    }
+
+    /// The messages that end within the last `window` bytes, and the bytes from the start of the
+    /// first of them; nil when that reaches past what is kept, or the log is broken.
+    func tail(within window: UInt64) -> (messages: Int, bytes: UInt64)? {
+        guard !broken else { return nil }
+        let cut = total - min(total, window)
+        var count = 0
+        while count < messages {
+            guard count < Self.capacity else { return nil }
+            let end = ends[(messages - 1 - count) % Self.capacity]
+            if end <= cut { return (count, total - end) }
+            count += 1
+        }
+        return (count, total)
+    }
+}
+
 /// One StartTransfer stream on our server. Its handler returns once every piece is handed to
 /// gRPC, while most of the file can still wait behind HTTP/2 flow control and in socket buffers;
-/// `wait` tells when the receiver has it all, as far as this side can see: its TCP stack has
-/// acknowledged every byte. Its app may not have read them yet (`WarpSession.deliverySettle`).
+/// `wait` tells when the receiver has it all, as far as this side can see.
+///
+/// For gRPC Swift (ours) that is when the trailers are out and its TCP stack has acknowledged
+/// every byte: it reads on after the connection ends. A grpc-core receiver (upstream) does not.
+/// Its gRPC reads eagerly and holds what its app has not taken yet, up to its whole stream window
+/// (4 to 64 MiB: thousands of small files, which upstream writes at about 2 ms each), sends
+/// nothing when its app is done, and cancels the call when the connection ends (upstream closes
+/// its channel on our GOAWAY), which deletes the partial items. Its trailers are therefore held
+/// until the stream's flow control shows that its app has taken every message
+/// (`holdTrailers`). Other receivers get a settle computed from what they may not have read
+/// yet: a best effort, since nothing on the wire tells.
 final class Delivery: Sendable {
     enum Outcome: Sendable, Equatable {
         /// The trailers went out and the receiver's TCP stack acknowledged every byte on the
-        /// connection.
+        /// connection; for a grpc-core receiver, its app had taken every message before that,
+        /// and other receivers but gRPC Swift were given a settle on top.
         case delivered
         /// The stream was reset before its trailers went out.
         case cut
-        /// The connection closed before the receiver acknowledged everything.
+        /// The connection closed before the receiver acknowledged everything, or, for a held
+        /// send, before its settle was over.
         case connectionLost
         /// The receiver took nothing for `stallLimit`.
         case stalled
@@ -113,8 +229,24 @@ final class Delivery: Sendable {
 
     let stream: any Channel
     private let connection: (any Channel)?
-    /// Set from the stream's pipeline: whether it raised an error, and whether it has ended.
-    private let end = Mutex((errored: false, ended: false))
+
+    private struct Flow {
+        /// Set from the stream's pipeline: whether it raised an error, and whether it has ended.
+        var errored = false, ended = false
+        /// From the request's user-agent; gRPC Swift until it is seen.
+        var kind = ReceiverKind.grpcSwift
+        /// Flow-controlled bytes written to the stream, and the window its receiver gave back for
+        /// them: the sum of its WINDOW_UPDATE increments, the initial window aside. The most
+        /// written and not given back at any time bounds what a receiver whose window follows
+        /// its app can have left unread.
+        var sent: UInt64 = 0, credited: UInt64 = 0, mostOutstanding: UInt64 = 0
+        /// Whether the trailers wait for `holdTrailers`, and how that ended: nil while it runs,
+        /// then whether the handler may end the stream normally.
+        var held = false, released: Bool?
+    }
+
+    private let flow = Mutex(Flow())
+    private let log = Mutex(MessageLog())
     private let backPressureHidden = Mutex(false)
 
     init(stream: any Channel) {
@@ -122,9 +254,9 @@ final class Delivery: Sendable {
         connection = stream.parent
     }
 
-    /// Tests: the stream's handlers no longer hear that it stopped taking writes (`EndWatch`), so
-    /// that its send writes everything at once however slow the receiver, as a sender does whose
-    /// writes outrun the event loop. Set before the first write.
+    /// Tests: the stream's handlers no longer hear that it stopped taking writes (`StreamWatch`),
+    /// so that its send writes everything at once however slow the receiver, as a sender does
+    /// whose writes outrun the event loop. Set before the first write.
     func hideBackPressure() { backPressureHidden.withLock { $0 = true } }
     fileprivate var hidesBackPressure: Bool { backPressureHidden.withLock { $0 } }
 
@@ -133,11 +265,183 @@ final class Delivery: Sendable {
     static let pollInterval = Duration.milliseconds(25)
     static let progressStep: UInt64 = 16 << 10
 
-    /// Waits until the stream has ended by sending its trailers (both sides have then ended it),
-    /// then until the connection's receiver has acknowledged every byte written to it. Bytes
-    /// queued for other streams on the connection count too: they cannot be told apart. Fails
-    /// once the connection has made no progress for `stallLimit`. Cancelling resets the stream.
-    func wait(stallLimit: Duration) async -> Outcome {
+    /// The largest DATA frame a held stream puts on the wire (`StreamWatch` splits larger ones).
+    /// grpc-core counts a frame as received at its header, so a reader it finds waiting for the
+    /// rest of a message can be given window past everything written: what its app has left then
+    /// ends within one frame of the end, past the message it waits for (`settle(for:)`).
+    static let frameLimit = 16 << 10
+
+    /// What a receiver's app is taken to need per message and per MiB it still has to write. Upstream
+    /// 2.0.4 took 1.2 to 2.2 ms a file (logging each) on a loaded laptop, and 1.5 to 2.7 ms a MiB
+    /// on its local disk (2026-12-02); slower machines and disks get these margins.
+    static let perMessage = Duration.milliseconds(5)
+    static let perMiB = Duration.milliseconds(25)
+    /// The settle of a receiver that is not held (`ReceiverKind.other`), and how long a stop may
+    /// wait past its deadline for a held send that was released (`afterRelease`).
+    static let fallbackFloor = Duration.seconds(2)
+    static let fallbackCap = Duration.seconds(30)
+    static let releaseGrace = Duration.seconds(1)
+
+    /// Called once every piece is written, before the handler returns and so sends the trailers:
+    /// for a grpc-core receiver they now wait until `wait` releases them (`trailersReleased`).
+    func holdTrailersIfNeeded() {
+        flow.withLock { $0.held = $0.kind == .grpcCore }
+    }
+
+    /// The handler, once every piece is written: whether to end the stream normally now. Waits
+    /// while the trailers are held; false when the hold failed or the stream ended without them.
+    func trailersReleased() async -> Bool {
+        while true {
+            let (held, released, ended) = flow.withLock { ($0.held, $0.released, $0.ended) }
+            guard held else { return true }
+            if let released { return released }
+            if ended { return false }
+            guard (try? await Task.sleep(for: Self.pollInterval)) != nil else { return false }
+        }
+    }
+
+    /// Waits until the receiver has everything, as far as this side can tell. For every
+    /// receiver, until the stream has ended by sending its trailers (both sides have then ended
+    /// it) and the connection's receiver has acknowledged every byte written to it; bytes queued
+    /// for other streams on the connection count too, as they cannot be told apart. For a
+    /// grpc-core receiver, first until its app has taken every message (`holdTrailers`), then
+    /// `base` and what may be left of the last messages (`settle(for:)`). For other receivers but
+    /// gRPC Swift, then a settle computed from what they may not have read, from `fallbackFloor`
+    /// to `fallbackCap`.
+    /// Fails once the receiver has made no progress for `stallLimit`. Cancelling resets the
+    /// stream if it is still open; once a hold has released the trailers, only after a grace.
+    func wait(stallLimit: Duration, settle base: Duration) async -> Outcome {
+        let (kind, held) = flow.withLock { ($0.kind, $0.held) }
+        if held {
+            if let failed = await holdTrailers(stallLimit: stallLimit) { return failed }
+            return await afterRelease(stallLimit: stallLimit, settle: base + settle(for: kind))
+        }
+        let outcome = await acknowledged(stallLimit: stallLimit)
+        guard outcome == .delivered, kind != .grpcSwift else { return outcome }
+        let pause = min(Self.fallbackCap, max(Self.fallbackFloor, base + settle(for: kind)))
+        guard (try? await Task.sleep(for: pause)) != nil else { return .stopped }
+        return .delivered
+    }
+
+    /// How long the receiver's app may still need once the stream is delivered.
+    ///
+    /// Held (grpc-core): its credits passed what was written only once its reader waited for
+    /// bytes it did not have, having taken every message before. That is the end (its app asked
+    /// for one more message), or a message whose end was still on its way, together with what
+    /// followed it: less than one frame, as grpc-core counts a whole frame at its header and
+    /// keeps the window it gave for the rest of that message (chttp2's `min_progress_size`).
+    ///
+    /// Others: what was written and not given back at any time, or everything when their window
+    /// does not follow their app.
+    func settle(for kind: ReceiverKind) -> Duration {
+        let window: UInt64
+        switch kind {
+        case .grpcSwift: return .zero
+        case .grpcCore: window = UInt64(Self.frameLimit)
+        case .other(let creditsFollowApp):
+            window = creditsFollowApp ? flow.withLock { $0.mostOutstanding } : .max
+        }
+        guard let tail = log.withLock({ $0.tail(within: window) }) else { return Self.fallbackCap }
+        return Self.cost(messages: tail.messages, bytes: tail.bytes)
+    }
+
+    static func cost(messages: Int, bytes: UInt64) -> Duration {
+        let total = perMessage * min(messages, 1_000_000) + perMiB * Int(min(bytes, 1 << 50)) / (1 << 20)
+        return min(total, .seconds(3600))
+    }
+
+    /// Once the hold released the trailers, the receiver's call ends normally whatever this side
+    /// does; what is left is to stay connected while its app takes the last of it (`settle`). A
+    /// cancel (a stop's deadline) would only cut that short and report a delivered send failed,
+    /// so it takes effect only after `settle` and `releaseGrace` more.
+    private func afterRelease(stallLimit: Duration, settle: Duration) async -> Outcome {
+        let work = Task.detached { [self] () -> Outcome in
+            let outcome = await acknowledged(stallLimit: stallLimit)
+            guard outcome == .delivered else { return outcome }
+            guard (try? await Task.sleep(for: settle)) != nil else { return .stopped }
+            // Upstream keeps its connection open: one that went meanwhile may have taken the end.
+            guard connection?.isActive == true else { return .connectionLost }
+            return .delivered
+        }
+        let grace = settle + Self.releaseGrace
+        return await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            Task.detached {
+                try? await Task.sleep(for: grace)
+                work.cancel()
+            }
+        }
+    }
+
+    /// Keeps the trailers back until the receiver's window updates add up to more than every byte
+    /// written. grpc-core gives window back as its app takes messages, and only then, and gives
+    /// more than it got only to a reader waiting for bytes it does not have: having taken every
+    /// message before (chttp2's flow_control.cc, `DesiredAnnounceSize`; normally 5 more, the
+    /// prefix of a next message, once its app has taken the last one and asks for another). It
+    /// sends those updates lazily, with whatever it writes next, so a PING every `pingInterval`
+    /// makes it write. Nil once released; otherwise why the hold failed, and the stream has been
+    /// reset or has ended.
+    private func holdTrailers(stallLimit: Duration) async -> Outcome? {
+        // Every piece the handler wrote was handed to the event loop before it returned; once
+        // the loop has run them through `StreamWatch`, `sent` is the stream's total.
+        _ = try? await stream.eventLoop.submit {}.get()
+        // The stream reads from `StreamWatch` (`isReading`); in case nothing came since its last
+        // read, ask once more: the gRPC handlers after it hold back any read that passes them.
+        stream.eventLoop.execute { [stream] in
+            try? stream.pipeline.syncOperations.context(handlerType: StreamWatch.self).read()
+        }
+        func fail(_ outcome: Outcome) -> Outcome {
+            if outcome == .stopped || outcome == .stalled { stream.close(promise: nil) }
+            flow.withLock { $0.released = false }
+            return outcome
+        }
+        let clock = ContinuousClock()
+        let start = clock.now
+        var nextPing = start
+        var credited = flow.withLock { $0.credited }
+        var moved = start
+        while true {
+            if clock.now >= nextPing {
+                ping()
+                nextPing = clock.now + Self.pingInterval(after: clock.now - start)
+            }
+            guard (try? await Task.sleep(for: Self.pollInterval)) != nil else { return fail(.stopped) }
+            let f = flow.withLock { (ended: $0.ended, errored: $0.errored, sent: $0.sent, credited: $0.credited) }
+            // Ended without our trailers: reset, or its connection closed.
+            if f.ended { return fail(f.errored ? .cut : .connectionLost) }
+            if f.credited > f.sent {
+                flow.withLock { $0.released = true }
+                return nil
+            }
+            if f.credited != credited {
+                credited = f.credited
+                moved = clock.now
+            } else if clock.now - moved >= stallLimit {
+                return fail(.stalled)
+            }
+        }
+    }
+
+    /// 50 ms for two seconds, then 200 ms: the release follows the receiver's app within a ping
+    /// interval and a round trip, for a 17-byte frame and its ack. A grpc-core client counts no
+    /// ping strikes (chttp2's frame_ping.cc).
+    private static func pingInterval(after elapsed: Duration) -> Duration {
+        elapsed < .seconds(2) ? .milliseconds(50) : .milliseconds(200)
+    }
+
+    private static let pingData = HTTP2PingData(withInteger: 0x5741_5250_5452_4E53)
+
+    /// Written to the connection, so it passes the gRPC server's connection handler, which
+    /// ignores an ack it did not ask for.
+    private func ping() {
+        connection?.writeAndFlush(HTTP2Frame(streamID: .rootStream, payload: .ping(Self.pingData, ack: false)),
+                                  promise: nil)
+    }
+
+    /// The trailers' part of `wait`: until the stream has ended cleanly and the connection's
+    /// receiver has acknowledged every byte, or it made no progress for `stallLimit`.
+    private func acknowledged(stallLimit: Duration) async -> Outcome {
         let clock = ContinuousClock()
         var mark = await Self.bytesSent(on: connection) ?? 0
         var moved = clock.now
@@ -150,7 +454,7 @@ final class Delivery: Sendable {
                 stream.close(promise: nil)
                 return .stopped
             }
-            let ended = end.withLock { $0 }
+            let ended = flow.withLock { (errored: $0.errored, ended: $0.ended) }
             if ended.ended {
                 if ended.errored { return .cut }
                 // The stream also ends cleanly when its connection closes.
@@ -171,8 +475,28 @@ final class Delivery: Sendable {
         }
     }
 
-    fileprivate func sawError() { end.withLock { $0.errored = true } }
-    fileprivate func sawEnd() { end.withLock { $0.ended = true } }
+    fileprivate func sawError() { flow.withLock { $0.errored = true } }
+    fileprivate func sawEnd() { flow.withLock { $0.ended = true } }
+    fileprivate func sawRequest(userAgent: some Sequence<String>) {
+        let kind = ReceiverKind(userAgent: userAgent)
+        flow.withLock { $0.kind = kind }
+    }
+
+    /// From the event loop, for every DATA payload written.
+    fileprivate func wrote(_ payload: HTTP2Frame.FramePayload.Data) {
+        log.withLock { $0.scan(payload.data) }
+        flow.withLock { f in
+            f.sent += UInt64(payload.data.readableBytes + (payload.paddingBytes ?? 0))
+            f.mostOutstanding = max(f.mostOutstanding, f.sent - min(f.sent, f.credited))
+        }
+    }
+
+    fileprivate func credited(_ bytes: Int) { flow.withLock { $0.credited += UInt64(bytes) } }
+
+    /// Every receiver but gRPC Swift: the stream keeps reading, so that its window updates arrive.
+    fileprivate var isReading: Bool { flow.withLock { $0.kind != .grpcSwift } }
+    /// A grpc-core receiver: DATA frames go out no larger than `frameLimit`.
+    fileprivate var splitsFrames: Bool { flow.withLock { $0.kind == .grpcCore } }
 
     /// Bytes the connection has put on the wire, retransmissions aside: they grow only while the
     /// receiver opens its window. Darwin only; elsewhere nil, and `stallLimit` then bounds the
@@ -203,13 +527,48 @@ final class Delivery: Sendable {
     }
 }
 
-/// First in a stream's pipeline, so that it sees what the stream itself raises: an error before
-/// it ends means a reset (sent or received), not both sides finishing.
-private final class EndWatch: ChannelInboundHandler {
-    typealias InboundIn = NIOAny
+/// First in a stream's pipeline, next to the stream itself. It sees what the stream raises (an
+/// error before it ends means a reset, sent or received, not both sides finishing), every DATA
+/// frame written to it, which it splits for a grpc-core receiver (`Delivery.frameLimit`), and
+/// every WINDOW_UPDATE its receiver sends. For every receiver but gRPC Swift it keeps the stream
+/// reading so that those arrive: the gRPC handlers after it ask for nothing more once the request
+/// has ended.
+private final class StreamWatch: ChannelDuplexHandler {
+    typealias InboundIn = HTTP2Frame.FramePayload
+    typealias OutboundIn = HTTP2Frame.FramePayload
+    typealias OutboundOut = HTTP2Frame.FramePayload
     private let delivery: Delivery
 
     init(_ delivery: Delivery) { self.delivery = delivery }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        if case .windowUpdate(let increment) = unwrapInboundIn(data) { delivery.credited(increment) }
+        context.fireChannelRead(data)
+    }
+
+    func channelReadComplete(context: ChannelHandlerContext) {
+        context.fireChannelReadComplete()
+        // Once the request has ended only control frames can come.
+        if delivery.isReading { context.read() }
+    }
+
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        guard case .data(var payload) = unwrapOutboundIn(data) else {
+            context.write(data, promise: promise)
+            return
+        }
+        delivery.wrote(payload)
+        guard delivery.splitsFrames, case .byteBuffer(var rest) = payload.data,
+              rest.readableBytes > Delivery.frameLimit else {
+            context.write(data, promise: promise)
+            return
+        }
+        while rest.readableBytes > Delivery.frameLimit, let part = rest.readSlice(length: Delivery.frameLimit) {
+            context.write(wrapOutboundOut(.data(.init(data: .byteBuffer(part)))), promise: nil)
+        }
+        payload.data = .byteBuffer(rest)
+        context.write(wrapOutboundOut(.data(payload)), promise: promise)
+    }
 
     func errorCaught(context: ChannelHandlerContext, error: any Error) {
         delivery.sawError()
@@ -228,8 +587,9 @@ private final class EndWatch: ChannelInboundHandler {
 }
 
 /// Last in a stream's pipeline, after gRPC has decoded the request: registers a StartTransfer
-/// stream under the op it asks for, before its handler can run. That relies on the transport
-/// adding it after NIOAsyncChannelHandler, which forwards each read before its consumer gets it.
+/// stream under the op it asks for, before its handler can run, and notes from its user-agent
+/// what kind of receiver it is (`ReceiverKind`). That relies on the transport adding it after
+/// NIOAsyncChannelHandler, which forwards each read before its consumer gets it.
 private final class RequestWatch: ChannelInboundHandler {
     typealias InboundIn = RPCRequestPart<GRPCNIOTransportBytes>
     private static let path = "/" + WireWarp.Method.StartTransfer.descriptor.fullyQualifiedMethod
@@ -246,6 +606,7 @@ private final class RequestWatch: ChannelInboundHandler {
         switch unwrapInboundIn(data) {
         case .metadata(let metadata):
             isStartTransfer = metadata[stringValues: ":path"].contains(Self.path)
+            if isStartTransfer { delivery.sawRequest(userAgent: metadata[stringValues: "user-agent"]) }
         case .message(let bytes):
             // StartTransfer has one request message.
             if isStartTransfer, let ref = try? ProtobufDeserializer<WireOpRef>().deserialize(bytes) {

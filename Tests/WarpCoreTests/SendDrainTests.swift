@@ -10,8 +10,7 @@ import Testing
 /// end of a 200 MB file.
 ///
 /// The receiver here is our own session, which reads on after a GOAWAY. Upstream cancels the
-/// call instead, losing what its app had not read yet (`WarpSession.deliverySettle`): only a
-/// live upstream peer shows that.
+/// call instead, losing what its app had not read yet: `HeldTrailersTests` stands in for it.
 @Suite(.serialized) struct SendDrainTests {
     struct Pair {
         let a: WarpSession, b: WarpSession, bDownloads: URL
@@ -87,18 +86,15 @@ import Testing
             if case .transfer(let t) = event, t.direction == .outgoing, !t.state.isActive { sent.open() }
         }, prepare: { a, b in
             // Everything is written at once, and B takes at least 5 s to read it (20 ms a piece):
-            // past the 2 s `deliverySettle` and the 2 s a stopping server allows its streams.
+            // past the 2 s a stopping server allows its streams.
             await a.setIgnoresBackPressure(true)
             await b.setAfterPiece { try await Task.sleep(for: .milliseconds(20)) }
         }) { p in
             await sent.wait()
             #expect(await Self.transfer(p.a, p.id)?.state == .finished)
-            // What the share extension does.
+            // What the share extension does. B is not held (gRPC Swift sends no user-agent),
+            // and reads what its TCP stack acknowledged after the connection is gone.
             await p.a.stop()
-            // And it stayed up for B's app to read what B's TCP stack had acknowledged.
-            let delivered = try #require(await p.a.lastDelivery)
-            let settle = await p.a.deliverySettle
-            #expect(ContinuousClock.now - delivered >= settle)
 
             try await Self.untilEnded("receiver done", p.b, p.bid)
             #expect(await Self.transfer(p.b, p.bid)?.state == .finished)

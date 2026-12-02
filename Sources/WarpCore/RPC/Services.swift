@@ -77,9 +77,10 @@ struct WarpService: WireWarp.SimpleServiceProtocol {
             // receiver treats it as a failed transfer.
             throw RPCError(code: .aborted, message: "sender failed: \(describe(error))")
         }
-        // Every piece is handed to gRPC, not yet delivered: the trailers follow once this returns,
-        // and the session reports the transfer finished only when the receiver has it all.
-        guard await session.sendWritten(job, bytes: sent) else {
+        // Every piece is handed to gRPC, not yet delivered: the trailers follow once this returns
+        // (for a grpc-core receiver, once its app has read every piece), and the session reports
+        // the transfer finished only when the receiver has it all.
+        guard await session.sendWritten(job, bytes: sent), await job.delivery?.trailersReleased() ?? true else {
             // Stopped: say so in-band. Ending with OK would let the receiver keep a truncated file.
             throw RPCError(code: .cancelled, message: "stopped by sender")
         }
