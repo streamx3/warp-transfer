@@ -154,7 +154,8 @@ final class Gate: Sendable {
 @Suite(.serialized) struct LoopbackTests {
     static func makeSession(_ name: String, code: String = "LoopbackGroup", autoAccept: Bool = false,
                             overwrite: Bool = false, compression: Bool = true,
-                            minimumFreeSpace: UInt64 = 64 << 20) throws -> (WarpSession, URL, UInt16) {
+                            minimumFreeSpace: UInt64 = 64 << 20,
+                            onEvent: (@Sendable (WarpEvent) -> Void)? = nil) throws -> (WarpSession, URL, UInt16) {
         let port = UInt16.random(in: 20000...40000) & ~1
         let downloads = FileManager.default.temporaryDirectory.appendingPathComponent("warpcore-\(name)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
@@ -165,10 +166,13 @@ final class Gate: Sendable {
                                        useDiscovery: false, addressOverride: [IPAddress("127.0.0.1")!],
                                        bindAddress: "127.0.0.1", minimumFreeSpace: minimumFreeSpace)
         let session = WarpSession(configuration: config, store: EphemeralStateStore())
-        // Drain events so the stream does not grow without bound.
+        // Drain events so the stream does not grow without bound. `onEvent` sees each one first:
+        // the stream has room for one consumer only.
         let verbose = ProcessInfo.processInfo.environment["WARP_TEST_LOG"] != nil
         Task {
-            for await e in session.events where verbose {
+            for await e in session.events {
+                onEvent?(e)
+                guard verbose else { continue }
                 switch e {
                 case .log(let l): print("[\(name)] \(l)")
                 case .peer(let p): print("[\(name)] peer \(p.hostname) \(p.state)")
@@ -182,11 +186,13 @@ final class Gate: Sendable {
     }
 
     static func until(_ what: String, timeout: Double = 30, _ check: () async -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
+        // Counted in rounds, not by the clock: in a full run, tests that block the shared pool
+        // (hdiutil) can stall this loop, and what it waits for, for half a minute at a time.
+        for _ in 0..<Int(timeout * 10) {
             if await check() { return }
             try await Task.sleep(for: .milliseconds(100))
         }
+        if await check() { return }
         Issue.record("timed out waiting for \(what)")
         throw CancellationError()
     }
