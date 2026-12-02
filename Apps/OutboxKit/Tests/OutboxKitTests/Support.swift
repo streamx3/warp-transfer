@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import Darwin
+import Dispatch
 import Foundation
+import Synchronization
 @testable import OutboxKit
 
 /// A temporary directory per test, deleted afterwards.
@@ -83,4 +85,70 @@ func extendedFlags(_ url: URL) -> UInt64? {
     guard status == 0 else { return nil }
     // A u_int32_t length, then the u_int64_t flags.
     return buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt64.self) }
+}
+
+/// Lets threads start a round together.
+final class SpinBarrier: Sendable {
+    private let arrived = Atomic<Int>(0)
+
+    func meet(round: Int, parties: Int) {
+        arrived.add(1, ordering: .acquiringAndReleasing)
+        var spins = 0
+        while arrived.load(ordering: .acquiring) < parties * (round + 1) {
+            spins += 1
+            // More threads than cores: let the other party run rather than spin out a time slice.
+            if spins % 4096 == 0 { sched_yield() }
+        }
+    }
+}
+
+/// Runs `first(round)` and `second(round)` on two threads of their own, `rounds` times. Both
+/// meet at a barrier before each round; then one side, chosen at random, waits a random time up
+/// to `spread` before its call. So the race is real every round, and both orders happen even
+/// when one call takes much longer than the other.
+func race(rounds: Int, spread: Duration, _ first: @escaping @Sendable (Int) -> Void,
+          _ second: @escaping @Sendable (Int) -> Void) {
+    let delays: [(side: Int, delay: Duration)] = (0..<rounds).map { _ in
+        (Int.random(in: 0...1), spread * Double.random(in: 0...1))
+    }
+    let barrier = SpinBarrier()
+    let done = DispatchGroup()
+    for side in 0..<2 {
+        done.enter()
+        Thread {
+            for round in 0..<rounds {
+                barrier.meet(round: round, parties: 2)
+                if delays[round].side == side {
+                    let until = ContinuousClock.now + delays[round].delay
+                    while ContinuousClock.now < until {}
+                }
+                side == 0 ? first(round) : second(round)
+            }
+            done.leave()
+        }.start()
+    }
+    done.wait()
+}
+
+/// The median time of `body`, run `count` times one after another.
+func medianTime(_ count: Int = 15, _ body: () throws -> Void) rethrows -> Duration {
+    var times: [Duration] = []
+    for _ in 0..<count {
+        let start = ContinuousClock.now
+        try body()
+        times.append(ContinuousClock.now - start)
+    }
+    return times.sorted()[count / 2]
+}
+
+/// Denies (or allows again) adding files to the folder `url`, with an ACL: unlike a read-only
+/// mode, the folder itself can still be moved, so a test can fail a write without stopping a move.
+/// `permission` "add_subdirectory" instead stops folders from being moved into it.
+func denyAddingFiles(_ url: URL, _ deny: Bool = true, permission: String = "add_file") throws {
+    let chmod = Process()
+    chmod.executableURL = URL(filePath: "/bin/chmod")
+    chmod.arguments = [deny ? "+a" : "-a", "everyone deny \(permission)", url.path]
+    try chmod.run()
+    chmod.waitUntilExit()
+    guard chmod.terminationStatus == 0 else { throw OutboxError.posix(operation: "chmod", path: url.path, code: EPERM) }
 }

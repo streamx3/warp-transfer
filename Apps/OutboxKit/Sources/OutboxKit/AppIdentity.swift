@@ -20,18 +20,44 @@ public struct AppIdentity: Codable, Sendable, Equatable {
         }
     }
 
+    /// The two ports the app's session listens on.
+    public struct Ports: Sendable, Equatable {
+        public var port: UInt16
+        public var authPort: UInt16
+
+        public init(port: UInt16, authPort: UInt16) {
+            self.port = port
+            self.authPort = authPort
+        }
+    }
+
     /// The ConnectID the app's session uses now.
     public var connectID: String
     /// The host name the app advertises, which also goes in requests.
     public var hostname: String
     public var displayName: String
     public var localNetwork: LocalNetwork
+    /// The TLS and registration ports the app's session was last started with. The sheet binds
+    /// the same two, which is what keeps the two processes from running a session at once. The
+    /// app clears them while it applies a port change; nil in files written before.
+    public var port: UInt16?
+    public var authPort: UInt16?
 
-    public init(connectID: String, hostname: String, displayName: String, localNetwork: LocalNetwork) {
+    public init(connectID: String, hostname: String, displayName: String, localNetwork: LocalNetwork,
+                port: UInt16? = nil, authPort: UInt16? = nil) {
         self.connectID = connectID
         self.hostname = hostname
         self.displayName = displayName
         self.localNetwork = localNetwork
+        self.port = port
+        self.authPort = authPort
+    }
+
+    /// Both ports, or nil if either is missing or 0: then the sheet does not send files (fail
+    /// closed, `.noPorts`).
+    public var ports: Ports? {
+        guard let port, port != 0, let authPort, authPort != 0 else { return nil }
+        return Ports(port: port, authPort: authPort)
     }
 }
 
@@ -54,22 +80,26 @@ public struct IdentityFile: Sendable {
               file.v == Self.schemaVersion, !file.connectID.isEmpty
         else { return nil }
         return AppIdentity(connectID: file.connectID, hostname: file.hostname, displayName: file.displayName,
-                           localNetwork: file.localNetwork)
+                           localNetwork: file.localNetwork, port: file.port, authPort: file.authPort)
     }
 
-    /// App only. Atomic, so the sheet never reads half a file.
+    /// App only. Atomic, so the sheet never reads half a file. Ports that are nil are left out.
     public func write(_ identity: AppIdentity, now: Date = .now) throws {
         let file = File(v: Self.schemaVersion, connectID: identity.connectID, hostname: identity.hostname,
-                        displayName: identity.displayName, localNetwork: identity.localNetwork, updatedAt: now)
+                        displayName: identity.displayName, localNetwork: identity.localNetwork,
+                        port: identity.port, authPort: identity.authPort, updatedAt: now)
         try JSONFile.encoder().encode(file).write(to: url, options: .atomic)
     }
 
+    /// v stays 1: the ports are optional, so a file without them still reads (with nil).
     private struct File: Codable {
         var v: Int
         var connectID: String
         var hostname: String
         var displayName: String
         var localNetwork: AppIdentity.LocalNetwork
+        var port: UInt16?
+        var authPort: UInt16?
         var updatedAt: Date
     }
 }

@@ -33,7 +33,7 @@ settings:
 packages:
   WarpCore:
     path: ..
-  # Shared by the iOS app and its share extension; Foundation, Darwin and Security only, extension-safe.
+  # Shared by the iOS app and its share extension; system frameworks only, extension-safe.
   OutboxKit:
     path: OutboxKit
 

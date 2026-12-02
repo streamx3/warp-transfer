@@ -195,6 +195,18 @@ import Testing
         // Not online now is fine: the sheet finds out by dialling.
         #expect(reachable { $0.lastState = .other }.directRoute != nil)
     }
+
+    /// Files need everything a message does except `acceptsText`.
+    @Test func fileRouteIsDirectRouteWithoutMessages() {
+        #expect(reachable().fileRoute == reachable().directRoute)
+        #expect(reachable { $0.acceptsText = false }.fileRoute
+            == FileRoute(address: "192.168.1.98", port: 42000, authPort: 42001, hostname: "thinkbook"))
+        #expect(reachable { $0.apiVersion = "1" }.fileRoute == nil)
+        #expect(reachable { $0.lastState = .wrongGroupCode }.fileRoute == nil)
+        #expect(reachable { $0.lastOnlineAt = nil }.fileRoute == nil)
+        #expect(reachable { $0.port = 0 }.fileRoute == nil)
+        #expect(reachable { $0.hostname = "" }.fileRoute == nil)
+    }
 }
 
 /// What the app renders for the sheet's rows: the host name to show, the machine line and the

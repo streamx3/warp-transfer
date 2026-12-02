@@ -10,7 +10,7 @@ import Testing
     @Test func initCreatesFoldersExcludedFromBackup() throws {
         let temp = try TempDir()
         let outbox = try Outbox(root: temp.url)
-        #expect(entries(outbox.directory) == ["ready", "sending", "staging", "trash"])
+        #expect(entries(outbox.directory) == ["ready", "sending", "sheet", "staging", "takeover", "trash"])
         let values = try outbox.directory.resourceValues(forKeys: [.isExcludedFromBackupKey])
         #expect(values.isExcludedFromBackup == true)
         // Opening it again is harmless.
@@ -409,11 +409,13 @@ import Testing
         let outbox = try Outbox(root: temp.url)
         let job = try readyJob(outbox, names: ["abc"])
 
+        // The passes read sheet/, takeover/, ready/, sending/, then ready/ again; the hook runs
+        // between them.
         // Claimed by the app between the reads of ready/ and sending/.
         var pass = 0
         var summary = outbox.pendingSummary {
             pass += 1
-            if pass == 1 { _ = try? outbox.claim(job.id) }
+            if pass == 3 { _ = try? outbox.claim(job.id) }
         }
         #expect(summary == .init(count: 1, bytes: 3))
 
@@ -421,7 +423,7 @@ import Testing
         pass = 0
         summary = outbox.pendingSummary {
             pass += 1
-            if pass == 1 { _ = try? outbox.requeue(job.id) }
+            if pass == 3 { _ = try? outbox.requeue(job.id) }
         }
         #expect(summary == .init(count: 1, bytes: 3))
 
@@ -429,7 +431,7 @@ import Testing
         pass = 0
         summary = outbox.pendingSummary {
             pass += 1
-            if pass == 2 { _ = try? outbox.claim(job.id) }
+            if pass == 4 { _ = try? outbox.claim(job.id) }
         }
         #expect(summary == .init(count: 1, bytes: 3))
     }
@@ -528,7 +530,7 @@ import Testing
         let temp = try TempDir()
         let outbox = try Outbox(root: temp.url)
         #expect(outbox.sweepAtLaunch() == .init())
-        #expect(entries(outbox.directory) == ["ready", "sending", "staging", "trash"])
+        #expect(entries(outbox.directory) == ["ready", "sending", "sheet", "staging", "takeover", "trash"])
     }
 
     @Test func sweepLeavesReadyJobsAlone() throws {

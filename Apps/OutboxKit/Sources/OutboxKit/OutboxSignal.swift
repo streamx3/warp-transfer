@@ -12,6 +12,12 @@ import Synchronization
 /// foreground, and the signal only makes that sooner.
 public enum OutboxSignal {
     public static let name = "com.streamx3.warpcore.outbox.changed"
+    /// Posted by the app when it wants its ports back (18.10 step 2, coexistence point 4): a
+    /// sheet sending files hands off at once if connecting or waiting, and finishes if pulling.
+    /// Both processes use this constant; each posts one name and observes the other.
+    public static let networkWanted = "com.streamx3.warpcore.net.wanted"
+    /// Posted by the sheet once it has released its lease and its ports; the app stops waiting.
+    public static let networkReleased = "com.streamx3.warpcore.net.released"
 
     /// Posts the signal to every process observing it. `name` exists for tests.
     @discardableResult

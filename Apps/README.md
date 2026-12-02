@@ -38,7 +38,7 @@ Apps/
                            OutboxCoordinator (sends what the share extension queued)
   ShareExtension/          the share sheet target: stages shares; sends texts and links itself,
                            files via the outbox
-  OutboxKit/               Foundation and Security only, shared by the app and the extension
+  OutboxKit/               system frameworks only (no WarpCore), shared by the app and the extension
   Icon/                    the app icon: the owner's original, and the Icon Composer document
   Config/                  Signing*.xcconfig: include your git-ignored Signing.local.xcconfig
   API-NOTES.md             gaps and questions found while building against WarpCore

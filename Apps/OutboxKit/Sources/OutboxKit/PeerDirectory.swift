@@ -150,16 +150,27 @@ public struct DirectRoute: Sendable, Equatable {
     }
 }
 
+/// Where the sheet can send files by itself: the same as a `DirectRoute`, which the sheet's
+/// RegisterService and certificate probe use alike.
+public typealias FileRoute = DirectRoute
+
 extension PeerEntry {
     /// Set only for a device the app has seen online, with the same group code, that takes
     /// messages and has a registration port (api v2). The host name is required too: it is how
     /// the sheet tells that an address still belongs to this device.
     public var directRoute: DirectRoute? {
-        guard lastState != .wrongGroupCode, acceptsText, lastOnlineAt != nil, apiVersion == "2",
+        guard acceptsText else { return nil }
+        return fileRoute
+    }
+
+    /// `directRoute` without `acceptsText`: files need no messages. So api v1, a wrong group
+    /// code and devices never seen online are out.
+    public var fileRoute: FileRoute? {
+        guard lastState != .wrongGroupCode, lastOnlineAt != nil, apiVersion == "2",
               let address, !address.isEmpty, let port, port != 0, let authPort, authPort != 0,
               !hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
-        return DirectRoute(address: address, port: port, authPort: authPort, hostname: hostname)
+        return FileRoute(address: address, port: port, authPort: authPort, hostname: hostname)
     }
 }
 

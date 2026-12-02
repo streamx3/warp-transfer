@@ -9,6 +9,10 @@ import Foundation
 /// <root>/Outbox/                  excluded from backup
 ///   staging/<job>/                extension only, while preparing: job.json, items/, partial/, .alive
 ///   staging/<job>.interrupted/    the extension ran out of time; the next sweep removes it
+///   sheet/<job>/                  held by the sheet while it sends the files itself (18.10 step 2);
+///                                 from here it goes to ready/, by the sheet or by the app's takeover
+///   sheet/.<job>-<uuid>.job.tmp   a job.json being written for sheet/<job> (`writeJob(_:in: .sheet)`)
+///   takeover/<job>/               app only: taken from sheet/, rewritten here, then moved to ready/
 ///   ready/<job>/                  committed; the app owns it from here on (it may add `notice`)
 ///   sending/<job>/                app only, while this process holds the job's transfer
 ///   trash/<job>-<uuid>/           on its way out
@@ -21,17 +25,18 @@ import Foundation
 /// check-then-move would lose the one-winner guarantee; the group container is always APFS.
 public struct Outbox: Sendable {
     public enum Folder: String, Sendable, CaseIterable {
-        case staging, ready, sending
+        case staging, ready, sending, sheet
     }
 
-    /// The folders that hold committed jobs. Staging is never listed as a job.
+    /// The folders that hold committed or held jobs. Staging is never listed as a job.
     public enum Queue: Sendable {
-        case ready, sending
+        case ready, sending, sheet
 
         var folder: Folder {
             switch self {
             case .ready: .ready
             case .sending: .sending
+            case .sheet: .sheet
             }
         }
     }
@@ -91,6 +96,7 @@ public struct Outbox: Sendable {
             try FileManager.default.createDirectory(at: url(of: folder), withIntermediateDirectories: true)
         }
         try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: takeoverDirectory, withIntermediateDirectories: true)
         // Shares can be gigabytes, and a restored backup could not send them anyway.
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
@@ -259,16 +265,27 @@ public struct Outbox: Sendable {
     // MARK: Jobs
 
     /// Writes job.json atomically into the job's folder in `folder`, which the caller must own:
-    /// staging for the extension, ready or sending for the app. A folder that has gone is not
-    /// created again.
+    /// staging or sheet for the extension, ready or sending for the app. A folder that has gone
+    /// is not created again.
+    ///
+    /// In sheet/ the write is strict (`writeSheetJob`): fsynced, and `movedAway` once the app has
+    /// taken the job over.
     public func writeJob(_ job: OutboxJob, in folder: Folder) throws {
-        let file = jobURL(job.id, in: folder).appending(path: Self.jobFileName)
-        try job.encoded().write(to: file, options: .atomic)
+        if folder == .sheet { return try writeSheetJob(job) }
+        try writeJob(job, at: jobURL(job.id, in: folder))
     }
 
     public func readJob(_ id: UUID, in folder: Folder) throws -> OutboxJob {
-        let data = try Data(contentsOf: jobURL(id, in: folder).appending(path: Self.jobFileName))
-        return try OutboxJob.decoded(from: data)
+        try readJob(at: jobURL(id, in: folder))
+    }
+
+    /// job.json in the job folder `folder`, written atomically. The folder is not created.
+    func writeJob(_ job: OutboxJob, at folder: URL) throws {
+        try job.encoded().write(to: folder.appending(path: Self.jobFileName), options: .atomic)
+    }
+
+    func readJob(at folder: URL) throws -> OutboxJob {
+        try OutboxJob.decoded(from: Data(contentsOf: folder.appending(path: Self.jobFileName)))
     }
 
     /// Moves `staging/<id>` to `ready/<id>` in one rename. Afterwards the extension only reads.
@@ -279,6 +296,12 @@ public struct Outbox: Sendable {
     /// `markInterrupted` got there first, and `notFound` if the folder has gone otherwise (the
     /// sheet was cancelled, or a sweep found it abandoned).
     public func commit(_ id: UUID) throws {
+        try publish(id, to: .ready)
+    }
+
+    /// `commit`'s checks and its one rename from staging/, to `destination`. It races
+    /// `markInterrupted` exactly as `commit` does.
+    func publish(_ id: UUID, to destination: Folder) throws {
         let folder = jobURL(id, in: .staging)
         do {
             let job = try readJob(id, in: .staging)
@@ -297,7 +320,7 @@ public struct Outbox: Sendable {
             if let error = error as? OutboxError { throw error }
             throw OutboxError.incomplete(id, "job.json: \(error)")
         }
-        guard try move(folder, to: jobURL(id, in: .ready)) else { throw goneError(id) }
+        guard try move(folder, to: jobURL(id, in: destination)) else { throw goneError(id) }
     }
 
     private func checkItems(_ files: [OutboxJob.File], of id: UUID) throws {
@@ -359,7 +382,7 @@ public struct Outbox: Sendable {
     }
 
     /// Renames `folder` into trash/ and deletes it there. False if it was not there.
-    private func discard(_ folder: URL, of id: UUID) throws -> Bool {
+    func discard(_ folder: URL, of id: UUID) throws -> Bool {
         let trashed = trash.appending(path: "\(id.uuidString)-\(UUID().uuidString)", directoryHint: .isDirectory)
         guard try move(folder, to: trashed) else { return false }
         try? Self.removeTree(trashed)
@@ -392,10 +415,15 @@ public struct Outbox: Sendable {
     /// The jobs in `queue`, oldest first. Folders that cannot be read are reported, not thrown,
     /// so one bad job cannot hide the others.
     public func jobs(in queue: Queue) -> Listing {
+        jobs(at: url(of: queue.folder))
+    }
+
+    /// The jobs in the folder `parent`, as `jobs(in:)` lists them.
+    func jobs(at parent: URL) -> Listing {
         var listing = Listing(jobs: [], unreadable: [])
-        for (name, id) in jobFolders(in: queue.folder) {
+        for (name, id) in jobFolders(at: parent) {
             do {
-                let job = try readJob(id, in: queue.folder)
+                let job = try readJob(at: parent.appending(path: name, directoryHint: .isDirectory))
                 if job.id == id {
                     listing.jobs.append(job)
                 } else {
@@ -409,11 +437,13 @@ public struct Outbox: Sendable {
         return listing
     }
 
-    /// Count and total size of the jobs waiting in ready/ and sending/, for "2 shares (1.1 GB)
-    /// waiting". Finished and declined jobs are not waiting.
+    /// Count and total size of the jobs waiting in sheet/, takeover/, ready/ and sending/, for
+    /// "2 shares (1.1 GB) waiting". Finished and declined jobs are not waiting.
     ///
-    /// The other process may claim or requeue a job while the folders are read, so ready/ is
-    /// read again after sending/ and jobs are counted by id: a job moved once is counted once.
+    /// The other process may hand off, take over, claim or requeue a job while the folders are
+    /// read. The folders are read in the order a job moves through them: sheet/, takeover/,
+    /// ready/, sending/, then ready/ again for a job given back. Jobs are counted by id: a job
+    /// moved once is counted once.
     public func pendingSummary() -> PendingSummary {
         pendingSummary(betweenPasses: {})
     }
@@ -421,9 +451,10 @@ public struct Outbox: Sendable {
     /// `betweenPasses` runs between the folder reads; tests move jobs there.
     func pendingSummary(betweenPasses: () -> Void) -> PendingSummary {
         var waiting: [UUID: UInt64] = [:]
-        for (pass, queue) in [Queue.ready, .sending, .ready].enumerated() {
+        let folders = [url(of: .sheet), takeoverDirectory, url(of: .ready), url(of: .sending), url(of: .ready)]
+        for (pass, folder) in folders.enumerated() {
             if pass > 0 { betweenPasses() }
-            for job in jobs(in: queue).jobs where !job.lastKnownState.isFinal {
+            for job in jobs(at: folder).jobs where !job.lastKnownState.isFinal {
                 waiting[job.id] = job.totalBytes
             }
         }
@@ -493,7 +524,7 @@ public struct Outbox: Sendable {
 
     // MARK: Details
 
-    private func exists(_ url: URL) -> Bool {
+    func exists(_ url: URL) -> Bool {
         var info = stat()
         return lstat(url.path, &info) == 0
     }
@@ -511,8 +542,11 @@ public struct Outbox: Sendable {
 
     /// The job folders in `folder`: directories named exactly as `jobURL` names them. Anything
     /// else is not ours.
-    private func jobFolders(in folder: Folder) -> [(name: String, id: UUID)] {
-        let parent = url(of: folder)
+    func jobFolders(in folder: Folder) -> [(name: String, id: UUID)] {
+        jobFolders(at: url(of: folder))
+    }
+
+    func jobFolders(at parent: URL) -> [(name: String, id: UUID)] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: parent.path)) ?? []
         return names.sorted().compactMap { name in
             guard let id = UUID(uuidString: name), id.uuidString == name else { return nil }
@@ -535,7 +569,7 @@ public struct Outbox: Sendable {
         }
     }
 
-    private func move(_ source: URL, to destination: URL) throws -> Bool {
+    func move(_ source: URL, to destination: URL) throws -> Bool {
         try renameExclusive(source, to: destination)
     }
 
@@ -616,6 +650,9 @@ public enum OutboxError: Error, Equatable, CustomStringConvertible {
     case notFound(UUID)
     case incomplete(UUID, String)
     case interrupted(UUID)
+    /// A strict write into sheet/<id> found the folder gone: the app took the job over (or the
+    /// sheet itself handed it off or removed it).
+    case movedAway(UUID)
     case unsupportedItem(String)
     case posix(operation: String, path: String, code: Int32)
 
@@ -626,6 +663,7 @@ public enum OutboxError: Error, Equatable, CustomStringConvertible {
         case .notFound(let id): "job \(id) is not there"
         case .incomplete(let id, let why): "job \(id) is incomplete: \(why)"
         case .interrupted(let id): "job \(id) was interrupted"
+        case .movedAway(let id): "job \(id) has left the sheet's folder"
         case .unsupportedItem(let path): "\(path) is neither a file nor a folder"
         case .posix(let op, let path, let code): "\(op) \(path): \(String(cString: strerror(code)))"
         }

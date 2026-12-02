@@ -25,10 +25,6 @@ public struct SentNote: Sendable, Equatable, Identifiable {
     func encoded() throws -> Data {
         try JSONFile.encoder().encode(self)
     }
-
-    static func decoded(from data: Data) throws -> SentNote {
-        try JSONFile.decoder().decode(SentNote.self, from: data)
-    }
 }
 
 extension SentNote: Codable {
@@ -65,14 +61,67 @@ public struct SentNotesJournal: Sendable {
     public static let folderName = "SentNotes"
     /// More than this waiting means the app has not run for a long time; the sheet stops adding.
     public static let maxPending = 256
-    /// Leftovers older than this are removed by `sweep`.
-    static let staleAge: TimeInterval = 60 * 60
 
-    public let directory: URL
+    private let journal: Journal<SentNote>
+
+    public var directory: URL { journal.directory }
 
     /// Creates the folder if needed, excluded from backup.
     public init(root: URL) throws {
-        directory = root.appending(path: Self.folderName, directoryHint: .isDirectory)
+        journal = try Journal(root: root, folderName: Self.folderName, maxPending: Self.maxPending)
+    }
+
+    func fileURL(_ id: UUID) -> URL {
+        journal.fileURL(id)
+    }
+
+    /// Extension only. Returns false, writing nothing, when `maxPending` notes are already
+    /// waiting. Throws `alreadyExists` for an id already recorded, which is left as it was.
+    @discardableResult
+    public func record(_ note: SentNote) throws -> Bool {
+        try journal.record(note)
+    }
+
+    /// App only. The notes waiting, oldest first, and the names of files that could not be read.
+    public func pending() -> (notes: [SentNote], unreadable: [String]) {
+        let pending = journal.pending()
+        return (pending.records, pending.unreadable)
+    }
+
+    /// App only. A note that is not there is fine.
+    public func remove(_ id: UUID) throws {
+        try journal.remove(id)
+    }
+
+    /// App only, at launch: removes temporary files and unreadable notes older than an hour.
+    /// Returns how many it removed.
+    @discardableResult
+    public func sweep(now: Date = .now) -> Int {
+        journal.sweep(now: now)
+    }
+}
+
+extension SentNote: JournalRecord {}
+
+/// What a journal keeps: one record per share, named by the share's job id.
+protocol JournalRecord: Codable, Sendable {
+    var id: UUID { get }
+    var sentAt: Date { get }
+}
+
+/// The files behind `SentNotesJournal` and `SentFilesJournal`: `<folder>/<id>.json`, one per
+/// record, written once by the sheet and read, then deleted, by the app.
+struct Journal<Record: JournalRecord>: Sendable {
+    /// Leftovers older than this are removed by `sweep`.
+    static var staleAge: TimeInterval { 60 * 60 }
+
+    let directory: URL
+    let maxPending: Int
+
+    /// Creates the folder if needed, excluded from backup.
+    init(root: URL, folderName: String, maxPending: Int) throws {
+        directory = root.appending(path: folderName, directoryHint: .isDirectory)
+        self.maxPending = maxPending
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
@@ -88,15 +137,14 @@ public struct SentNotesJournal: Sendable {
         directory.appending(path: ".\(id.uuidString).tmp", directoryHint: .notDirectory)
     }
 
-    /// Extension only. Returns false, writing nothing, when `maxPending` notes are already
-    /// waiting. Throws `alreadyExists` for an id already recorded, which is left as it was.
-    @discardableResult
-    public func record(_ note: SentNote) throws -> Bool {
-        guard pendingNames().count < Self.maxPending else { return false }
-        let temporary = temporaryURL(note.id)
-        try note.encoded().write(to: temporary)
+    /// False, writing nothing, when `maxPending` records are already waiting. Throws
+    /// `alreadyExists` for an id already recorded, which is left as it was.
+    func record(_ record: Record) throws -> Bool {
+        guard pendingNames().count < maxPending else { return false }
+        let temporary = temporaryURL(record.id)
+        try JSONFile.encoder().encode(record).write(to: temporary)
         do {
-            guard try renameExclusive(temporary, to: fileURL(note.id)) else { throw OutboxError.notFound(note.id) }
+            guard try renameExclusive(temporary, to: fileURL(record.id)) else { throw OutboxError.notFound(record.id) }
         } catch {
             try? FileManager.default.removeItem(at: temporary)
             throw error
@@ -104,27 +152,33 @@ public struct SentNotesJournal: Sendable {
         return true
     }
 
-    /// App only. The notes waiting, oldest first, and the names of files that could not be read.
-    public func pending() -> (notes: [SentNote], unreadable: [String]) {
-        var notes: [SentNote] = []
+    /// The records waiting, oldest first, and the names of files that could not be read.
+    func pending() -> (records: [Record], unreadable: [String]) {
+        var records: [Record] = []
         var unreadable: [String] = []
         for name in pendingNames() {
             let stem = String(name.dropLast(".json".count))
             guard let id = UUID(uuidString: stem), id.uuidString == stem,
                   let data = try? Data(contentsOf: directory.appending(path: name, directoryHint: .notDirectory)),
-                  let note = try? SentNote.decoded(from: data), note.id == id
+                  let record = try? JSONFile.decoder().decode(Record.self, from: data), record.id == id
             else {
                 unreadable.append(name)
                 continue
             }
-            notes.append(note)
+            records.append(record)
         }
-        notes.sort { ($0.sentAt, $0.id.uuidString) < ($1.sentAt, $1.id.uuidString) }
-        return (notes, unreadable)
+        records.sort { ($0.sentAt, $0.id.uuidString) < ($1.sentAt, $1.id.uuidString) }
+        return (records, unreadable)
     }
 
-    /// App only. A note that is not there is fine.
-    public func remove(_ id: UUID) throws {
+    /// Whether a record for `id` is there, read or not.
+    func contains(_ id: UUID) -> Bool {
+        var info = stat()
+        return lstat(fileURL(id).path, &info) == 0
+    }
+
+    /// A record that is not there is fine.
+    func remove(_ id: UUID) throws {
         let path = fileURL(id).path
         if unlink(path) == 0 { return }
         let code = errno
@@ -132,10 +186,8 @@ public struct SentNotesJournal: Sendable {
         throw OutboxError.posix(operation: "unlink", path: path, code: code)
     }
 
-    /// App only, at launch: removes temporary files and unreadable notes older than an hour.
-    /// Returns how many it removed.
-    @discardableResult
-    public func sweep(now: Date = .now) -> Int {
+    /// Removes temporary files and unreadable records older than `staleAge`. Returns how many.
+    func sweep(now: Date) -> Int {
         let unreadable = Set(pending().unreadable)
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         var removed = 0
@@ -148,7 +200,7 @@ public struct SentNotesJournal: Sendable {
         return removed
     }
 
-    /// `<id>.json` files: dot files are the extension's work in progress.
+    /// `<id>.json` files: dot files are the sheet's work in progress.
     private func pendingNames() -> [String] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         return names.filter { !$0.hasPrefix(".") && $0.hasSuffix(".json") }.sorted()
