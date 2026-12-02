@@ -56,12 +56,19 @@ struct WarpService: WireWarp.SimpleServiceProtocol {
     func startTransfer(request: WireOpRef, response: RPCWriter<WirePiece>, context: ServerContext) async throws {
         let job = try await session.beginSending(request)
         var sent: UInt64 = 0
+        // The piece about to go out, before compression (zero for folders and links).
+        var payload = 0
         var lastReport = ContinuousClock.now
         do {
             try await PieceSource(plan: job.plan, blockSize: job.blockSize, compress: job.compress).run(
                 isCancelled: { job.stop.isSet },
-                progress: { sent += UInt64($0) },
+                progress: {
+                    sent += UInt64($0)
+                    payload = $0
+                },
                 emit: { piece in
+                    job.delivery?.willWrite(payload: payload)
+                    payload = 0
                     try await response.write(piece)
                     try await job.afterPiece()
                     if ContinuousClock.now - lastReport > .milliseconds(250) {

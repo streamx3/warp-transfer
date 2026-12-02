@@ -316,11 +316,11 @@ extension WarpSession {
             return false
         }
         emitTransfer(t)
-        let id = job.id, stop = job.stop, limit = stallLimit, settle = deliverySettle
+        let id = job.id, stop = job.stop, limit = stallLimit, firstRead = firstReadLimit, settle = deliverySettle
         // Before the handler can end the stream: its trailers may have to wait for the receiver.
         delivery.holdTrailersIfNeeded()
         t.delivery = Task { [weak self] in
-            let outcome = await delivery.wait(stallLimit: limit, settle: settle)
+            let outcome = await delivery.wait(stallLimit: limit, firstReadLimit: firstRead, settle: settle)
             // A receiver that stops resets the stream, then says so (StopTransfer, which ends
             // this wait): give that a moment to land before calling it a cut.
             if outcome == .cut { try? await Task.sleep(for: .milliseconds(500)) }

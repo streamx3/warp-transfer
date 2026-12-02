@@ -20,12 +20,25 @@ final class ServerConnections: Sendable {
 
     private struct State {
         var connections: [ObjectIdentifier: any Channel] = [:]
+        /// One per connection: its held streams share it (`ConnectionPinger`).
+        var pingers: [ObjectIdentifier: ConnectionPinger] = [:]
         /// Oldest first: a peer may ask for one op on more than one stream.
         var streams: [Key: [Delivery]] = [:]
         var closed = false
     }
 
     private let state = Mutex(State())
+
+    /// The limit our TLS server puts on control frames from a client (PING, SETTINGS and a few
+    /// rarer ones, acknowledgements included); past it the client's connection ends with
+    /// ENHANCE_YOUR_CALM, and every transfer on it fails. gRPC Swift's default is 200 in 10 s.
+    /// The acknowledgements of our own pings count (`ConnectionPinger`, at most 48 in 10 s), and
+    /// so do upstream's keepalive pings (one per 10 s), its BDP pings while data flows to it,
+    /// and its SETTINGS: twice the default leaves room for a receiver whose BDP probing runs
+    /// hot during a large transfer beside held ones. The port asks for no client certificate,
+    /// so any host on the network can reach it: the limit stays, as each frame costs this side
+    /// a small reply at most, and 40 a second is no work to speak of.
+    static let controlFrameLimit = RateLimit(maxCount: 400, window: .seconds(10))
 
     /// Sets the transport's hooks, which get each accepted connection and stream.
     func install(in config: inout PosixServer.Config) {
@@ -35,22 +48,31 @@ final class ServerConnections: Sendable {
 
     private func accepted(_ channel: any Channel) -> EventLoopFuture<Void> {
         let key = ObjectIdentifier(channel)
+        let pinger = ConnectionPinger(connection: channel)
         let added = state.withLock { state in
             guard !state.closed else { return false }
             state.connections[key] = channel
+            state.pingers[key] = pinger
             return true
         }
         // A connection accepted after `closeAll` is refused.
         guard added else { return channel.eventLoop.makeFailedFuture(ChannelError.ioOnClosedChannel) }
         channel.closeFuture.whenComplete { [self] _ in
-            state.withLock { _ = $0.connections.removeValue(forKey: key) }
+            pinger.close()
+            state.withLock { state in
+                state.connections[key] = nil
+                state.pingers[key] = nil
+            }
         }
         return channel.eventLoop.makeSucceededVoidFuture()
     }
 
     private func opened(_ stream: any Channel) -> EventLoopFuture<Void> {
-        stream.eventLoop.makeCompletedFuture {
-            let delivery = Delivery(stream: stream)
+        let pinger = stream.parent.flatMap { connection in
+            state.withLock { $0.pingers[ObjectIdentifier(connection)] }
+        }
+        return stream.eventLoop.makeCompletedFuture {
+            let delivery = Delivery(stream: stream, pinger: pinger)
             let pipeline = stream.pipeline.syncOperations
             try pipeline.addHandler(StreamWatch(delivery), position: .first)
             try pipeline.addHandler(RequestWatch(owner: self, delivery: delivery), position: .last)
@@ -90,6 +112,99 @@ final class ServerConnections: Sendable {
             return Array(state.connections.values)
         }
         for channel in all { channel.close(promise: nil) }
+    }
+
+    /// Tests: the pings sent so far on the connections open now, summed.
+    var pingsSent: Int { state.withLock { $0.pingers.values.reduce(0) { $0 + $1.sent } } }
+}
+
+/// The PINGs that make a grpc-core receiver write the window updates a held send waits for
+/// (`Delivery.holdTrailers`): one sequence per connection, however many of its streams hold.
+///
+/// Every ping is acknowledged, and our server counts the acknowledgements against its limit on
+/// control frames from a client (`ServerConnections.controlFrameLimit`), together with the
+/// receiver's own pings and SETTINGS. Past the limit it ends the connection, which fails every
+/// transfer on it, and upstream deletes their partial items. Upstream runs several receives at
+/// once on its one channel to us, so pings per stream would add up: eight held sends pinging
+/// every 50 ms would pass even our raised limit within three seconds.
+///
+/// A ping goes out every `interval` while any stream of the connection holds and the connection
+/// has budget for it: `burst` pings to begin with, one more every `refill`, never more than
+/// `burst` saved up. That is at most `burst` + 10 s / `refill`, 48, in any 10 s, however holds
+/// come and go: about a quarter of gRPC Swift's default limit, an eighth of ours. A hold on a
+/// connection that has rested is followed every 50 ms for about a second, which covers a small
+/// send; then every 350 ms, which a long hold (thousands of files at about 2 ms each) does not
+/// notice. The state lives as long as the connection, so back-to-back holds share the budget.
+final class ConnectionPinger: Sendable {
+    static let interval = TimeAmount.milliseconds(50)
+    static let burst = 20
+    static let refill = TimeAmount.milliseconds(350)
+    /// The most pings in any 10 s.
+    static let windowCap = burst + Int(TimeAmount.seconds(10).nanoseconds / refill.nanoseconds)
+
+    private struct State {
+        /// Streams holding now, and whether a tick is scheduled.
+        var holds = 0, running = false, closed = false
+        /// The budget, in time: a ping costs `refill`; it grows as time passes, up to `burst`
+        /// pings' worth, from when it was last brought up to date (`at`).
+        var allowance: Int64
+        var at: NIODeadline
+        var sent = 0
+    }
+
+    private let connection: any Channel
+    private let state: Mutex<State>
+    private static let capacity = Int64(burst) * refill.nanoseconds
+    private static let pingData = HTTP2PingData(withInteger: 0x5741_5250_5452_4E53)
+
+    init(connection: any Channel) {
+        self.connection = connection
+        state = Mutex(State(allowance: Self.capacity, at: .now()))
+    }
+
+    var sent: Int { state.withLock { $0.sent } }
+
+    /// A stream begins to hold: pings go out until every hold has ended (`end`).
+    func begin() {
+        let start = state.withLock { s in
+            s.holds += 1
+            guard !s.running, !s.closed else { return false }
+            s.running = true
+            return true
+        }
+        if start { connection.eventLoop.execute { self.tick() } }
+    }
+
+    func end() { state.withLock { $0.holds -= 1 } }
+
+    /// The connection has closed.
+    func close() { state.withLock { $0.closed = true } }
+
+    /// On the connection's event loop: a ping if the budget allows, then the next tick, while
+    /// any stream holds.
+    private func tick() {
+        let now = NIODeadline.now()
+        let (ping, next) = state.withLock { s -> (Bool, TimeAmount?) in
+            guard s.holds > 0, !s.closed else {
+                s.running = false
+                return (false, nil)
+            }
+            s.allowance = min(Self.capacity, s.allowance + (now - s.at).nanoseconds)
+            s.at = now
+            let cost = Self.refill.nanoseconds
+            guard s.allowance >= cost else { return (false, max(Self.interval, .nanoseconds(cost - s.allowance))) }
+            s.allowance -= cost
+            s.sent += 1
+            return (true, Self.interval)
+        }
+        // Written to the connection, so it passes the gRPC server's connection handler, which
+        // ignores an ack it did not ask for. A grpc-core client counts no ping strikes
+        // (chttp2's frame_ping.cc).
+        if ping {
+            connection.writeAndFlush(HTTP2Frame(streamID: .rootStream, payload: .ping(Self.pingData, ack: false)),
+                                     promise: nil)
+        }
+        if let next { connection.eventLoop.scheduleTask(in: next) { self.tick() } }
     }
 }
 
@@ -132,7 +247,8 @@ enum ReceiverKind: Sendable, Equatable {
 
 /// Where the gRPC messages of a stream end, in the bytes of its DATA frames: parsed from their
 /// 5-byte prefixes as they are written. Keeps the last `capacity` ends, which is more than a
-/// settle ever needs (`Delivery.settle(for:)` reaches its cap long before).
+/// settle ever needs (`Delivery.settle(for:)` reaches its cap long before), and what each of
+/// those messages carries before compression, as its writer tells (`expect`).
 struct MessageLog: Sendable {
     static let capacity = 8192
     /// DATA bytes seen, and messages ended.
@@ -141,9 +257,20 @@ struct MessageLog: Sendable {
     /// Something not parsed as messages was written: every tail then counts as unbounded.
     private var broken = false
     private var headerSeen = 0, length: UInt64 = 0, bodyLeft: UInt64 = 0
-    /// Message `n` ends at `ends[n % capacity]`; filled as messages end, as most streams carry
-    /// only a few.
+    /// Message `n` ends at `ends[n % capacity]` and carried `payloads[n % capacity]` bytes
+    /// uncompressed (zero when not told); filled as messages end, as most streams carry only a
+    /// few.
     private var ends: [UInt64] = []
+    private var payloads: [UInt64] = []
+    /// What the writer told of messages not yet seen to end, oldest from `next` on. As long as
+    /// the writer is ahead of the event loop, which is not long but for a writer that ignores
+    /// back-pressure (tests).
+    private var expected: [UInt64] = [], next = 0
+
+    /// The stream's writer, before it writes each message, in order: what the message carries
+    /// before compression, which its receiver's app has to write. A compressed block of zeros,
+    /// a whole MiB to that app, takes about 1 KiB on the wire.
+    mutating func expect(payload: UInt64) { expected.append(payload) }
 
     mutating func scan(_ data: IOData) {
         guard case .byteBuffer(let buffer) = data else {
@@ -177,23 +304,44 @@ struct MessageLog: Sendable {
     }
 
     private mutating func ended() {
-        if ends.count < Self.capacity { ends.append(total) } else { ends[messages % Self.capacity] = total }
+        var payload: UInt64 = 0
+        if next < expected.count {
+            payload = expected[next]
+            next += 1
+            if next == expected.count {
+                expected.removeAll(keepingCapacity: true)
+                next = 0
+            } else if next >= 1024, next * 2 >= expected.count {
+                expected.removeFirst(next)
+                next = 0
+            }
+        }
+        if ends.count < Self.capacity {
+            ends.append(total)
+            payloads.append(payload)
+        } else {
+            ends[messages % Self.capacity] = total
+            payloads[messages % Self.capacity] = payload
+        }
         messages += 1
     }
 
-    /// The messages that end within the last `window` bytes, and the bytes from the start of the
-    /// first of them; nil when that reaches past what is kept, or the log is broken.
+    /// The messages that end within the last `window` bytes, and the bytes their receiver's app
+    /// has to take: those from the start of the first of them, or what they carry uncompressed
+    /// if that is more. Nil when that reaches past what is kept, or the log is broken.
     func tail(within window: UInt64) -> (messages: Int, bytes: UInt64)? {
         guard !broken else { return nil }
         let cut = total - min(total, window)
         var count = 0
+        var payload: UInt64 = 0
         while count < messages {
             guard count < Self.capacity else { return nil }
-            let end = ends[(messages - 1 - count) % Self.capacity]
-            if end <= cut { return (count, total - end) }
+            let i = (messages - 1 - count) % Self.capacity
+            if ends[i] <= cut { return (count, max(total - ends[i], payload)) }
+            payload += payloads[i]
             count += 1
         }
-        return (count, total)
+        return (count, max(total, payload))
     }
 }
 
@@ -221,7 +369,8 @@ final class Delivery: Sendable {
         /// The connection closed before the receiver acknowledged everything, or, for a held
         /// send, before its settle was over.
         case connectionLost
-        /// The receiver took nothing for `stallLimit`.
+        /// The receiver took nothing for `stallLimit`, or, held, began to read nothing within
+        /// `firstReadLimit`.
         case stalled
         /// The wait was cancelled; the stream was reset if it was still open.
         case stopped
@@ -229,6 +378,9 @@ final class Delivery: Sendable {
 
     let stream: any Channel
     private let connection: (any Channel)?
+    /// The connection's; nil if it was not seen accepted, and a hold then waits for whatever
+    /// the receiver writes next (its keepalive pings, at least every 10 s for upstream).
+    private let pinger: ConnectionPinger?
 
     private struct Flow {
         /// Set from the stream's pipeline: whether it raised an error, and whether it has ended.
@@ -249,9 +401,10 @@ final class Delivery: Sendable {
     private let log = Mutex(MessageLog())
     private let backPressureHidden = Mutex(false)
 
-    init(stream: any Channel) {
+    init(stream: any Channel, pinger: ConnectionPinger? = nil) {
         self.stream = stream
         connection = stream.parent
+        self.pinger = pinger
     }
 
     /// Tests: the stream's handlers no longer hear that it stopped taking writes (`StreamWatch`),
@@ -308,12 +461,13 @@ final class Delivery: Sendable {
     /// `base` and what may be left of the last messages (`settle(for:)`). For other receivers but
     /// gRPC Swift, then a settle computed from what they may not have read, from `fallbackFloor`
     /// to `fallbackCap`.
-    /// Fails once the receiver has made no progress for `stallLimit`. Cancelling resets the
+    /// Fails once the receiver has made no progress for `stallLimit`; a held one that has not
+    /// begun to read, once `firstReadLimit` has passed (`holdTrailers`). Cancelling resets the
     /// stream if it is still open; once a hold has released the trailers, only after a grace.
-    func wait(stallLimit: Duration, settle base: Duration) async -> Outcome {
+    func wait(stallLimit: Duration, firstReadLimit: Duration, settle base: Duration) async -> Outcome {
         let (kind, held) = flow.withLock { ($0.kind, $0.held) }
         if held {
-            if let failed = await holdTrailers(stallLimit: stallLimit) { return failed }
+            if let failed = await holdTrailers(stallLimit: stallLimit, firstReadLimit: firstReadLimit) { return failed }
             return await afterRelease(stallLimit: stallLimit, settle: base + settle(for: kind))
         }
         let outcome = await acknowledged(stallLimit: stallLimit)
@@ -379,10 +533,16 @@ final class Delivery: Sendable {
     /// more than it got only to a reader waiting for bytes it does not have: having taken every
     /// message before (chttp2's flow_control.cc, `DesiredAnnounceSize`; normally 5 more, the
     /// prefix of a next message, once its app has taken the last one and asks for another). It
-    /// sends those updates lazily, with whatever it writes next, so a PING every `pingInterval`
-    /// makes it write. Nil once released; otherwise why the hold failed, and the stream has been
-    /// reset or has ended.
-    private func holdTrailers(stallLimit: Duration) async -> Outcome? {
+    /// sends those updates lazily, with whatever it writes next, so the connection's pings
+    /// (`ConnectionPinger`) make it write. Nil once released; otherwise why the hold failed, and
+    /// the stream has been reset or has ended.
+    ///
+    /// Credits that stop moving for `stallLimit` fail it, but only once there were any: grpc-core
+    /// gives a stream no window until its app asks for a first message, and upstream first
+    /// deletes what the transfer will overwrite (`clean_existing_files`, a whole folder tree
+    /// perhaps), so a send that fit in the window is all written long before then. Until the
+    /// first credit, `firstReadLimit` bounds the wait instead.
+    private func holdTrailers(stallLimit: Duration, firstReadLimit: Duration) async -> Outcome? {
         // Every piece the handler wrote was handed to the event loop before it returned; once
         // the loop has run them through `StreamWatch`, `sent` is the stream's total.
         _ = try? await stream.eventLoop.submit {}.get()
@@ -396,16 +556,14 @@ final class Delivery: Sendable {
             flow.withLock { $0.released = false }
             return outcome
         }
+        // The release follows the receiver's app within a ping interval and a round trip.
+        pinger?.begin()
+        defer { pinger?.end() }
         let clock = ContinuousClock()
         let start = clock.now
-        var nextPing = start
         var credited = flow.withLock { $0.credited }
         var moved = start
         while true {
-            if clock.now >= nextPing {
-                ping()
-                nextPing = clock.now + Self.pingInterval(after: clock.now - start)
-            }
             guard (try? await Task.sleep(for: Self.pollInterval)) != nil else { return fail(.stopped) }
             let f = flow.withLock { (ended: $0.ended, errored: $0.errored, sent: $0.sent, credited: $0.credited) }
             // Ended without our trailers: reset, or its connection closed.
@@ -417,26 +575,10 @@ final class Delivery: Sendable {
             if f.credited != credited {
                 credited = f.credited
                 moved = clock.now
-            } else if clock.now - moved >= stallLimit {
+            } else if f.credited == 0 ? clock.now - start >= firstReadLimit : clock.now - moved >= stallLimit {
                 return fail(.stalled)
             }
         }
-    }
-
-    /// 50 ms for two seconds, then 200 ms: the release follows the receiver's app within a ping
-    /// interval and a round trip, for a 17-byte frame and its ack. A grpc-core client counts no
-    /// ping strikes (chttp2's frame_ping.cc).
-    private static func pingInterval(after elapsed: Duration) -> Duration {
-        elapsed < .seconds(2) ? .milliseconds(50) : .milliseconds(200)
-    }
-
-    private static let pingData = HTTP2PingData(withInteger: 0x5741_5250_5452_4E53)
-
-    /// Written to the connection, so it passes the gRPC server's connection handler, which
-    /// ignores an ack it did not ask for.
-    private func ping() {
-        connection?.writeAndFlush(HTTP2Frame(streamID: .rootStream, payload: .ping(Self.pingData, ack: false)),
-                                  promise: nil)
     }
 
     /// The trailers' part of `wait`: until the stream has ended cleanly and the connection's
@@ -481,6 +623,11 @@ final class Delivery: Sendable {
         let kind = ReceiverKind(userAgent: userAgent)
         flow.withLock { $0.kind = kind }
     }
+
+    /// The handler, before it writes each piece, in order: the bytes the piece carries before
+    /// compression, which the receiver's app writes and the settle prices (`MessageLog.expect`).
+    /// The handler is the stream's only writer, so its messages reach `StreamWatch` in this order.
+    func willWrite(payload bytes: Int) { log.withLock { $0.expect(payload: UInt64(bytes)) } }
 
     /// From the event loop, for every DATA payload written.
     fileprivate func wrote(_ payload: HTTP2Frame.FramePayload.Data) {

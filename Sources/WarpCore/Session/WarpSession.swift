@@ -74,6 +74,12 @@ public actor WarpSession {
     /// or while a grpc-core receiver's app reads, in the window it gives back. Twice the
     /// keepalive's 15 s, which ends a peer that is gone; this ends one that is stuck.
     var stallLimit: Duration = .seconds(30)
+    /// How long a send held for a grpc-core receiver (`Delivery.holdTrailers`) may wait for its
+    /// app to begin reading, before `stallLimit` applies: ten times that. Upstream first deletes
+    /// what the transfer will overwrite, which for a large folder tree on a slow disk can take
+    /// minutes, and its gRPC gives no window back meanwhile. A peer that is gone is ended sooner
+    /// by the keepalive, and `stop()` waits no longer than `drainTimeout` for it.
+    var firstReadLimit: Duration = .seconds(300)
     /// How long a send to a grpc-core receiver stays connected after its trailers were
     /// acknowledged, before it is finished, on top of what may be left of its last messages
     /// (`Delivery.settle(for:)`): its app had taken every message before them when they were
@@ -266,6 +272,8 @@ public actor WarpSession {
                 privateKey: .bytes(Array(id.privateKeyPEM.utf8), format: .pem)),
             config: .defaults {
                 $0.connection.keepalive = Keepalive.server
+                // Room for the acks of the pings that held sends need (`ConnectionPinger`).
+                $0.http2.rateLimits.controlFrames = ServerConnections.controlFrameLimit
                 warpConnections.install(in: &$0)
             })
         let warp = RunningServer(transport: warpTransport, services: [WarpService(session: self)],
