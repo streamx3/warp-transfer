@@ -152,11 +152,23 @@ final class Gate: Sendable {
 
 /// Two complete sessions talking over loopback TLS, connected by address (no DNS-SD).
 @Suite(.serialized) struct LoopbackTests {
+    /// Port pairs for test sessions: one sequence per test process from a random even base, so no
+    /// two sessions of a run share a pair. Random picks did, about once in 10,000 pairs (seen
+    /// 2026-12-02): B could not bind, and A's registration reached A's own server.
+    private static let nextPort = Mutex(UInt16.random(in: 20000...30000) & ~1)
+
+    static func takePortPair() -> UInt16 {
+        nextPort.withLock { next in
+            defer { next = next >= 40000 ? 20000 : next + 2 }
+            return next
+        }
+    }
+
     static func makeSession(_ name: String, code: String = "LoopbackGroup", autoAccept: Bool = false,
                             overwrite: Bool = false, compression: Bool = true,
                             minimumFreeSpace: UInt64 = 64 << 20,
                             onEvent: (@Sendable (WarpEvent) -> Void)? = nil) throws -> (WarpSession, URL, UInt16) {
-        let port = UInt16.random(in: 20000...40000) & ~1
+        let port = takePortPair()
         let downloads = FileManager.default.temporaryDirectory.appendingPathComponent("warpcore-\(name)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
         let config = WarpConfiguration(groupCode: code, displayName: "Test \(name)", userName: name.lowercased(),
