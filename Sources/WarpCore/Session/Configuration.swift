@@ -39,6 +39,21 @@ public struct WarpConfiguration: Sendable {
     public var flushDelay: Double
     /// Keep free on the destination volume, in bytes, beyond each offer's size.
     public var minimumFreeSpace: UInt64
+    /// Take offers and text messages from peers. Off for a session that only sends and is about to
+    /// go (the iOS share sheet's): an offer or a note left there would vanish with it, so both are
+    /// refused with UNAVAILABLE "not receiving" (`WarpSession.notReceiving`) and nothing is kept.
+    ///
+    /// What the sender shows depends on the sender. This core fails the send, or the note, at
+    /// once, and `DirectNote` counts the note as refused. Upstream marks a note failed at once
+    /// too, but it makes its offer call on a thread pool and never looks at the answer
+    /// (src/remote.py:338-344, 640-643): its row stays "Waiting for approval" until it sees this
+    /// session go, and then fails as "Connection has been lost" (src/remote.py:662-671).
+    public var acceptsIncoming: Bool
+    /// Restart when this device's addresses change, so that the certificate names the new ones.
+    /// A restart makes a new certificate and binds the ports again, which a short-lived session
+    /// holding another process's ports (the share sheet's) must not do: with this off, the change
+    /// is reported on `WarpSession.addressChanges` instead, and the caller decides.
+    public var restartsOnNetworkChange: Bool
 
     public init(groupCode: String,
                 displayName: String,
@@ -56,7 +71,9 @@ public struct WarpConfiguration: Sendable {
                 addressOverride: [IPAddress]? = nil,
                 bindAddress: String? = nil,
                 flushDelay: Double = 3,
-                minimumFreeSpace: UInt64 = 64 << 20) {
+                minimumFreeSpace: UInt64 = 64 << 20,
+                acceptsIncoming: Bool = true,
+                restartsOnNetworkChange: Bool = true) {
         self.groupCode = groupCode
         self.displayName = displayName
         self.userName = userName
@@ -74,6 +91,8 @@ public struct WarpConfiguration: Sendable {
         self.bindAddress = bindAddress
         self.flushDelay = flushDelay
         self.minimumFreeSpace = minimumFreeSpace
+        self.acceptsIncoming = acceptsIncoming
+        self.restartsOnNetworkChange = restartsOnNetworkChange
     }
 
     public var isInsecureGroupCode: Bool { GroupKey(code: groupCode).isInsecureDefault }

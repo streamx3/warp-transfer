@@ -14,6 +14,17 @@ public actor WarpSession {
     public nonisolated let events: AsyncStream<WarpEvent>
     public nonisolated let connectID: ConnectID
     let eventSink: AsyncStream<WarpEvent>.Continuation
+    /// With `WarpConfiguration.restartsOnNetworkChange` off: this device's usable addresses, each
+    /// time they change while the session runs (after a 2 s debounce), in place of the restart.
+    /// The certificate and the announcement keep naming the addresses the session started with,
+    /// so a caller that cannot restart (the share sheet) hands its work off. Nothing is sent
+    /// while the setting is on. Single-consumer like `events`; only the newest few are kept for a
+    /// consumer that is behind. A separate stream rather than a `WarpEvent` case, so that the
+    /// apps' exhaustive switches over `WarpEvent` are unaffected.
+    public nonisolated let addressChanges: AsyncStream<[String]>
+    let addressSink: AsyncStream<[String]>.Continuation
+    /// The latch and the channels `abortNow()` closes from any thread.
+    nonisolated let termination = Termination()
     var configuration: WarpConfiguration
     let store: WarpStateStore
 
@@ -41,6 +52,11 @@ public actor WarpSession {
     var announceVariant = false
     /// When our real (post-flush) DNS-SD record went out; nil while the flush dance runs.
     var announcedAt: Date?
+    /// The addresses last seen by the address-change check, with `restartsOnNetworkChange` off:
+    /// each change is reported once (`addressChanges`).
+    var seenAddresses: Set<IPAddress> = []
+    /// This device's usable addresses now. Tests replace it to fake a network change.
+    var currentAddresses: @Sendable () -> [IPAddress] = { NetworkInterfaces.usableAddresses().map(\.address) }
 
     // Peers and transfers
     var peerTable: [ConnectID: PeerRecord] = [:]
@@ -60,6 +76,12 @@ public actor WarpSession {
     /// piece it hands to gRPC. Does nothing; tests replace it to slow or hold a receiver so that
     /// sent data piles up in flight, or a sender so that it is still writing when stopped.
     var afterPiece: @Sendable () async throws -> Void = {}
+    /// Awaited by every send once its files have been read, before it offers them. Does nothing;
+    /// tests replace it to hold a send in `.calculating`, as a folder of many files does.
+    var afterPlan: @Sendable () async -> Void = {}
+    /// Awaited by every incoming offer before it is looked at. Does nothing; tests replace it to
+    /// hold an offer in flight, as upstream's checks and notification do.
+    var beforeOffer: @Sendable () async -> Void = {}
     /// Tests: every send ignores its stream's back-pressure (`Delivery.hideBackPressure`).
     var ignoresBackPressure = false
     /// How long `stop()` lets sends whose every piece is written finish delivering before it cuts
@@ -93,6 +115,9 @@ public actor WarpSession {
         var sink: AsyncStream<WarpEvent>.Continuation!
         events = AsyncStream(bufferingPolicy: .unbounded) { sink = $0 }
         eventSink = sink
+        var addressSink: AsyncStream<[String]>.Continuation!
+        addressChanges = AsyncStream(bufferingPolicy: .bufferingNewest(4)) { addressSink = $0 }
+        self.addressSink = addressSink
         self.configuration = configuration
         self.store = store
         groupKey = GroupKey(code: configuration.groupCode)
@@ -128,6 +153,11 @@ public actor WarpSession {
         case .running, .starting: return
         default: break
         }
+        guard !termination.isTerminated else {
+            log("Not starting: this session was aborted.")
+            setStatus(.failed(Self.aborted))
+            return
+        }
         setStatus(.starting)
         groupKey = GroupKey(code: configuration.groupCode)
         if groupKey.isInsecureDefault {
@@ -135,11 +165,14 @@ public actor WarpSession {
         }
         do {
             try await startServers()
+            // Aborted while binding: its servers were closed, or refused before they bound.
+            guard !termination.isTerminated else { throw WarpError.notRunning }
         } catch {
             await stopServers()
-            setStatus(.failed(describe(error)))
+            setStatus(.failed(termination.isTerminated ? Self.aborted : describe(error)))
             return
         }
+        seenAddresses = Set(localAddresses.map(\.address))
         setStatus(.running(addresses: localAddresses.map { $0.address.description }))
         if configuration.useDiscovery { startDiscovery() }
         startPathMonitor()
@@ -172,6 +205,39 @@ public actor WarpSession {
         identity = nil
         setStatus(.stopped)
     }
+
+    /// Ends the session's use of the network now, from any thread, without waiting for the actor:
+    /// for a share extension's expiry handler, after which iOS may freeze or kill the process.
+    ///
+    /// - Sets a latch for good: `start()` no longer binds (it ends `.failed`), and no path dials,
+    ///   registers, retries a connection or restarts (`connect(toAddress:)`, `retry`, `send`
+    ///   and `sendText` throw `notRunning`).
+    /// - Closes every client connection the session made (its links to peers, its registration
+    ///   calls); a client that tries to connect again fails before any SYN leaves.
+    /// - Closes both listening sockets and every connection they accepted, which ends every
+    ///   StartTransfer stream mid-write and every held delivery with its pinger. A graceful stop
+    ///   is not enough: it lets running StartTransfer streams go on.
+    /// - Cuts each connection at the socket with a reset, not with a TLS close_notify, which would
+    ///   keep it open until the peer answered; grpc-core never does (`Channel.closeNow`).
+    /// - Returns once all of them have closed, so the ports are free to bind again and every peer
+    ///   has had its reset, or after 500 ms at the latest; it blocks the calling thread meanwhile.
+    ///   That takes about a millisecond unless an event loop is busy.
+    ///
+    /// The receiver sees its pull cut (upstream then removes the item in progress). Transfer
+    /// records are settled by a `stop()` that this queues on the actor, which also withdraws
+    /// DNS-SD; if the process is frozen first, the sockets are closed already.
+    public nonisolated func abortNow() {
+        termination.terminate(waitingAtMost: Self.abortWait)
+        Task { await self.stop() }
+    }
+
+    /// How long `abortNow` waits for the sockets to close. The expiry handler it runs in has no
+    /// documented budget; closing a socket on an idle event loop takes well under a millisecond.
+    static let abortWait: Duration = .milliseconds(500)
+    /// The reason in `.failed` for the status of a session started after `abortNow`, and for every
+    /// transfer the abort ended: what the cut connections raise ("I/O on closed channel", or a
+    /// cancellation that would read as the receiver's stop) says nothing true.
+    public static let aborted = "Aborted"
 
     /// Waits for every send's delivery (`TransferRecord.delivery`), cancelling those still
     /// running at `drainTimeout`, which resets their streams and fails them.
@@ -265,6 +331,13 @@ public actor WarpSession {
         }
 
         let warpConnections = ServerConnections()
+        let regConnections = ServerConnections()
+        // Before anything binds: an abort from now on closes them, and one before refuses them.
+        guard termination.adopt(warpConnections) else { throw WarpError.notRunning }
+        guard termination.adopt(regConnections) else {
+            termination.release(warpConnections)
+            throw WarpError.notRunning
+        }
         let warpTransport = PosixServer(
             address: address(configuration.port),
             transportSecurity: .tls(
@@ -281,7 +354,6 @@ public actor WarpSession {
         servers.append(warp)
         self.warpConnections = warpConnections
 
-        let regConnections = ServerConnections()
         let regTransport = PosixServer(address: address(configuration.authPort), transportSecurity: .plaintext,
                                        config: .defaults { regConnections.install(in: &$0) })
         let reg = RunningServer(transport: regTransport, services: [RegistrationService(session: self)],
@@ -299,6 +371,9 @@ public actor WarpSession {
         warpConnections = nil
         for s in running { s.shutdown() }
         for s in running { await s.finished() }
+        for case let s as RunningServer in running {
+            if let connections = s.connections { termination.release(connections) }
+        }
     }
 
     /// The certificate sealed with the group key, for RequestCertificate.
@@ -370,7 +445,8 @@ public actor WarpSession {
         monitor.start(queue: DispatchQueue(label: "warpcore.path"))
     }
 
-    /// Addresses changed: the certificate must name the new ones, so restart (debounced).
+    /// Addresses changed: the certificate must name the new ones, so restart (debounced), or
+    /// report it (`restartsOnNetworkChange`).
     private func networkChanged() {
         guard configuration.addressOverride == nil, case .running = status else { return }
         pathDebounce?.cancel()
@@ -381,8 +457,20 @@ public actor WarpSession {
         }
     }
 
-    private func restartIfAddressesChanged() async {
-        let now = Set(NetworkInterfaces.usableAddresses().map(\.address))
+    /// After a network change: restarts if this device's addresses changed, as the certificate
+    /// must name them; with `restartsOnNetworkChange` off, reports the change instead.
+    func restartIfAddressesChanged() async {
+        guard !termination.isTerminated else { return }
+        let now = Set(currentAddresses())
+        guard configuration.restartsOnNetworkChange else {
+            // Reported once per change, back to the old set included: the certificate still
+            // names the addresses the session started with, whatever they are now.
+            guard now != seenAddresses else { return }
+            seenAddresses = now
+            log("Network addresses changed; not restarting, as configured.")
+            addressSink.yield(now.map(\.description).sorted())
+            return
+        }
         guard now != Set(localAddresses.map(\.address)) else { return }
         log("Network addresses changed; restarting with a new certificate.")
         await stop()
@@ -399,6 +487,12 @@ public actor WarpSession {
         lastOpKey = max(lastOpKey + 1, Self.uptimeKey())
         return lastOpKey
     }
+
+    /// The key the next offer would get, taken now: it is never handed out again in this session,
+    /// and `SendOptions(reuseKey:)` accepts it. For a caller that must record the key before the
+    /// offer goes out (the share sheet writes it into its job before it offers), so that whoever
+    /// picks the job up later knows which row the receiver may be showing.
+    public func reserveOfferKey() -> UInt64 { nextOpKey() }
 
     /// Takes `key`, handed out by an earlier run in this boot (`SendOptions.reuseKey`), so that
     /// `nextOpKey` never hands it out again. False for a key ahead of both the clock and every

@@ -21,12 +21,15 @@ struct PieceSource {
 
     /// Calls `emit` for every frame. `progress` receives uncompressed payload byte counts: each
     /// file frame's, just before `emit` gets that frame. Returns early, without error, when
-    /// `isCancelled` reports true.
+    /// `isCancelled` reports true. Returns true once `emit` has had the last frame, false when it
+    /// returned early: a caller must not take an early return for a complete stream
+    /// (`TransferSnapshot.allWritten`).
+    @discardableResult
     func run(isCancelled: @Sendable () -> Bool,
              progress: (Int) -> Void,
-             emit: (WirePiece) async throws -> Void) async throws {
+             emit: (WirePiece) async throws -> Void) async throws -> Bool {
         for item in plan.items {
-            if isCancelled() { return }
+            if isCancelled() { return false }
             var piece = WirePiece()
             piece.path = item.relativePath
             piece.kind = item.kind.rawValue
@@ -52,7 +55,7 @@ struct PieceSource {
                 defer { try? handle.close() }
                 var first = true
                 while true {
-                    if isCancelled() { return }
+                    if isCancelled() { return false }
                     let block: Data
                     do {
                         block = try handle.read(upToCount: blockSize) ?? Data()
@@ -71,5 +74,6 @@ struct PieceSource {
                 }
             }
         }
+        return true
     }
 }

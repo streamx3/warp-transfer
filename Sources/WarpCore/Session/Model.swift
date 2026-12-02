@@ -152,17 +152,40 @@ public struct TransferSnapshot: Sendable, Hashable, Identifiable {
     public var savedItems: [URL]
     /// Rolling average since the transfer started.
     public var bytesPerSecond: Double
+    /// Outgoing only: the latest attempt handed every piece to gRPC. Set before the receiver has
+    /// them, and whether the stream then ended normally or not. A send that ended without it was
+    /// cut before its end was written: the receiver cannot have kept it all, and both our
+    /// receivers and upstream remove what they had of an item cut short. One that ended with it
+    /// but not `deliveryConfirmed` may have arrived.
+    public var allWritten: Bool
+    /// Outgoing only: `.finished` by an exact rule, as far as the receiver's gRPC lets this side
+    /// tell. Either the receiver is grpc-core 1.48 or later (upstream Warpinator 2.x) and its
+    /// window updates showed that its app had taken every piece before the trailers went out,
+    /// or it is gRPC Swift (our apps; also a client that names no user-agent), which reads on
+    /// after the connection ends, and its TCP stack acknowledged everything after the trailers.
+    ///
+    /// False for a send `.finished` only by a best-effort settle: any other receiver (grpc-java,
+    /// so Warpinator for Android, older grpc-core, anything unknown) gets its trailers once
+    /// everything is written, and the send is finished once its TCP stack has acknowledged
+    /// everything and a pause computed from what its app may not have read has passed
+    /// (`Delivery.settle(for:)`). Nothing on the wire tells whether its app has written it all,
+    /// so a caller that must not claim more than it knows (the share sheet's "Sent") says "Not
+    /// confirmed; it may have arrived" for such a send. A send that cannot be followed at all
+    /// fails rather than finishing.
+    public var deliveryConfirmed: Bool
 
     public init(id: TransferID, direction: TransferDirection, peerName: String, title: String,
                 mimeType: String = "application/octet-stream", topLevelNames: [String] = [], itemCount: UInt64 = 1,
                 totalBytes: UInt64 = 0, bytesTransferred: UInt64 = 0, state: TransferState,
                 startedAt: Date = Date(), wouldOverwrite: Bool = false, insufficientSpace: Bool = false,
-                savedItems: [URL] = [], bytesPerSecond: Double = 0) {
+                savedItems: [URL] = [], bytesPerSecond: Double = 0, allWritten: Bool = false,
+                deliveryConfirmed: Bool = false) {
         self.id = id; self.direction = direction; self.peerName = peerName; self.title = title
         self.mimeType = mimeType; self.topLevelNames = topLevelNames; self.itemCount = itemCount
         self.totalBytes = totalBytes; self.bytesTransferred = bytesTransferred; self.state = state
         self.startedAt = startedAt; self.wouldOverwrite = wouldOverwrite
         self.insufficientSpace = insufficientSpace; self.savedItems = savedItems; self.bytesPerSecond = bytesPerSecond
+        self.allWritten = allWritten; self.deliveryConfirmed = deliveryConfirmed
     }
 
     public var progress: Double {

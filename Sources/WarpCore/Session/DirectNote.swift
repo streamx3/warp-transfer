@@ -133,11 +133,75 @@ public enum DirectNote {
         if case .failure(let error) = outcome { throw error }
     }
 
+    /// Whether `target` would take a send from `ident` as far as its certificate tells, without
+    /// sending anything: the steps of `send` up to the call. It fetches the certificate from the
+    /// registration port, opens it with the group code and, when `target.hostname` is set, checks
+    /// that it names that host. Nothing is sent but the certificate request, no port is bound,
+    /// and no TLS connection is made.
+    ///
+    /// A share sheet asks this before it binds its app's ports: a laptop asleep or gone, another
+    /// group code, or another device at the address then settles in about two seconds with
+    /// nothing held. Like `send`, it runs on one event loop thread of its own, ended in the
+    /// background once its client has closed, so it leaves no thread behind.
+    ///
+    /// Throws `unsupportedVersion` for anything but api v2 (no I/O), `invalidRequest` for a target
+    /// that cannot be dialled or an empty ident (no I/O), `wrongGroupCode`, `differentDevice`,
+    /// and `unreachable` for everything else: no answer within `timeout`, a refused connection, a
+    /// box that is not a certificate, or a cancelled caller. A longer `timeout` than
+    /// `certificateBudget` (2 s) buys nothing: the certificate request is all there is to wait
+    /// for, and the check settles at that budget at the latest.
+    public static func check(as ident: ConnectID, hostname: String = HostName.current(), to target: Target,
+                             groupCode: String, timeout: Duration = .seconds(2)) async throws(DirectNoteError) {
+        let ip = try validated(ident: ident, target: target)
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        // Its own deadline, not only the request's: a request cut at its budget is reported only
+        // after its client has shut down (`RegistrationCall.once`, up to `closeGrace` more on a
+        // connection that was accepted and then said nothing), and the timer must not wait for
+        // that.
+        let deadline = ContinuousClock.now + min(timeout, certificateBudget)
+        let key = GroupKey(code: groupCode)
+        let settled = Settled()
+        let work = Task {
+            let result = await certificate(at: ip, target: target, hostname: hostname, key: key,
+                                           deadline: deadline, group: group)
+            settled.settle(result.map { _ in () })
+        }
+        let timer = Task {
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard !Task.isCancelled else { return }
+            settled.settle(.failure(.timedOut(mayHaveArrived: false)))
+            work.cancel()
+        }
+        let outcome = await withTaskCancellationHandler {
+            await settled.value()
+        } onCancel: {
+            settled.settle(.failure(.timedOut(mayHaveArrived: false)))
+            work.cancel()
+        }
+        timer.cancel()
+        DirectTrace.note("check: settled", before: deadline)
+        Task.detached {
+            await work.value
+            try? await group.shutdownGracefully()
+        }
+        switch outcome {
+        case .success: return
+        // Nothing is sent either way: for a check, no answer is the device being out of reach.
+        case .failure(.timedOut): throw .unreachable("no answer in time")
+        case .failure(let error): throw error
+        }
+    }
+
     /// The address to dial, or why nothing can be sent. No I/O.
     static func validated(_ text: String, ident: ConnectID, target: Target) throws(DirectNoteError) -> IPAddress {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw .invalidRequest("the message is empty")
         }
+        return try validated(ident: ident, target: target)
+    }
+
+    /// `validated` without a message, for `check`.
+    static func validated(ident: ConnectID, target: Target) throws(DirectNoteError) -> IPAddress {
         guard !ident.rawValue.isEmpty else { throw .invalidRequest("no identity to send as") }
         // A v1 peer has no registration port; its certificate comes over UDP.
         guard target.apiVersion == "2", target.authPort != 0 else { throw .unsupportedVersion(target.apiVersion) }
@@ -147,12 +211,11 @@ public enum DirectNote {
         return ip
     }
 
-    /// Certificate, channel, call. Every client it makes is shut down before it returns; the
-    /// call's outcome goes to `settle` before the channel is closed.
-    private static func attempt(_ text: String, as ident: ConnectID, hostname: String, at ip: IPAddress,
-                                target: Target, key: GroupKey, deadline: ContinuousClock.Instant,
-                                group: any EventLoopGroup, progress: Progress,
-                                settle: @Sendable (Result<Void, DirectNoteError>) -> Void) async -> Result<Void, DirectNoteError> {
+    /// The certificate at `ip`, opened with `key`, and checked to name `target.hostname` when that
+    /// is set. Its client is shut down before it returns. Shared by `send` and `check`.
+    private static func certificate(at ip: IPAddress, target: Target, hostname: String, key: GroupKey,
+                                    deadline: ContinuousClock.Instant,
+                                    group: any EventLoopGroup) async -> Result<String, DirectNoteError> {
         let pem: String
         do {
             let remaining = deadline - .now
@@ -176,6 +239,20 @@ public enum DirectNote {
             guard found.caseInsensitiveCompare(expected) == .orderedSame else {
                 return .failure(.differentDevice(found: WarpSession.bounded(found)))
             }
+        }
+        return .success(pem)
+    }
+
+    /// Certificate, channel, call. Every client it makes is shut down before it returns; the
+    /// call's outcome goes to `settle` before the channel is closed.
+    private static func attempt(_ text: String, as ident: ConnectID, hostname: String, at ip: IPAddress,
+                                target: Target, key: GroupKey, deadline: ContinuousClock.Instant,
+                                group: any EventLoopGroup, progress: Progress,
+                                settle: @Sendable (Result<Void, DirectNoteError>) -> Void) async -> Result<Void, DirectNoteError> {
+        let pem: String
+        switch await certificate(at: ip, target: target, hostname: hostname, key: key, deadline: deadline, group: group) {
+        case .success(let found): pem = found
+        case .failure(let error): return .failure(error)
         }
 
         let link: PeerLink
@@ -248,6 +325,10 @@ public enum DirectNote {
             return .refused(.unknownSender)
         case .failedPrecondition:
             return .refused(.notConnected)
+        // This core's receivers that take nothing (`WarpConfiguration.acceptsIncoming`): a share
+        // sheet's session, refusing before it looks at the note.
+        case .unavailable where e.message == WarpSession.notReceiving:
+            return .refused(.other(WarpSession.bounded(describe(e))))
         // Upstream, for an ident it does not know. Any other INTERNAL may come after the note
         // was stored.
         case .internalError where e.message == upstreamUnknownSender:

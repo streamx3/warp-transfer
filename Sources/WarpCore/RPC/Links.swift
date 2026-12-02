@@ -67,11 +67,22 @@ final class ClientChannels: Sendable {
 
     /// Closes every channel, and any made later.
     func closeAll() {
-        let all = state.withLock { state in
+        for channel in closeForGood() { channel.close(promise: nil) }
+    }
+
+    /// `closeAll`, for an abort: each connection is cut at the socket rather than closed over TLS
+    /// (`Channel.closeNow`). Returns the channels being closed, for a caller that waits for them.
+    func closeAllNow() -> [any Channel] {
+        let all = closeForGood()
+        for channel in all { channel.closeNow() }
+        return all
+    }
+
+    private func closeForGood() -> [any Channel] {
+        state.withLock { state in
             state.closed = true
             return Array(state.open.values)
         }
-        for channel in all { channel.close(promise: nil) }
     }
 }
 
@@ -127,10 +138,13 @@ final class PeerLink: Sendable {
     let handle: ClientHandle<PosixClient>
     let warp: WireWarp.Client<PosixClient>
 
-    /// `channels`: for a link that will be ended with `shutdown` (`DirectNote`).
+    /// `channels`: for a link that will be ended with `shutdown` (`DirectNote`), or whose
+    /// connections an abort must be able to close (`Termination.clients`). `ownsChannels` false
+    /// for channels shared with other clients (the session's): `shutdown` then leaves them alone,
+    /// as closing them for good at its cutoff would end every other client's too.
     init(address: IPAddress, port: UInt16, certificatePEM: String,
          eventLoopGroup: any EventLoopGroup = .singletonMultiThreadedEventLoopGroup,
-         channels: ClientChannels? = nil) throws {
+         channels: ClientChannels? = nil, ownsChannels: Bool = true) throws {
         let transport = try PosixClient(
             target: resolvableTarget(address, port: port),
             transportSecurity: .tls { tls in
@@ -153,7 +167,7 @@ final class PeerLink: Sendable {
         self.address = address
         self.port = port
         self.certificatePEM = certificatePEM
-        handle = ClientHandle(transport: transport, channels: channels)
+        handle = ClientHandle(transport: transport, channels: ownsChannels ? channels : nil)
         warp = WireWarp.Client(wrapping: handle.client)
     }
 
@@ -176,9 +190,12 @@ final class PeerLink: Sendable {
 
 /// Short-lived plaintext client for the registration service.
 enum RegistrationCall {
-    static func with<R: Sendable>(_ address: IPAddress, port: UInt16,
+    /// `channels`: where the client's TCP channels are kept, so that a session's `abortNow` can
+    /// close them (`Termination.clients`).
+    static func with<R: Sendable>(_ address: IPAddress, port: UInt16, channels: ClientChannels? = nil,
                                    _ body: @Sendable (WireWarpRegistration.Client<PosixClient>) async throws -> R) async throws -> R {
-        let transport = try PosixClient(target: resolvableTarget(address, port: port), transportSecurity: .plaintext)
+        let transport = try PosixClient(target: resolvableTarget(address, port: port), transportSecurity: .plaintext,
+                                        config: .defaults { channels?.install(in: &$0) })
         let handle = ClientHandle(transport: transport)
         defer { handle.close() }
         return try await body(WireWarpRegistration.Client(wrapping: handle.client))

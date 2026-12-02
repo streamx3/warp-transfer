@@ -40,6 +40,8 @@ struct WarpService: WireWarp.SimpleServiceProtocol {
     }
 
     func processTransferOpRequest(request: WireOffer, context: ServerContext) async throws -> WireNothing {
+        let hold = await session.beforeOffer
+        await hold()
         try await session.offerReceived(request)
         return WireNothing()
     }
@@ -59,8 +61,10 @@ struct WarpService: WireWarp.SimpleServiceProtocol {
         // The piece about to go out, before compression (zero for folders and links).
         var payload = 0
         var lastReport = ContinuousClock.now
+        // False when a stop ended the run before its last piece: the stream is incomplete.
+        let complete: Bool
         do {
-            try await PieceSource(plan: job.plan, blockSize: job.blockSize, compress: job.compress).run(
+            complete = try await PieceSource(plan: job.plan, blockSize: job.blockSize, compress: job.compress).run(
                 isCancelled: { job.stop.isSet },
                 progress: {
                     sent += UInt64($0)
@@ -87,7 +91,8 @@ struct WarpService: WireWarp.SimpleServiceProtocol {
         // Every piece is handed to gRPC, not yet delivered: the trailers follow once this returns
         // (for a grpc-core receiver, once its app has read every piece), and the session reports
         // the transfer finished only when the receiver has it all.
-        guard await session.sendWritten(job, bytes: sent), await job.delivery?.trailersReleased() ?? true else {
+        guard await session.sendWritten(job, bytes: sent, complete: complete),
+              await job.delivery?.trailersReleased() ?? true else {
             // Stopped: say so in-band. Ending with OK would let the receiver keep a truncated file.
             throw RPCError(code: .cancelled, message: "stopped by sender")
         }

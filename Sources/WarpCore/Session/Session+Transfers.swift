@@ -41,6 +41,9 @@ final class TransferRecord {
     var urls: [URL] = []
     /// Outgoing only: what it was sent with, kept for `retry`.
     var options = SendOptions()
+    /// Outgoing only: asked before each pull starts (`WarpSession.send(_:to:options:mayStart:)`);
+    /// kept for `retry`.
+    var mayStart: (@Sendable () -> Bool)?
     /// Outgoing only: whether the latest offer said zlib. StartTransfer streams by this, not by
     /// the setting now: a receiver offered zlib asks for it and inflates every chunk.
     var offeredZlib = false
@@ -143,16 +146,33 @@ extension WarpSession {
     // MARK: Sending
 
     /// Offers files and folders to a connected peer. Returns once the offer is delivered;
-    /// the data flows when the peer accepts.
+    /// the data flows when the peer accepts. Returns without offering anything when the transfer
+    /// was cancelled, or the session stopped, while its files were being read: the record says so.
     @discardableResult
     public func send(_ urls: [URL], to peer: ConnectID) async throws -> TransferID {
         try await send(urls, to: peer, options: SendOptions())
     }
 
     /// `send(_:to:)` with `options`: the key to offer under, and whether to offer compression.
+    ///
+    /// `mayStart`, when given, is asked each time the receiver accepts (its StartTransfer call),
+    /// before a byte is read or sent, and a `retry` asks it again. True starts the pull. False
+    /// refuses it: the transfer becomes `.cancelledBySender`, and the receiver's call is answered
+    /// UNAVAILABLE "offer withdrawn" with nothing sent, which both upstream and our receivers take
+    /// as a failed transfer. It is how a caller that withdraws an offer on its own schedule (the
+    /// share sheet, which may be ending) makes sure no pull starts after it has given up: the
+    /// closure and the caller's withdrawal decide under one lock of the caller's, and the
+    /// session's own state cannot change in between.
+    ///
+    /// It runs synchronously on the session's actor, between the checks that the offer still
+    /// waits and the record becoming `.transferring`, so no cancel, stop or second StartTransfer
+    /// can come in between. It therefore holds the session up while it runs: it may do a little
+    /// I/O (the sheet writes and syncs its job file, a few milliseconds), but it must not wait for
+    /// anything that waits for the session, which would never come.
     @discardableResult
-    public func send(_ urls: [URL], to peer: ConnectID, options: SendOptions) async throws -> TransferID {
-        guard case .running = status, !stopping else { throw WarpError.notRunning }
+    public func send(_ urls: [URL], to peer: ConnectID, options: SendOptions,
+                     mayStart: (@Sendable () -> Bool)? = nil) async throws -> TransferID {
+        guard case .running = status, !stopping, !termination.isTerminated else { throw WarpError.notRunning }
         guard let p = peerTable[peer] else { throw WarpError.unknownPeer }
         guard p.snapshot.state == .online, p.link != nil else { throw WarpError.peerNotOnline }
         guard !urls.isEmpty else { throw WarpError.nothingToSend }
@@ -179,6 +199,7 @@ extension WarpSession {
             savedItems: [], bytesPerSecond: 0))
         t.urls = urls
         t.options = options
+        t.mayStart = mayStart
         transferTable[id] = t
         emitTransfer(t)
         try await prepareAndOffer(t)
@@ -190,21 +211,32 @@ extension WarpSession {
         guard let t = transferTable[id], t.snapshot.direction == .outgoing, !t.snapshot.state.isActive else {
             throw WarpError.unknownTransfer
         }
-        guard !stopping else { throw WarpError.notRunning }
+        guard !stopping, !termination.isTerminated else { throw WarpError.notRunning }
         guard peerTable[id.peer]?.snapshot.state == .online else { throw WarpError.peerNotOnline }
         t.snapshot.bytesTransferred = 0
+        t.snapshot.allWritten = false
+        t.snapshot.deliveryConfirmed = false
         t.transferStarted = nil
         t.stop = StopFlag()
         setTransferState(t, .calculating)
         try await prepareAndOffer(t)
     }
 
+    /// Reads the files and offers them. The record is `.calculating` while the files are read,
+    /// which is a suspension: a `cancel`, a stop of the session or a peer's cancel can end the
+    /// record meanwhile, and then nothing is offered (`stillCalculating`). Otherwise the offer
+    /// would go out after its record said it never would, and an auto-accepting receiver would
+    /// pull it.
     private func prepareAndOffer(_ t: TransferRecord) async throws {
         let urls = t.urls
+        // This attempt's: `cancel` sets it, and `retry` and a pull replace it.
+        let attempt = t.stop
         let plan: OutgoingPlan
         do {
             plan = try await Task.detached { try OutgoingPlan.build(urls: urls) }.value
+            await afterPlan()
         } catch {
+            guard stillCalculating(t, attempt) else { return }
             let message = switch error as? OutgoingPlan.BuildError {
             case .notFound(let p): "Not found: \(p)"
             case .unreadable(let p, let e): "Cannot read \(p): \(String(cString: strerror(e)))"
@@ -213,6 +245,10 @@ extension WarpSession {
             }
             setTransferState(t, .failed(message))
             throw WarpError.fileError(message)
+        }
+        guard stillCalculating(t, attempt) else {
+            log("Not offering \(t.snapshot.title): it ended while its files were read")
+            return
         }
         t.plan = plan
         t.snapshot.title = plan.title
@@ -248,18 +284,47 @@ extension WarpSession {
             }
             throw WarpError.rpcFailed(describe(error))
         }
+        // Withdrawn while the offer was on its way: the CancelTransferOpRequest went out at once,
+        // on a stream of its own, and may have overtaken the offer. Upstream handles each call on
+        // a thread of its own and lists the offer only after its checks and its notification
+        // (src/server.py:617-618, src/ops.py:239-271), and it drops a cancel for an op it does
+        // not list (src/server.py:627-631): its row would wait for an Accept that nothing can
+        // honour. So it is said again, now that the offer has been taken. Twice is harmless to
+        // upstream and to our receivers. Upstream lists the offer from its main loop, just after
+        // answering, so a cancel can still beat that by a hair; then its row ends when this
+        // session does ("Connection has been lost").
+        if t.stop === attempt, attempt.isSet, t.snapshot.state == .cancelledBySender {
+            let ref = opRef(t.snapshot.id.key)
+            _ = try? await link.warp.cancelTransferOpRequest(ref, options: .timeout(Self.withdrawAgainTimeout))
+        }
     }
 
-    /// StartTransfer arrived: the peer accepted one of our offers.
+    /// Whether `t` is still the attempt `prepareAndOffer` started, still reading its files.
+    private func stillCalculating(_ t: TransferRecord, _ attempt: StopFlag) -> Bool {
+        t.stop === attempt && !attempt.isSet && t.snapshot.state == .calculating
+    }
+
+    /// How long `prepareAndOffer` waits for the peer to take a cancel said again.
+    static let withdrawAgainTimeout: Duration = .seconds(2)
+
+    /// StartTransfer arrived: the peer accepted one of our offers. The record's `mayStart` has
+    /// the last word, here on the actor (`send(_:to:options:mayStart:)`).
     func beginSending(_ ref: WireOpRef) throws -> SendJob {
         let id = TransferID(peer: ConnectID(rawValue: ref.ident), key: ref.opKey)
         guard let t = transferTable[id], t.snapshot.direction == .outgoing, let plan = t.plan,
               t.snapshot.state == .waitingForPermission else {
             throw RPCError(code: .notFound, message: "no such pending transfer")
         }
+        if let mayStart = t.mayStart, !mayStart() {
+            setTransferState(t, .cancelledBySender)
+            log("Refused the pull of \(t.snapshot.title): the offer was withdrawn")
+            throw RPCError(code: .unavailable, message: Self.offerWithdrawn)
+        }
         t.stop = StopFlag()
         t.transferStarted = Date()
         t.snapshot.bytesTransferred = 0
+        t.snapshot.allWritten = false
+        t.snapshot.deliveryConfirmed = false
         setTransferState(t, .transferring)
         let delivery = warpConnections?.take(ident: ref.ident, opKey: ref.opKey)
         if ignoresBackPressure { delivery?.hideBackPressure() }
@@ -280,7 +345,11 @@ extension WarpSession {
         // A stop from either side has already set the final state.
         guard t.snapshot.state == .transferring else { emitTransfer(t); return }
         if let error {
-            if Self.isCancellation(error) {
+            if termination.isTerminated {
+                // Our own abort cut the stream; what it raised ("I/O on closed channel", or a
+                // cancellation that would read as the receiver's stop) says nothing true.
+                setTransferState(t, .failed(Self.aborted))
+            } else if Self.isCancellation(error) {
                 setTransferState(t, .stoppedByReceiver)
             } else {
                 setTransferState(t, .failed(describe(error)))
@@ -292,13 +361,18 @@ extension WarpSession {
         }
     }
 
-    /// The StartTransfer handler for `job` has handed its last piece to gRPC. True when it should
-    /// end the stream normally, which a stop since then rules out; for a grpc-core receiver only
-    /// once its delivery releases the trailers (`Delivery.trailersReleased`). Decided here, on
-    /// the actor, so that a session stop either fails the send first or leaves it to its
-    /// delivery. The record stays `.transferring` until the receiver has everything
-    /// (`deliveryEnded`).
-    func sendWritten(_ job: SendJob, bytes: UInt64) -> Bool {
+    /// The StartTransfer handler for `job` has stopped writing: after its last piece (`complete`),
+    /// or early, because a stop from either side or the session's own cut the run short
+    /// (`PieceSource.run`). True when it should end the stream normally, which a stop since then
+    /// rules out; for a grpc-core receiver only once its delivery releases the trailers
+    /// (`Delivery.trailersReleased`). Decided here, on the actor, so that a session stop either
+    /// fails the send first or leaves it to its delivery. The record stays `.transferring` until
+    /// the receiver has everything (`deliveryEnded`).
+    ///
+    /// `allWritten` is set only for a complete run: a send stopped partway through was not all
+    /// written, whatever ends it, and the receiver removes what it had of it.
+    func sendWritten(_ job: SendJob, bytes: UInt64, complete: Bool) -> Bool {
+        if complete, let t = transferTable[job.id], t.stop === job.stop { t.snapshot.allWritten = true }
         guard !job.stop.isSet else {
             sendEnded(job.id, bytes: bytes, error: nil)
             return false
@@ -334,8 +408,19 @@ extension WarpSession {
         t.delivery = nil
         // A stop from either side has set the final state already.
         guard t.snapshot.state == .transferring, !stop.isSet else { return }
+        // Cut by our own abort: whatever the delivery saw of it is our doing, and nothing can
+        // tell the peer any more. A delivery that ended before the abort keeps its outcome.
+        if termination.isTerminated, outcome != .delivered, outcome != .settled {
+            setTransferState(t, .failed(Self.aborted))
+            return
+        }
         switch outcome {
         case .delivered:
+            t.snapshot.deliveryConfirmed = true
+            setTransferState(t, .finished)
+        case .settled:
+            // Finished as before, but only by the settle: nothing exact says the receiver's app
+            // has it all (`TransferSnapshot.deliveryConfirmed`).
             setTransferState(t, .finished)
         case .cut:
             setTransferState(t, .failed("The transfer was cut off before the other device had all of it"))
@@ -358,8 +443,13 @@ extension WarpSession {
 
     // MARK: Receiving
 
-    /// ProcessTransferOpRequest: a peer offers us something.
+    /// ProcessTransferOpRequest: a peer offers us something. A session that takes nothing
+    /// (`WarpConfiguration.acceptsIncoming` off) refuses every offer first, with UNAVAILABLE
+    /// "not receiving", and keeps nothing.
     func offerReceived(_ offer: WireOffer) throws {
+        guard configuration.acceptsIncoming else {
+            throw RPCError(code: .unavailable, message: Self.notReceiving)
+        }
         // Nothing would end it: the stop has failed every offer already.
         guard !stopping else { throw RPCError(code: .unavailable, message: "stopping") }
         let peer = ConnectID(rawValue: offer.op.ident)
@@ -674,6 +764,7 @@ extension WarpSession {
     /// scheduled only when no offered name was taken (or overwriting is off), so it never
     /// agreed to an overwrite, and a name taken since then is kept as it is.
     func accept(_ id: TransferID, automaticallyFor revision: Int?) async {
+        guard !termination.isTerminated else { return }
         guard let t = transferTable[id], t.snapshot.direction == .incoming,
               t.snapshot.state == .waitingForPermission, t.task == nil, let offer = t.offer else { return }
         if let revision {
@@ -709,12 +800,17 @@ extension WarpSession {
 
     /// Declines an incoming offer.
     public func decline(_ id: TransferID) async {
+        await decline(id, rpcTimeout: Self.defaultRPCTimeout)
+    }
+
+    /// `decline`, telling the peer within `rpcTimeout`.
+    func decline(_ id: TransferID, rpcTimeout: Duration) async {
         guard let t = transferTable[id], t.snapshot.direction == .incoming,
               t.snapshot.state == .waitingForPermission else { return }
         setTransferState(t, .cancelledByReceiver)
         let ref = opRef(id.key)
         if let link = peerTable[id.peer]?.link {
-            _ = try? await link.warp.cancelTransferOpRequest(ref, options: .timeout(.seconds(10)))
+            _ = try? await link.warp.cancelTransferOpRequest(ref, options: .timeout(rpcTimeout))
         }
     }
 
@@ -826,38 +922,66 @@ extension WarpSession {
 
     // MARK: Cancelling and stopping
 
-    /// Withdraws an outgoing offer, declines an incoming one, or stops a running transfer.
-    public func cancel(_ id: TransferID) async {
-        guard let t = transferTable[id] else { return }
+    /// Withdraws an outgoing offer, declines an incoming one, or stops a running transfer, and
+    /// returns the state the transfer ended in; nil for a transfer this session does not hold.
+    ///
+    /// The state changes at once, before the peer is told: a StartTransfer arriving meanwhile
+    /// finds the offer withdrawn. Telling the peer (CancelTransferOpRequest, or StopTransfer for a
+    /// running transfer) waits at most `rpcTimeout`, and its outcome changes nothing here: a peer
+    /// that never answers costs `rpcTimeout`, not more. A transfer that has ended already is left
+    /// as it is, with no call, and its state returned: a send that `.finished` stays finished,
+    /// and one refused by its `mayStart` stays `.cancelledBySender` (its receiver's pull was
+    /// answered "offer withdrawn" then).
+    ///
+    /// The state returned is final. A send cancelled while its files are still being read
+    /// (`.calculating`) is never offered, and the peer is not told, as it has heard of nothing;
+    /// one cancelled while its offer is on its way is withdrawn again once the peer has taken the
+    /// offer (`prepareAndOffer`).
+    @discardableResult
+    public func cancel(_ id: TransferID, rpcTimeout: Duration = WarpSession.defaultRPCTimeout) async -> TransferState? {
+        guard let t = transferTable[id] else { return nil }
         let link = peerTable[id.peer]?.link
         switch (t.snapshot.direction, t.snapshot.state) {
         case (.incoming, .waitingForPermission):
-            await decline(id)
-        case (.outgoing, .waitingForPermission), (.outgoing, .calculating):
+            await decline(id, rpcTimeout: rpcTimeout)
+        case (.outgoing, .calculating):
+            // No offer has gone out for this attempt: the files are still being read, and
+            // nothing is offered once this is set (`prepareAndOffer`). Nothing to tell the peer.
+            t.stop.set()
+            setTransferState(t, .cancelledBySender)
+        case (.outgoing, .waitingForPermission):
+            // Marks the attempt withdrawn: if the offer is still on its way, `prepareAndOffer`
+            // says this again once it has been taken.
+            t.stop.set()
             setTransferState(t, .cancelledBySender)
             let ref = opRef(id.key)
-            _ = try? await link?.warp.cancelTransferOpRequest(ref, options: .timeout(.seconds(10)))
+            _ = try? await link?.warp.cancelTransferOpRequest(ref, options: .timeout(rpcTimeout))
         case (.outgoing, .transferring):
             t.stop.set()
             t.delivery?.cancel()
             t.delivery = nil
             setTransferState(t, .stoppedBySender)
-            await sendStop(id, link: link)
+            await sendStop(id, link: link, rpcTimeout: rpcTimeout)
         case (.incoming, .transferring):
             t.stop.set()
             t.task?.cancel()
             setTransferState(t, .stoppedByReceiver)
-            await sendStop(id, link: link)
+            await sendStop(id, link: link, rpcTimeout: rpcTimeout)
         default:
-            return
+            break
         }
+        // The record itself: it may have been forgotten from the table meanwhile.
+        return t.snapshot.state
     }
 
-    private func sendStop(_ id: TransferID, link: PeerLink?) async {
+    /// How long `cancel` and `decline` wait for the peer to hear of it, by default.
+    public static let defaultRPCTimeout: Duration = .seconds(10)
+
+    private func sendStop(_ id: TransferID, link: PeerLink?, rpcTimeout: Duration) async {
         var halt = WireHalt()
         halt.op = opRef(id.key)
         halt.failed = false
-        _ = try? await link?.warp.stopTransfer(halt, options: .timeout(.seconds(10)))
+        _ = try? await link?.warp.stopTransfer(halt, options: .timeout(rpcTimeout))
     }
 
     /// CancelTransferOpRequest from the peer: it withdrew or declined an offer.
@@ -902,6 +1026,7 @@ extension WarpSession {
     // MARK: Text
 
     public func sendText(_ text: String, to peer: ConnectID) async throws {
+        guard !termination.isTerminated else { throw WarpError.notRunning }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw WarpError.nothingToSend }
         guard let p = peerTable[peer] else { throw WarpError.unknownPeer }
         guard p.snapshot.state == .online, let link = p.link else { throw WarpError.peerNotOnline }
@@ -951,9 +1076,15 @@ extension WarpSession {
             && !(t.snapshot.state == .transferring && t.delivery != nil) {
             t.stop.set()
             t.task?.cancel()
-            setTransferState(t, .failed(reason))
+            setTransferState(t, .failed(termination.isTerminated ? Self.aborted : reason))
         }
     }
+
+    /// What a session that takes nothing answers an offer or a note with
+    /// (`WarpConfiguration.acceptsIncoming`), as UNAVAILABLE.
+    public static let notReceiving = "not receiving"
+    /// What a pull refused by its `mayStart` is answered with, as UNAVAILABLE.
+    public static let offerWithdrawn = "offer withdrawn"
 
     static let maxTopLevelNames = 100_000
     static let maxItemsPerOffer: UInt64 = 10_000_000

@@ -137,7 +137,7 @@ extension WarpSession {
         closeLink(record)
         record.generation = nextGeneration()
         record.nudged = false
-        guard case .running = status else { return }
+        guard case .running = status, !termination.isTerminated else { return }
         let generation = record.generation
         record.snapshot.state = .connecting
         emitPeer(record)
@@ -285,12 +285,13 @@ extension WarpSession {
     /// discovery queries only to themselves, so a peer that started after us may never have
     /// seen our announcement; this is the protocol's own manual-registration path.
     func nudge(_ id: ConnectID, _ generation: Int, _ target: DialTarget) async {
-        guard let r = isCurrent(id, generation), !r.nudged, target.authPort != 0, target.apiVersion != "1" else { return }
+        guard let r = isCurrent(id, generation), !r.nudged, target.authPort != 0, target.apiVersion != "1",
+              !termination.isTerminated else { return }
         r.nudged = true
         let presence = ourPresence(towards: target.address)
         log("\(target.hostname) has not connected back; registering with it directly.")
         do {
-            _ = try await RegistrationCall.with(target.address, port: target.authPort) {
+            _ = try await RegistrationCall.with(target.address, port: target.authPort, channels: termination.clients) {
                 try await $0.registerService(presence, options: .timeout(.seconds(5)))
             }
         } catch {
@@ -302,13 +303,15 @@ extension WarpSession {
 
     nonisolated func runConnection(_ id: ConnectID, generation: Int) async {
         var failures = 0
-        while !Task.isCancelled {
+        // An aborted session dials no more, whatever its loops were doing (`abortNow`).
+        while !Task.isCancelled, !termination.isTerminated {
             guard let target = await dialTarget(id, generation) else { return }
             await setPeerState(id, generation, .connecting)
             var link: PeerLink?
             do {
                 let pem = try await fetchCertificate(target)
-                let l = try PeerLink(address: target.address, port: target.port, certificatePEM: pem)
+                let l = try PeerLink(address: target.address, port: target.port, certificatePEM: pem,
+                                     channels: termination.clients, ownsChannels: false)
                 link = l
                 guard try await installLink(id, generation, l) else { l.close(); return }
                 try await proveChannel(l)
@@ -351,12 +354,13 @@ extension WarpSession {
     }
 
     nonisolated func fetchCertificate(_ target: DialTarget) async throws -> String {
+        guard !termination.isTerminated else { throw WarpError.notRunning }
         let sealed: String
         if target.apiVersion == "1" || target.authPort == 0 {
             sealed = try await LegacyRegistration.request(target.address, port: target.port)
         } else {
             let query = CertificateRequest.query(asking: target.address, hostname: await configuration.hostname)
-            sealed = try await RegistrationCall.with(target.address, port: target.authPort) {
+            sealed = try await RegistrationCall.with(target.address, port: target.authPort, channels: termination.clients) {
                 try await $0.requestCertificate(query, options: .timeout(.seconds(5))).box
             }
         }
@@ -459,7 +463,13 @@ extension WarpSession {
     /// proves nothing: RegisterService is plaintext and makes one for any ident it is told, and
     /// the TLS port asks for no client certificate, so a host without the group code could
     /// otherwise register an ident and leave notes under it without end.
+    ///
+    /// A session that takes nothing (`WarpConfiguration.acceptsIncoming` off) refuses every note
+    /// first, with UNAVAILABLE "not receiving", and keeps nothing.
     func textReceived(_ note: WireNote) throws {
+        guard configuration.acceptsIncoming else {
+            throw RPCError(code: .unavailable, message: Self.notReceiving)
+        }
         let id = ConnectID(rawValue: note.ident)
         guard let peer = peerTable[id] else { throw RPCError(code: .notFound, message: "unknown sender") }
         guard hasChannel(to: note.ident) else { throw RPCError(code: .failedPrecondition, message: "not connected") }
@@ -573,12 +583,12 @@ extension WarpSession {
     /// Adds a peer by address, for networks where discovery does not reach.
     /// Accepts "ip", "ip:authPort", "[v6]:authPort" or a "warpinator://" URL.
     public func connect(toAddress text: String) async throws {
-        guard case .running = status else { throw WarpError.notRunning }
+        guard case .running = status, !termination.isTerminated else { throw WarpError.notRunning }
         guard let (ip, port) = Self.parseManualAddress(text) else { throw WarpError.invalidAddress(text) }
         let presence = ourPresence(towards: ip)
         let reply: WirePresence
         do {
-            reply = try await RegistrationCall.with(ip, port: port) {
+            reply = try await RegistrationCall.with(ip, port: port, channels: termination.clients) {
                 try await $0.registerService(presence, options: .timeout(.seconds(5)))
             }
         } catch {

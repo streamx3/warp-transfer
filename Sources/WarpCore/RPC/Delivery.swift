@@ -19,7 +19,11 @@ final class ServerConnections: Sendable {
     }
 
     private struct State {
+        /// The listening socket, from when it is made until it closes.
+        var listener: (any Channel)?
         var connections: [ObjectIdentifier: any Channel] = [:]
+        /// Connections accepted since the server started, for tests.
+        var accepted = 0
         /// One per connection: its held streams share it (`ConnectionPinger`).
         var pingers: [ObjectIdentifier: ConnectionPinger] = [:]
         /// Oldest first: a peer may ask for one op on more than one stream.
@@ -40,10 +44,30 @@ final class ServerConnections: Sendable {
     /// a small reply at most, and 40 a second is no work to speak of.
     static let controlFrameLimit = RateLimit(maxCount: 400, window: .seconds(10))
 
-    /// Sets the transport's hooks, which get each accepted connection and stream.
+    /// Sets the transport's hooks, which get the listening socket, and each accepted connection
+    /// and stream.
     func install(in config: inout PosixServer.Config) {
+        config.channelDebuggingCallbacks.onBindTCPListener = { [self] in listening($0) }
         config.channelDebuggingCallbacks.onAcceptTCPConnection = { [self] in accepted($0) }
         config.channelDebuggingCallbacks.onAcceptHTTP2Stream = { [self] in opened($0) }
+    }
+
+    /// Called before the socket is bound. Refused once `closeEverything` has run, which fails the
+    /// bind: a server aborted while it was starting never listens.
+    private func listening(_ channel: any Channel) -> EventLoopFuture<Void> {
+        let key = ObjectIdentifier(channel)
+        let added = state.withLock { state in
+            guard !state.closed else { return false }
+            state.listener = channel
+            return true
+        }
+        guard added else { return channel.eventLoop.makeFailedFuture(ChannelError.ioOnClosedChannel) }
+        channel.closeFuture.whenComplete { [self] _ in
+            state.withLock { state in
+                if let listener = state.listener, ObjectIdentifier(listener) == key { state.listener = nil }
+            }
+        }
+        return channel.eventLoop.makeSucceededVoidFuture()
     }
 
     private func accepted(_ channel: any Channel) -> EventLoopFuture<Void> {
@@ -53,6 +77,7 @@ final class ServerConnections: Sendable {
             guard !state.closed else { return false }
             state.connections[key] = channel
             state.pingers[key] = pinger
+            state.accepted += 1
             return true
         }
         // A connection accepted after `closeAll` is refused.
@@ -114,8 +139,30 @@ final class ServerConnections: Sendable {
         for channel in all { channel.close(promise: nil) }
     }
 
+    /// `closeAll`, and the listening socket too, at once; a socket bound later is refused
+    /// (`listening`). Each connection is cut at the socket, not closed over TLS, which would wait
+    /// for the peer (`Channel.closeNow`). Returns every channel being closed, so that the caller
+    /// can wait until the port is free and the connections are gone (`Termination`). A graceful
+    /// shutdown closes the listener too, but lets the streams it serves run on; this does not.
+    func closeEverything() -> [any Channel] {
+        let (listener, connections) = state.withLock { state in
+            state.closed = true
+            state.streams = [:]
+            return (state.listener, Array(state.connections.values))
+        }
+        listener?.close(promise: nil)
+        for channel in connections { channel.closeNow() }
+        return (listener.map { [$0] } ?? []) + connections
+    }
+
     /// Tests: the pings sent so far on the connections open now, summed.
     var pingsSent: Int { state.withLock { $0.pingers.values.reduce(0) { $0 + $1.sent } } }
+
+    /// Tests: the connections accepted since the server started.
+    var acceptedCount: Int { state.withLock { $0.accepted } }
+
+    /// Tests: the listening socket, while it is open.
+    var listenerForTest: (any Channel)? { state.withLock { $0.listener } }
 }
 
 /// The PINGs that make a grpc-core receiver write the window updates a held send waits for
@@ -361,9 +408,15 @@ struct MessageLog: Sendable {
 final class Delivery: Sendable {
     enum Outcome: Sendable, Equatable {
         /// The trailers went out and the receiver's TCP stack acknowledged every byte on the
-        /// connection; for a grpc-core receiver, its app had taken every message before that,
-        /// and other receivers but gRPC Swift were given a settle on top.
+        /// connection, and the rule for its kind says it has everything: a grpc-core receiver's
+        /// app had taken every message before the trailers were released (and its settle has
+        /// passed), and gRPC Swift reads on after the connection ends. Exact, as far as this side
+        /// can tell (`TransferSnapshot.deliveryConfirmed`).
         case delivered
+        /// As `delivered` for any other receiver (`ReceiverKind.other`): its TCP stack acknowledged
+        /// everything, then a settle computed from what its app may not have read has passed. A
+        /// best effort: nothing on the wire tells whether its app has it all.
+        case settled
         /// The stream was reset before its trailers went out.
         case cut
         /// The connection closed before the receiver acknowledged everything, or, for a held
@@ -460,7 +513,7 @@ final class Delivery: Sendable {
     /// grpc-core receiver, first until its app has taken every message (`holdTrailers`), then
     /// `base` and what may be left of the last messages (`settle(for:)`). For other receivers but
     /// gRPC Swift, then a settle computed from what they may not have read, from `fallbackFloor`
-    /// to `fallbackCap`.
+    /// to `fallbackCap`: that ends `settled`, not `delivered`, since nothing exact stands behind it.
     /// Fails once the receiver has made no progress for `stallLimit`; a held one that has not
     /// begun to read, once `firstReadLimit` has passed (`holdTrailers`). Cancelling resets the
     /// stream if it is still open; once a hold has released the trailers, only after a grace.
@@ -474,7 +527,7 @@ final class Delivery: Sendable {
         guard outcome == .delivered, kind != .grpcSwift else { return outcome }
         let pause = min(Self.fallbackCap, max(Self.fallbackFloor, base + settle(for: kind)))
         guard (try? await Task.sleep(for: pause)) != nil else { return .stopped }
-        return .delivered
+        return .settled
     }
 
     /// How long the receiver's app may still need once the stream is delivered.
