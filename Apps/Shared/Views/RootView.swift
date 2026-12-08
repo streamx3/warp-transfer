@@ -17,6 +17,14 @@ struct RootView: View {
                 .navigationTitle("Devices")
                 #if os(macOS)
                 .navigationSplitViewColumnWidth(min: 240, ideal: 290)
+                // The split view takes each column's minimum size from its content at a zero
+                // proposal. At zero width the banners' wrapping text (StatusBanner) is one glyph
+                // per line, thousands of points tall, so the sidebar claimed a minimum far taller
+                // than the window, and toggling the sidebar made AppKit loop until it raised
+                // "more Update Constraints in Window passes than there are views in the window".
+                // A minimum-only frame reports the proposal instead; the content is laid out at
+                // the column's real size as before.
+                .frame(minHeight: 0)
                 #endif
                 .toolbar { sidebarToolbar }
         } detail: {
