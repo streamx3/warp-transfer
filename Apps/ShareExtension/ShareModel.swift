@@ -166,6 +166,17 @@ final class ShareModel {
     @ObservationIgnored private var host = HostWatch()
     /// Stop was tapped: the pull is being cut (at most `DirectFileLimits.cancelRPC`).
     private(set) var stoppingFiles = false
+    /// The sheet waits for the app to leave the network (`askAppToLeave`).
+    @ObservationIgnored private var askingApp = false
+    /// The app posted app.left-network while the sheet waited.
+    @ObservationIgnored private var appLeftNetwork = false
+    /// Cancel was tapped while the sheet waited.
+    @ObservationIgnored private var cancelledWhileAsking = false
+    /// Held from the start of that wait until the share is handed off or settled (`end`), or a
+    /// send's own activity takes over: the staging one may have ended at once when staging
+    /// finished before Send, and without time a sheet may be suspended with the share neither
+    /// committed nor sent.
+    @ObservationIgnored private let askActivity = StagingActivity()
 
     private static let relativeDates: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
@@ -413,10 +424,22 @@ final class ShareModel {
         let identity = IdentityFile(root: root).read()
         if !files.isEmpty {
             // Read fresh at Send: the app may have come or gone, and another sheet may be sending.
-            let route = ShareRouting.routeFiles(files: files, totalBytes: totalBytes, peer: chosenPeer,
-                                                identity: identity, presence: PresenceFile(root: root).read(),
-                                                lease: SheetLeaseFile(root: root).read(),
-                                                currentBoot: currentBootID(), now: .now)
+            var identity = identity
+            var presence = PresenceFile(root: root).read()
+            var route = fileRoute(root: root, identity: identity, presence: presence)
+            if ShareRouting.asksAppToLeave(route: route, presence: presence,
+                                           routeWithoutApp: fileRoute(root: root, identity: identity, presence: nil),
+                                           hostActive: host.mayStartFileSend),
+               let peer = chosenPeer {
+                let target = OutboxJob.Target(peer: peer.id, title: peer.title, address: peer.address)
+                guard await askAppToLeave(device: deviceName(target) ?? peer.title) else { return }
+                // Swiped away meanwhile: to the app, as a swipe while connecting does. The host
+                // resigned active or left: to the app, as `sendFiles` would.
+                if dismissedWhileSending || !host.mayStartFileSend { return await commit() }
+                identity = IdentityFile(root: root).read()
+                presence = PresenceFile(root: root).read()
+                route = fileRoute(root: root, identity: identity, presence: presence)
+            }
             switch route {
             case .queue(let reason):
                 Diagnostics.log.notice("route files: outbox (\(reason.rawValue, privacy: .public))")
@@ -436,6 +459,83 @@ final class ShareModel {
             guard let identity, let peer = chosenPeer else { return await commit() }
             await sendDirect(route, as: identity, to: peer)
         }
+    }
+
+    /// `ShareRouting.routeFiles` for this share, with the lease read now.
+    private func fileRoute(root: URL, identity: AppIdentity?, presence: Presence?) -> FileShareRoute {
+        ShareRouting.routeFiles(files: files, totalBytes: totalBytes, peer: chosenPeer, identity: identity,
+                                presence: presence, lease: SheetLeaseFile(root: root).read(),
+                                currentBoot: currentBootID(), now: .now)
+    }
+
+    /// The app, in its grace period, is all that keeps this share from going from the sheet
+    /// (`ShareRouting.asksAppToLeave`): asks it to leave the network now (sheet.wants-network)
+    /// and waits up to `DirectFileLimits.appLeave` for app.left-network, which it posts once its
+    /// session has stopped and its ports are free. presence.json alone does not end the wait: the
+    /// app writes "suspended" there before its session has stopped. A busy app says nothing, and
+    /// the wait runs out. The host resigning active or leaving ends it at once. "Sending to
+    /// <device>…" meanwhile; Cancel drops the share (the app, if it left, comes back on its next
+    /// foreground). An expiring activity holds the time throughout (`askActivity`). False if the
+    /// share was dropped or failed meanwhile; the caller then stops.
+    private func askAppToLeave(device: String) async -> Bool {
+        let observer: OutboxSignalObserver
+        do {
+            observer = try OutboxSignalObserver(name: OutboxSignal.appLeftNetwork, queue: .main) { [weak self] in
+                MainActor.assumeIsolated { self?.appLeftNetwork = true }
+            }
+        } catch {
+            // The answer could not be heard: decided again at once, as without asking.
+            Diagnostics.log.error("route files: \(error.description, privacy: .public)")
+            return true
+        }
+        defer { observer.cancel() }
+        appLeftNetwork = false
+        cancelledWhileAsking = false
+        askingApp = true
+        defer { askingApp = false }
+        let waiting = Phase.connecting(device: device)
+        setPhase(waiting)
+        let job = jobID
+        let owner = stagingOwner
+        let outbox = self.outbox
+        askActivity.begin(reason: "Sending a share") { [self] in
+            // Out of time with the share still staged: as staging's own expiry. Once committed,
+            // or claimed by a send, there is nothing to mark.
+            guard owner.claim(), let outbox, (try? outbox.markInterrupted(job)) == true else { return }
+            Task { @MainActor in stagingInterrupted() }
+        }
+        Diagnostics.log.notice("route files: asking the app to leave the network")
+        let start = ContinuousClock.now
+        if !OutboxSignal.post(name: OutboxSignal.sheetWantsNetwork) {
+            Diagnostics.log.error("route files: could not post sheet.wants-network")
+        }
+        let deadline = start + DirectFileLimits.appLeave
+        while !appLeftNetwork, !cancelledWhileAsking, !dismissedWhileSending, !closed, phase == waiting,
+              host.mayStartFileSend, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        let elapsed = (ContinuousClock.now - start).components
+        let milliseconds = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+        if cancelledWhileAsking {
+            Diagnostics.log.notice("route files: cancelled while asking the app, after \(milliseconds) ms")
+            if let outbox { _ = try? outbox.remove(jobID, from: .staging) }
+            closeDiscarded()
+            return false
+        }
+        // Failed meanwhile (staging ran out of time), or closed.
+        guard !closed, phase == waiting else { return false }
+        if !host.mayStartFileSend {
+            Diagnostics.log.notice("route files: the host is not active after \(milliseconds) ms: to the app")
+        } else if appLeftNetwork {
+            Diagnostics.log.notice("route files: app left the network after \(milliseconds) ms")
+        } else {
+            let presence = root.flatMap { PresenceFile(root: $0).read() }?.phase.rawValue ?? "none"
+            Diagnostics.log.notice("""
+                route files: app did not leave: no answer in \(milliseconds) ms (presence \(presence, privacy: .public)\
+                \(self.dismissedWhileSending ? ", sheet swiped away" : "", privacy: .public))
+                """)
+        }
+        return true
     }
 
     /// Sends the text from here. Success removes the staged job; a failure that proves nothing
@@ -579,6 +679,7 @@ final class ShareModel {
         }
         // The send's activity holds the time now; the staging one has nothing left to guard.
         activity.end()
+        askActivity.end()
 
         let result = await send.run { [weak self] update in
             Task { @MainActor in self?.apply(update, device: device) }
@@ -712,15 +813,19 @@ final class ShareModel {
         guard !closed else { return }
         closed = true
         stopTasks()
+        // Logged (and, in Debug, saved) while the activities still hold the time.
+        Diagnostics.phase("cancelled")
         activity.end()
         sendActivity.end()
+        askActivity.end()
         onBusy?(false)
-        Diagnostics.phase("cancelled")
         onCancel?(CocoaError(.userCancelled))
     }
 
     /// Cancel while connecting or waiting for Accept: the share is dropped (once pulling, as Stop).
+    /// Also while the sheet waits for the app to leave the network (`askAppToLeave`).
     func cancelSending() {
+        if askingApp { cancelledWhileAsking = true }
         fileSend?.cancel()
     }
 
@@ -958,6 +1063,7 @@ final class ShareModel {
         // The hand-off is over, notice posted or not: a suspended sheet loses nothing now.
         activity.end()
         sendActivity.end()
+        askActivity.end()
         onBusy?(false)
         if dismissedWhileSending { return done() }
         switch ending {
@@ -1012,9 +1118,11 @@ final class ShareModel {
         guard !closed else { return }
         closed = true
         stopTasks()
+        // Logged (and, in Debug, saved) while the activities still hold the time.
+        Diagnostics.phase("closed")
         activity.end()
         sendActivity.end()
-        Diagnostics.phase("closed")
+        askActivity.end()
         if case .failed(let message) = phase {
             onCancel?(ShareFailure(message: message))
         } else {
@@ -1028,11 +1136,13 @@ final class ShareModel {
         currentLoad?.cancel()
         stopTasks()
         if !committed, let outbox { _ = try? outbox.remove(jobID, from: .staging) }
+        Diagnostics.log.notice("failed: \(message, privacy: .public)")
+        // Set (and its log saved, in Debug) while the activities still hold the time.
+        setPhase(.failed(message))
         activity.end()
         sendActivity.end()
+        askActivity.end()
         onBusy?(false)
-        Diagnostics.log.notice("failed: \(message, privacy: .public)")
-        setPhase(.failed(message))
         if dismissedWhileSending { done() }
     }
 

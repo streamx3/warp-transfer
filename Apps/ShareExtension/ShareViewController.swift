@@ -58,6 +58,10 @@ final class ShareViewController: UIViewController {
         super.viewDidDisappear(animated)
         // Swiped down rather than Cancel or Done: clean up the same way.
         model.sheetDismissed()
+        #if DEBUG
+        // Gone mid-send: no closing phase has saved the log yet.
+        if !model.isClosed { Diagnostics.saveOwnLog() }
+        #endif
         // A send of files goes on after a swipe-down until its share is settled, and still hands
         // the share off if the host leaves meanwhile: the host's events go only once the model has
         // closed (`onComplete`, `onCancel`).

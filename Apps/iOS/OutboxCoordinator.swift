@@ -850,6 +850,15 @@ final class OutboxCoordinator {
         entries.filter { $0.job.target?.peer == peer.rawValue }.map(\.id)
     }
 
+    /// A share is being claimed or offered, or waits its turn after a tap, or its transfer runs:
+    /// `canForget`, for every device at once.
+    var isSendingShare: Bool {
+        !busy.isEmpty || entries.contains { entry in
+            guard let tid = transferOf[entry.id] else { return false }
+            return model?.transfers[tid]?.state.isActive == true
+        }
+    }
+
     /// False while one of `peer`'s shares is being claimed or offered, or its transfer runs:
     /// forgetting the device would delete it mid-send.
     func canForget(_ peer: ConnectID) -> Bool {
@@ -1475,13 +1484,17 @@ private extension WarpError {
 
 /// What `AppModel` sees of a share sheet sending files on the app's ports (§18.10 step 2,
 /// coexistence point 4): the sheet's lease, net.wanted to ask for the ports back, and
-/// net.released, which ends a wait at once.
+/// net.released, which ends a wait at once. The other way round: sheet.wants-network, a sheet
+/// asking the app to leave the network (`onWantsNetwork`), and app.left-network, the answer.
 @MainActor
 final class SheetLink {
     /// The lease's boot is judged against this one.
     let boot = currentBootID()
+    /// Set by `AppModel`: a sheet posted sheet.wants-network.
+    var onWantsNetwork: (@MainActor () -> Void)?
     private let leaseFile: SheetLeaseFile
     private var observer: OutboxSignalObserver?
+    private var wantsObserver: OutboxSignalObserver?
     /// The pause under way, which net.released cuts short.
     private var pausing: Task<Void, Never>?
     private static let log = Logger(subsystem: "com.streamx3.warpcore.ios", category: "outbox")
@@ -1496,6 +1509,19 @@ final class SheetLink {
             // Waits then end on the poll alone, at most 250 ms later.
             Self.log.error("\(error.description, privacy: .public)")
         }
+        do {
+            wantsObserver = try OutboxSignalObserver(name: OutboxSignal.sheetWantsNetwork, queue: .main) { [weak self] in
+                MainActor.assumeIsolated { self?.onWantsNetwork?() }
+            }
+        } catch {
+            // The sheet's wait then runs out, and its share waits for a tap as before.
+            Self.log.error("\(error.description, privacy: .public)")
+        }
+    }
+
+    /// app.left-network: the session has left the network and its ports are free.
+    func postLeftNetwork() {
+        if !OutboxSignal.post(name: OutboxSignal.appLeftNetwork) { Self.log.error("could not post app.left-network") }
     }
 
     /// sheet-session.json as it is now; nil if missing or unreadable, which holds nothing.

@@ -33,6 +33,7 @@ public enum QueueReason: String, Sendable, Equatable {
     /// The receiver would take longer than `DirectFileLimits.maxEstimate` to pull it.
     case tooLarge
     /// The app is in front or in its grace period: it sends the share, and the sheet never binds.
+    /// One in its grace period is asked to leave first (`asksAppToLeave`).
     case appReachable
     /// identity.json does not carry the ports of the app's session.
     case noPorts
@@ -88,4 +89,52 @@ public enum ShareRouting {
         guard DirectFileLimits.fits(bytes: bytes) else { return .queue(.tooLarge) }
         return .directFiles(route)
     }
+
+    /// Whether the sheet asks the app to leave the network (`OutboxSignal.sheetWantsNetwork`), then
+    /// decides again: the app, in its grace period, is all that keeps the share from going from
+    /// the sheet. Never an app in front (an iPad in Split View): it is not pushed off the network.
+    /// Pure.
+    ///
+    /// - Parameters:
+    ///   - route: `routeFiles` with presence.json as read.
+    ///   - presence: presence.json as read.
+    ///   - routeWithoutApp: `routeFiles` with the same inputs but no presence, as once the app has
+    ///     left. Nothing is asked if the share would not go from the sheet then either (too large,
+    ///     another sheet's lease).
+    ///   - hostActive: the share sheet's host is active (`HostWatch.mayStartFileSend`). Nothing is
+    ///     asked otherwise: a share of files then goes to the outbox anyway, and the app would leave
+    ///     for nothing.
+    public static func asksAppToLeave(route: FileShareRoute, presence: Presence?,
+                                      routeWithoutApp: FileShareRoute, hostActive: Bool) -> Bool {
+        guard hostActive, route == .queue(.appReachable), presence?.phase == .grace else { return false }
+        if case .directFiles = routeWithoutApp { return true }
+        return false
+    }
+
+    /// What the app does when a sheet asks it to leave the network. Pure.
+    ///
+    /// - Parameters:
+    ///   - phase: where the app stands (`AppModel.backgroundPhase`; foreground also for an app
+    ///     launched in the background).
+    ///   - busy: why the app must stay on the network, nil if nothing is in flight: no transfer
+    ///     with any device is active, and no share of the outbox is being claimed, offered or sent.
+    public static func appAnswer(phase: Presence.Phase, busy: String?) -> AppLeaveAnswer {
+        switch phase {
+        case .foreground: .stay("in front")
+        case .suspended: .alreadyLeft
+        case .grace: busy.map { .stay($0) } ?? .leave
+        }
+    }
+}
+
+/// The app's answer to a sheet that asks it to leave the network (`ShareRouting.appAnswer`).
+public enum AppLeaveAnswer: Sendable, Equatable {
+    /// In its grace period with nothing in flight: it leaves now, and posts
+    /// `OutboxSignal.appLeftNetwork` once its session has stopped.
+    case leave
+    /// Off the network already: it posts `OutboxSignal.appLeftNetwork`, after any suspend still
+    /// under way.
+    case alreadyLeft
+    /// It stays, and says nothing: the sheet's wait runs out.
+    case stay(String)
 }

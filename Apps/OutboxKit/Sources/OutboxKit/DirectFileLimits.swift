@@ -55,6 +55,9 @@ public enum DirectFileLimits {
     public static let recentLease: Duration = .seconds(120)
     /// How often the app sweeps sheet/ while a job is there or a takeover was cut short.
     public static let sheetSweep: Duration = .seconds(10)
+    /// How long the sheet waits for the app, asked to leave the network, to say it has
+    /// (`OutboxSignal.appLeftNetwork`) before it decides the route again.
+    public static let appLeave: Duration = .milliseconds(2500)
 
     /// E: how long the receiver is assumed to take to pull `bytes`.
     public static func estimate(forBytes bytes: UInt64) -> Duration {

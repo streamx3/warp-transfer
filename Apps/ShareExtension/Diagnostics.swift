@@ -18,6 +18,7 @@ enum Diagnostics {
     static func phase(_ name: String) {
         log.notice("phase \(name, privacy: .public), footprint \(footprintText, privacy: .public)")
         #if DEBUG
+        // Synchronously: the extension may be suspended, or ended, as soon as a closing phase returns.
         if ["handed off", "failed", "cancelled", "closed"].contains(where: name.hasPrefix) { saveOwnLog() }
         #endif
     }
@@ -25,37 +26,38 @@ enum Diagnostics {
     #if DEBUG
     /// Debug builds only: copies everything this process has logged (ours and the system's, such as
     /// the network stack's) to `<App Group>/Library/Caches/Logs/share-<pid>.log` when a share
-    /// ends. A device run can then be read without Console, which needs a person at the Mac:
+    /// ends, when the host leaves, and when the sheet goes away mid-send. A device run can then be
+    /// read without Console, which needs a person at the Mac:
     /// `xcrun devicectl device copy from --domain-type appGroupDataContainer
     ///  --domain-identifier group.com.streamx3.warpcore --source Library/Caches/Logs …`.
-    /// Each save rewrites the process's file; the newest 20 files are kept.
+    /// Synchronous, on the caller's thread: a detached save was lost when the extension was
+    /// suspended right after its last phase. Each save rewrites the process's file with the last
+    /// 20,000 entries (a 50-file share overflowed 4,000); the newest 20 files are kept.
     static func saveOwnLog() {
-        Task.detached(priority: .utility) {
-            do {
-                guard let container = FileManager.default
-                    .containerURL(forSecurityApplicationGroupIdentifier: AppGroup.identifier) else { return }
-                let folder = container.appending(path: "Library/Caches/Logs", directoryHint: .isDirectory)
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                let store = try OSLogStore(scope: .currentProcessIdentifier)
-                let stamp = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
-                var lines: [String] = []
-                for case let entry as OSLogEntryLog in try store.getEntries() {
-                    lines.append("\(entry.date.formatted(stamp)) \(entry.subsystem) [\(entry.category)] \(entry.composedMessage)")
-                }
-                let text = lines.suffix(4000).joined(separator: "\n") + "\n"
-                try Data(text.utf8).write(to: folder.appending(path: "share-\(getpid()).log"), options: .atomic)
-                let keys: [URLResourceKey] = [.contentModificationDateKey]
-                func modified(_ url: URL) -> Date {
-                    (try? url.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
-                }
-                let old = try FileManager.default
-                    .contentsOfDirectory(at: folder, includingPropertiesForKeys: keys)
-                    .sorted { modified($0) > modified($1) }
-                    .dropFirst(20)
-                for url in old { try? FileManager.default.removeItem(at: url) }
-            } catch {
-                log.error("saving the log: \(String(describing: error), privacy: .public)")
+        do {
+            guard let container = FileManager.default
+                .containerURL(forSecurityApplicationGroupIdentifier: AppGroup.identifier) else { return }
+            let folder = container.appending(path: "Library/Caches/Logs", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let store = try OSLogStore(scope: .currentProcessIdentifier)
+            let stamp = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+            var lines: [String] = []
+            for case let entry as OSLogEntryLog in try store.getEntries() {
+                lines.append("\(entry.date.formatted(stamp)) \(entry.subsystem) [\(entry.category)] \(entry.composedMessage)")
             }
+            let text = lines.suffix(20_000).joined(separator: "\n") + "\n"
+            try Data(text.utf8).write(to: folder.appending(path: "share-\(getpid()).log"), options: .atomic)
+            let keys: [URLResourceKey] = [.contentModificationDateKey]
+            func modified(_ url: URL) -> Date {
+                (try? url.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
+            }
+            let old = try FileManager.default
+                .contentsOfDirectory(at: folder, includingPropertiesForKeys: keys)
+                .sorted { modified($0) > modified($1) }
+                .dropFirst(20)
+            for url in old { try? FileManager.default.removeItem(at: url) }
+        } catch {
+            log.error("saving the log: \(String(describing: error), privacy: .public)")
         }
     }
     #endif
@@ -74,6 +76,10 @@ enum Diagnostics {
 
     static func hostEvent(_ name: String) {
         log.notice("host \(name, privacy: .public), footprint \(footprintText, privacy: .public)")
+        #if DEBUG
+        // The host left: the extension may be suspended next.
+        if name == ShareModel.HostEvent.didEnterBackground.rawValue { saveOwnLog() }
+        #endif
     }
 
     private static var footprintText: String {

@@ -286,6 +286,7 @@ final class AppModel {
         isStarted = true
         #if os(iOS)
         outbox?.appStarted()
+        shareSheet?.onWantsNetwork = { [weak self] in self?.sheetWantsNetwork() }
         #endif
         if eventTask == nil {
             let events = session.events
@@ -472,6 +473,8 @@ final class AppModel {
             // The outbox offers nothing until now, even if the app is in front again: the resume
             // waits behind this, and an offer made before it would be cut off (decision 10).
             await self?.outbox?.networkLeft()
+            // The ports are free: a share sheet waiting for them sends from there.
+            await self?.shareSheet?.postLeftNetwork()
         }
         let task = backgroundTask
         enqueue { [weak self] in await self?.endBackgroundTask(ifStill: task) }
@@ -1265,6 +1268,38 @@ final class AppModel {
             return
         }
         await session.resume()
+    }
+
+    /// A share sheet asks for the network (sheet.wants-network): this app, in its grace period, is
+    /// all that keeps a share of files from going from the sheet, which otherwise ends with "Tap
+    /// the notification to send". With nothing in flight the app leaves now, decision 10's
+    /// withdrawals included, and `suspendNetwork` posts app.left-network once the session has
+    /// stopped. Busy or in front (an iPad in Split View), it stays and says nothing: the sheet's
+    /// wait runs out and the share waits for a tap, as before. Off the network already, it says so
+    /// behind any suspend still in the command chain. Suspended this way, the app resumes on its
+    /// next foreground, as after its grace period.
+    private func sheetWantsNetwork() {
+        let phase: Presence.Phase = switch backgroundPhase {
+        case .foreground: .foreground
+        case .grace: .grace
+        case .suspended: .suspended
+        }
+        let busy: String? = if transfers.values.contains(where: { $0.state.isActive }) {
+            "a transfer is under way"
+        } else if outbox?.isSendingShare == true {
+            "a share is being sent"
+        } else {
+            nil
+        }
+        switch ShareRouting.appAnswer(phase: phase, busy: busy) {
+        case .leave:
+            suspendNetwork(reason: "A share sheet asked for the network")
+        case .alreadyLeft:
+            appendLog("A share sheet asked for the network; off it already")
+            enqueue { [weak self] in await self?.shareSheet?.postLeftNetwork() }
+        case .stay(let why):
+            appendLog("A share sheet asked for the network; staying: \(why)")
+        }
     }
 
     /// Before every start of the session, in the command chain (coexistence point 4). While a
