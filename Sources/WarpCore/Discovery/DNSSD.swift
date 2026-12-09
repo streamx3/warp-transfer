@@ -41,7 +41,7 @@ public enum DiscoveryEvent: Sendable {
 /// Thin, queue-confined wrapper over `<dns_sd.h>`. All C callbacks land on `queue`, and all
 /// mutable state is touched only there.
 public final class DNSSDDiscovery: @unchecked Sendable {
-    fileprivate let queue = DispatchQueue(label: "warpcore.dnssd")
+    let queue = DispatchQueue(label: "warpcore.dnssd")
     private let continuation: AsyncStream<DiscoveryEvent>.Continuation
     public let events: AsyncStream<DiscoveryEvent>
 
@@ -49,9 +49,32 @@ public final class DNSSDDiscovery: @unchecked Sendable {
     private var registrationContext: Unmanaged<Callback>?
     private var browseRef: DNSServiceRef?
     private var browseContext: Unmanaged<Callback>?
+    private var browsing = false
     private var instances: [String: Instance] = [:]
     private var selfIdent: ConnectID?
     private var danceGeneration = 0
+
+    /// What a browse restart (`restartBrowsing`) knew of an instance, until the new browse reports
+    /// it again or `rediscoveryWindow` has passed.
+    private struct Carried {
+        var service: DiscoveredService
+        var target: String?
+        /// The record last reported for it (`Instance.reported`).
+        var reported: DiscoveredService?
+    }
+    private var carried: [String: Carried] = [:]
+    private var carryGeneration = 0
+    /// Address queries started so far; each instance's latest is its `addressQuery`.
+    private var addressQueries = 0
+    /// How long a browse restart answers for an instance not reported again (`current`), and how
+    /// long a restarted address query has to confirm the addresses it started from. On `queue`;
+    /// tests shorten it.
+    var rediscoveryWindow: DispatchTimeInterval = .seconds(5)
+
+    /// False in tests: no call reaches mDNSResponder, and `startedForTest` lists what would have
+    /// been started ("browse", "resolve:<name>", "addr:<name>:<host>", "register:<name>").
+    private let live: Bool
+    private(set) var startedForTest: [String] = []
 
     /// C callbacks get one of these as their context; it routes back to the owner.
     fileprivate final class Callback {
@@ -68,6 +91,19 @@ public final class DNSSDDiscovery: @unchecked Sendable {
         var addrContext: Unmanaged<Callback>?
         var target: String?
         var service: DiscoveredService
+        /// Whether a resolve and an address query are running (also without `live`).
+        var resolving = false
+        var addressHost: String?
+        /// Addresses an address query started from (`startAddressQuery(confirming:)`) that it has
+        /// not reported yet; dropped once `rediscoveryWindow` has passed.
+        var unconfirmed: Set<IPAddress> = []
+        /// Which address query runs (`addressQueries`), so that a check scheduled for one does
+        /// not act on a later one.
+        var addressQuery = 0
+        /// The record last reported for it (`emit`).
+        var reported: DiscoveredService?
+        /// Back after a browse restart: a record equal to `reported` is not reported again.
+        var quiet = false
 
         init(ident: ConnectID) {
             service = DiscoveredService(ident: ident, hostname: nil, apiVersion: "1", authPort: 0,
@@ -77,16 +113,23 @@ public final class DNSSDDiscovery: @unchecked Sendable {
         func cancelAddr() {
             if let a = addrQuery { DNSServiceRefDeallocate(a); addrQuery = nil }
             addrContext?.release(); addrContext = nil
+            addressHost = nil
+            unconfirmed = []
         }
 
         func cancelAll() {
             cancelAddr()
             if let r = resolve { DNSServiceRefDeallocate(r); resolve = nil }
             resolveContext?.release(); resolveContext = nil
+            resolving = false
         }
     }
 
-    public init() {
+    public convenience init() { self.init(live: true) }
+
+    /// `live` false: nothing reaches mDNSResponder (tests drive the replies through `queue`).
+    init(live: Bool) {
+        self.live = live
         var c: AsyncStream<DiscoveryEvent>.Continuation!
         events = AsyncStream(bufferingPolicy: .unbounded) { c = $0 }
         continuation = c
@@ -190,6 +233,10 @@ public final class DNSSDDiscovery: @unchecked Sendable {
 
     @discardableResult
     private func register(_ ad: Advertisement, txt: [(String, String)]) -> Bool {
+        guard live else {
+            startedForTest.append("register:\(ad.ident.rawValue)")
+            return true
+        }
         let bytes = Self.encodeTXT(txt)
         let ctx = Unmanaged.passRetained(Callback(owner: self, name: ad.ident.rawValue))
         var ref: DNSServiceRef?
@@ -226,50 +273,111 @@ public final class DNSSDDiscovery: @unchecked Sendable {
     // MARK: Browsing
 
     public func startBrowsing() {
-        queue.async { [self] in
-            guard browseRef == nil else { return }
-            let ctx = Unmanaged.passRetained(Callback(owner: self, name: ""))
-            var ref: DNSServiceRef?
-            let err = DNSServiceBrowse(&ref, 0, 0, Discovery.serviceType, nil, { _, flags, ifIndex, err, name, _, _, ctx in
-                guard let ctx, let name else { return }
-                let cb = Unmanaged<Callback>.fromOpaque(ctx).takeUnretainedValue()
-                cb.owner?.browseReply(flags: flags, ifIndex: ifIndex, err: err, name: String(cString: name))
-            }, ctx.toOpaque())
-            guard err == kDNSServiceErr_NoError, let ref else {
-                ctx.release()
-                continuation.yield(.failed(code: err, what: "browse"))
-                return
-            }
-            DNSServiceSetDispatchQueue(ref, queue)
-            browseRef = ref
-            browseContext = ctx
+        queue.async { [self] in startBrowsingLocked() }
+    }
+
+    private func startBrowsingLocked() {
+        guard !browsing else { return }
+        guard live else {
+            startedForTest.append("browse")
+            browsing = true
+            return
         }
+        let ctx = Unmanaged.passRetained(Callback(owner: self, name: ""))
+        var ref: DNSServiceRef?
+        let err = DNSServiceBrowse(&ref, 0, 0, Discovery.serviceType, nil, { _, flags, ifIndex, err, name, _, _, ctx in
+            guard let ctx, let name else { return }
+            let cb = Unmanaged<Callback>.fromOpaque(ctx).takeUnretainedValue()
+            cb.owner?.browseReply(flags: flags, ifIndex: ifIndex, err: err, name: String(cString: name))
+        }, ctx.toOpaque())
+        guard err == kDNSServiceErr_NoError, let ref else {
+            ctx.release()
+            continuation.yield(.failed(code: err, what: "browse"))
+            return
+        }
+        DNSServiceSetDispatchQueue(ref, queue)
+        browseRef = ref
+        browseContext = ctx
+        browsing = true
     }
 
     public func stopBrowsing() {
         queue.sync {
-            if let b = browseRef { DNSServiceRefDeallocate(b); browseRef = nil }
-            browseContext?.release(); browseContext = nil
-            for i in instances.values { i.cancelAll() }
-            instances = [:]
+            stopBrowsingLocked()
+            carried = [:]
+            carryGeneration += 1
         }
     }
 
-    /// Re-run resolution for a peer, e.g. after its connection dropped.
+    private func stopBrowsingLocked() {
+        if let b = browseRef { DNSServiceRefDeallocate(b); browseRef = nil }
+        browseContext?.release(); browseContext = nil
+        browsing = false
+        for i in instances.values { i.cancelAll() }
+        instances = [:]
+    }
+
+    /// Ends the browse and starts a new one, so that mDNSResponder asks the network again
+    /// (Refresh Devices). Nothing is reported removed. Until an instance is reported again, or
+    /// for `rediscoveryWindow`, `current(_:)` answers with its last record. An instance reported
+    /// again starts from its last record and address list, so that its next record does not look
+    /// like a move: a bare restart lists no address at first and then one at a time, and a peer
+    /// whose IPv6 address came back first would be redialled (`WarpSession.discovered`), which
+    /// cuts a receive running over an awaiting-duplex channel. The address query then has
+    /// `rediscoveryWindow` to confirm each address it started from. Starts a browse if none runs.
+    ///
+    /// Nor is the record it had reported again unless it changed (`Instance.quiet`): the session
+    /// has it already and would take it for news. A record's address is not always the session's
+    /// (a registration or a typed address may have set another), and for a device connecting or
+    /// awaiting duplex the session redials on a different one. What changes is reported as ever.
+    /// The session has every record it was told of until it drops it, and then it asks for that
+    /// device to be reported again (`reportAgain`, from `WarpSession.removeRecord`).
+    public func restartBrowsing() {
+        queue.async { [self] in
+            carried.merge(instances.mapValues {
+                Carried(service: $0.service, target: $0.target, reported: $0.reported)
+            }) { _, new in new }
+            stopBrowsingLocked()
+            startBrowsingLocked()
+            carryGeneration += 1
+            let generation = carryGeneration
+            queue.asyncAfter(deadline: .now() + rediscoveryWindow) { [weak self] in
+                guard let self, generation == carryGeneration else { return }
+                carried = [:]
+            }
+        }
+    }
+
+    /// Re-run resolution for a peer, e.g. after its connection dropped. Its record is reported
+    /// again, changed or not (Reconnect).
     public func refresh(_ ident: ConnectID) {
         queue.async { [self] in
             guard let inst = instances[ident.rawValue] else { return }
+            inst.reported = nil
             inst.cancelAll()
             startResolve(ident.rawValue, inst)
+            // A resolve that finds the same target starts no address query (`resolveReply`).
+            if let target = inst.target { startAddressQuery(ident.rawValue, inst, host: target, confirming: true) }
+        }
+    }
+
+    /// The next record found for `ident` is reported even if it has not changed: the session
+    /// dropped its record of the device (`WarpSession.removeRecord`: the user forgot it, or a flood
+    /// of registrations pushed it out), and a browse restart (Refresh Devices) is to bring it back
+    /// if it is still there.
+    public func reportAgain(_ ident: ConnectID) {
+        queue.async { [self] in
+            instances[ident.rawValue]?.reported = nil
+            carried[ident.rawValue]?.reported = nil
         }
     }
 
     /// The latest known record for a peer, if it is currently visible.
     public func current(_ ident: ConnectID) -> DiscoveredService? {
-        queue.sync { instances[ident.rawValue]?.service }
+        queue.sync { instances[ident.rawValue]?.service ?? carried[ident.rawValue]?.service }
     }
 
-    private func browseReply(flags: DNSServiceFlags, ifIndex: UInt32, err: DNSServiceErrorType, name: String) {
+    func browseReply(flags: DNSServiceFlags, ifIndex: UInt32, err: DNSServiceErrorType, name: String) {
         guard err == kDNSServiceErr_NoError else {
             continuation.yield(.failed(code: err, what: "browse"))
             return
@@ -278,11 +386,22 @@ public final class DNSSDDiscovery: @unchecked Sendable {
         if flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0 {
             let inst = instances[name] ?? {
                 let i = Instance(ident: ConnectID(rawValue: name))
+                // Back after a browse restart: from its last record (`restartBrowsing`).
+                if let c = carried.removeValue(forKey: name) {
+                    i.service = c.service
+                    i.target = c.target
+                    i.reported = c.reported
+                    i.quiet = true
+                }
                 instances[name] = i
                 return i
             }()
             inst.interfaces.insert(ifIndex)
-            if inst.resolve == nil { startResolve(name, inst) }
+            if !inst.resolving { startResolve(name, inst) }
+            // A resolve that finds the same target starts no address query (`resolveReply`).
+            if let target = inst.target, inst.addressHost == nil {
+                startAddressQuery(name, inst, host: target, confirming: true)
+            }
         } else if let inst = instances[name] {
             inst.interfaces.remove(ifIndex)
             if inst.interfaces.isEmpty {
@@ -294,6 +413,11 @@ public final class DNSSDDiscovery: @unchecked Sendable {
     }
 
     private func startResolve(_ name: String, _ inst: Instance) {
+        guard live else {
+            startedForTest.append("resolve:\(name)")
+            inst.resolving = true
+            return
+        }
         let ctx = Unmanaged.passRetained(Callback(owner: self, name: name))
         var ref: DNSServiceRef?
         let err = DNSServiceResolve(&ref, 0, 0, name, Discovery.serviceType, Discovery.domain, { _, _, _, err, _, host, port, txtLen, txt, ctx in
@@ -310,9 +434,10 @@ public final class DNSSDDiscovery: @unchecked Sendable {
         DNSServiceSetDispatchQueue(ref, queue)
         inst.resolve = ref
         inst.resolveContext = ctx
+        inst.resolving = true
     }
 
-    private func resolveReply(name: String, err: DNSServiceErrorType, host: String?, port: UInt16, txt: [UInt8]) {
+    func resolveReply(name: String, err: DNSServiceErrorType, host: String?, port: UInt16, txt: [UInt8]) {
         guard err == kDNSServiceErr_NoError, let inst = instances[name] else { return }
         Self.read(Self.parseTXT(txt), host: host, port: port, into: &inst.service)
         if let host, host != inst.target {
@@ -323,8 +448,30 @@ public final class DNSSDDiscovery: @unchecked Sendable {
         emit(inst)
     }
 
-    private func startAddressQuery(_ name: String, _ inst: Instance, host: String) {
+    /// Starts looking up `host`'s addresses. `confirming`: the list is kept, and every address in
+    /// it that the query has not reported within `rediscoveryWindow` is dropped then; otherwise
+    /// an address that went while no query ran would stay listed for good.
+    private func startAddressQuery(_ name: String, _ inst: Instance, host: String, confirming: Bool = false) {
         inst.cancelAddr()
+        inst.addressHost = host
+        addressQueries += 1
+        inst.addressQuery = addressQueries
+        if confirming, !inst.service.addresses.isEmpty {
+            inst.unconfirmed = Set(inst.service.addresses)
+            let query = addressQueries
+            queue.asyncAfter(deadline: .now() + rediscoveryWindow) { [weak self] in
+                guard let self, let inst = instances[name], inst.addressQuery == query,
+                      !inst.unconfirmed.isEmpty else { return }
+                let gone = inst.unconfirmed
+                inst.unconfirmed = []
+                inst.service.addresses.removeAll { gone.contains($0) }
+                emit(inst)
+            }
+        }
+        guard live else {
+            startedForTest.append("addr:\(name):\(host)")
+            return
+        }
         let ctx = Unmanaged.passRetained(Callback(owner: self, name: name))
         var ref: DNSServiceRef?
         let err = DNSServiceGetAddrInfo(&ref, 0, 0, DNSServiceProtocol(kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6), host, { _, flags, _, err, _, sa, _, ctx in
@@ -355,10 +502,11 @@ public final class DNSSDDiscovery: @unchecked Sendable {
         inst.addrContext = ctx
     }
 
-    private func addressReply(name: String, added: Bool, address: IPAddress?) {
+    func addressReply(name: String, added: Bool, address: IPAddress?) {
         guard let inst = instances[name], let address else { return }
         // Link-local addresses need a zone to be dialable and never match a certificate SAN.
         if address.isLinkLocal || address.isLoopback { return }
+        inst.unconfirmed.remove(address)
         var list = inst.service.addresses
         if added {
             if !list.contains(address) { list.append(address) }
@@ -371,6 +519,8 @@ public final class DNSSDDiscovery: @unchecked Sendable {
     }
 
     private func emit(_ inst: Instance) {
+        if inst.quiet, inst.service == inst.reported { return }
+        inst.reported = inst.service
         continuation.yield(.updated(inst.service))
     }
 

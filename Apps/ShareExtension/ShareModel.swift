@@ -200,7 +200,9 @@ final class ShareModel {
         }
         self.root = root
         self.outbox = outbox
-        peers = PeerDirectory(root: root).load()
+        // What this and earlier sheets sent or queued counts as use until the app imports it:
+        // only the app writes peers.json, and it may not have run for weeks.
+        peers = PeerDirectory(root: root).load(pendingUses: PeerDirectory.pendingUses(outbox: outbox))
         appReachable = PresenceFile(root: root).isReachable()
         let summary = outbox.pendingSummary()
         pending = summary.count > 0 ? summary : nil

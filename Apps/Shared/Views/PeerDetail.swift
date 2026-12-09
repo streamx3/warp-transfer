@@ -125,6 +125,7 @@ struct PeerDetail: View {
             }
         }
         #if os(macOS)
+        .focusedSceneValue(\.deviceSelection, selection)
         .dropDestination(for: URL.self) { urls, _ in
             guard canSend, !urls.isEmpty else { return false }
             model.send(urls, to: peer.id)
@@ -163,16 +164,42 @@ struct PeerDetail: View {
         #endif
     }
 
+    #if os(macOS)
+    private func chooseFiles() {
+        importTypes = [.item, .folder]
+        importing = true
+    }
+
+    /// What the menu bar's device commands act on (`WarpCommands`).
+    private var selection: DeviceSelection {
+        DeviceSelection(peer: peer.id, chooseFiles: chooseFiles, focusMessage: { composing = true })
+    }
+    #endif
+
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        #if os(macOS)
+        // One group, so that the order is fixed and "+" is last and at the trailing edge, as when
+        // no device is selected (RootView). Clear Finished is in it rather than in
+        // `.secondaryAction`. The labels are short so that, with the device's name kept as the
+        // toolbar title, Icon and Text mode fits at the window's minimum width without an
+        // overflow menu (checked 2026-12-09 in an off-screen probe with the sidebar at its
+        // 300 pt cap). Without the title the group moved to the leading edge of the detail
+        // column, so "+" jumped between left and right with and without a device. The full names
+        // stay in the menu bar, the tooltips and VoiceOver.
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button("Send…", systemImage: "paperplane", action: chooseFiles)
+                .accessibilityLabel("Send Files…")
+                .disabled(!canSend)
+                .help(canSend ? "Send Files…: choose files or folders to send"
+                              : "Send Files…: available when the device is online")
+            Button("Clear", systemImage: "checklist.checked") { model.clearFinished() }
+                .accessibilityLabel("Clear Finished")
+                .disabled(!model.hasFinishedTransfers)
+                .help("Clear Finished: remove every transfer that is no longer running")
+            ConnectToAddressButton()
+        }
+        #else
         ToolbarItem(placement: .primaryAction) {
-            #if os(macOS)
-            Button("Send Files…", systemImage: "paperplane") {
-                importTypes = [.item, .folder]
-                importing = true
-            }
-            .disabled(!canSend)
-            .help(canSend ? "Choose files or folders to send" : "Available when the device is online")
-            #else
             Menu {
                 Button("Files…", systemImage: "doc") {
                     importTypes = [.item]
@@ -193,13 +220,13 @@ struct PeerDetail: View {
                 }
             }
             .disabled(!canSend || preparingPhotos)
-            #endif
         }
         ToolbarItem(placement: .secondaryAction) {
             Button("Clear Finished", systemImage: "checklist.checked") { model.clearFinished() }
                 .disabled(!model.hasFinishedTransfers)
                 .help("Remove every transfer that is no longer running")
         }
+        #endif
     }
 
     #if os(iOS)
@@ -288,14 +315,37 @@ struct PeerHeader: View {
                 LabeledContent("Added", value: "By address")
             }
             if peer.state != .online {
+                // Not while a transfer with it runs or ends: reconnecting closes its channel,
+                // which cuts a receive and fails the offers waiting (`AppModel.reconnectBlocker`).
+                let blocker = model.reconnectBlocker(peer.id)
                 Button("Reconnect", systemImage: "arrow.clockwise") { model.reconnect(peer.id) }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(blocker != nil)
+                    .help(blocker.map { "Unavailable while \($0): reconnecting would cut it off" }
+                          ?? "Connect to the device again")
             }
         }
         .padding(.vertical, 4)
     }
 }
+
+#if os(macOS)
+/// The device page in the main window, for the menu bar's device commands (`WarpCommands`). Set
+/// while that window is key, whatever has focus in it; nil when no device page is shown, the
+/// window is closed, or another window (Settings) is key.
+struct DeviceSelection {
+    let peer: ConnectID
+    /// Opens the file panel of Send Files….
+    let chooseFiles: @MainActor () -> Void
+    /// Puts the keyboard focus in the message field.
+    let focusMessage: @MainActor () -> Void
+}
+
+extension FocusedValues {
+    @Entry var deviceSelection: DeviceSelection?
+}
+#endif
 
 #if os(iOS)
 /// A photo-library item copied out to a file we own.

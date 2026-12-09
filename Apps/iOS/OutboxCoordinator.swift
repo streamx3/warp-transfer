@@ -84,8 +84,8 @@ final class OutboxCoordinator {
     /// Jobs this process posted a notification for, or tried to.
     @ObservationIgnored private var noticed: Set<UUID> = []
     @ObservationIgnored private var reportedUnreadable: Set<String> = []
-    /// What peers.json holds, by ConnectID string.
-    @ObservationIgnored private var directory: [String: PeerEntry] = [:]
+    /// What peers.json holds, by ConnectID string, and the strangers seen this run.
+    @ObservationIgnored private var book = PeerBook()
     @ObservationIgnored private var directorySave: Task<Void, Never>?
     @ObservationIgnored private var leaseRefresh: Task<Void, Never>?
     /// What this process has seen of the Local Network permission: allowed once a device came
@@ -145,13 +145,18 @@ final class OutboxCoordinator {
         if report.interrupted > 0 { interruptedNotice = Self.interruptedText }
         // A new process has no connections yet, whatever the last one wrote.
         var stale = false
-        for var entry in PeerDirectory(root: root).load() {
-            if entry.lastState == .online {
-                entry.lastState = .other
-                stale = true
-            }
-            directory[entry.id] = entry
+        // What the sheet sent or queued while the app did not run counts before anything expires
+        // (`PeerDirectory.pendingUses`): only the app writes `lastUsedAt`, and it imports those
+        // records only below. A use taken from them is saved before they go (`importSentNotes`).
+        let uses = PeerDirectory.pendingUses(outbox: store)
+        var loaded = PeerDirectory(root: root).load(pendingUses: uses)
+        for i in loaded.indices {
+            if let used = uses[loaded[i].id], loaded[i].lastUsedAt == used { stale = true }
+            // No connection yet; an older build's entry gets its 30 days (`PeerDirectory.expiry`)
+            // from now, and `isUserAdded` once from `isManual`, which no snapshot can undo then.
+            if loaded[i].settleAtLaunch(now: .now) { stale = true }
         }
+        book = PeerBook(loaded)
         if stale { scheduleDirectorySave() }
         reload()
         publishedIdentity = IdentityFile(root: root).read()
@@ -345,7 +350,7 @@ final class OutboxCoordinator {
                 wentOffline([peer.id])
             }
         case .peerRemoved(let id):
-            // Kept in peers.json: it lists devices seen, not devices present.
+            // Kept in peers.json: it lists devices known, not devices present.
             if onlinePeers.contains(id) { wentOffline([id]) }
         case .transfer(let transfer):
             if let id = jobOf[transfer.id] { apply(transfer, to: id) }
@@ -839,6 +844,33 @@ final class OutboxCoordinator {
         return true
     }
 
+    /// Shares queued for `peer` in ready/ and sending/, which Forget Device deletes. Not those
+    /// the share sheet holds in sheet/ while it sends them itself: they are its own, and stay.
+    func queuedShares(for peer: ConnectID) -> [UUID] {
+        entries.filter { $0.job.target?.peer == peer.rawValue }.map(\.id)
+    }
+
+    /// False while one of `peer`'s shares is being claimed or offered, or its transfer runs:
+    /// forgetting the device would delete it mid-send.
+    func canForget(_ peer: ConnectID) -> Bool {
+        !entries.contains { entry in
+            guard entry.job.target?.peer == peer.rawValue else { return false }
+            if busy.contains(entry.id) { return true }
+            guard let tid = transferOf[entry.id] else { return false }
+            return model?.transfers[tid]?.state.isActive == true
+        }
+    }
+
+    /// The user forgot `peer` (`AppModel.forget`). It leaves peers.json at once, not debounced,
+    /// so that a sheet opened next does not list it, and the shares the confirmation counted are
+    /// deleted (`remove` keeps one that is being offered or sent meanwhile). Shares queued after
+    /// the confirmation stay, as do the sheet's own.
+    func forgetDevice(_ peer: ConnectID, shares: [UUID]) {
+        onlinePeers.remove(peer)
+        if book.remove(peer.rawValue) { saveDirectoryNow() }
+        for id in shares { remove(id) }
+    }
+
     /// Deletes the job and its notification. Not while it is being offered or running.
     func remove(_ id: UUID) {
         guard let store, let model, !busy.contains(id) else { return }
@@ -967,7 +999,7 @@ final class OutboxCoordinator {
         guard let target else { return nil }
         let live = model?.peers[ConnectID(rawValue: target.peer)]
         let title = live?.title ?? target.title
-        let host = (live?.shownHost ?? directory[target.peer]?.shownHost ?? "")
+        let host = (live?.shownHost ?? book[target.peer]?.shownHost ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return host.isEmpty || host.caseInsensitiveCompare(title) == .orderedSame ? title : host
     }
@@ -1027,13 +1059,16 @@ final class OutboxCoordinator {
         for name in pending.unreadable where reportedUnreadable.insert("SentNotes/\(name)").inserted {
             Self.log.error("unreadable sent note \(name, privacy: .public)")
         }
+        for note in pending.notes where !importedNotes.contains(note.id) {
+            let peer = ConnectID(rawValue: note.peer)
+            model.addNoteSentFromShare(id: note.id, text: note.text, to: peer, date: note.sentAt)
+            peerUsed(peer, at: note.sentAt)
+            importedNotes.insert(note.id)
+        }
+        // The use is in peers.json before its record goes (`PeerDirectory.pendingUses`): a sheet
+        // that reads the file next finds it in one or the other.
+        if directorySave != nil { saveDirectoryNow() }
         for note in pending.notes {
-            if !importedNotes.contains(note.id) {
-                let peer = ConnectID(rawValue: note.peer)
-                model.addNoteSentFromShare(id: note.id, text: note.text, to: peer, date: note.sentAt)
-                peerUsed(peer, at: note.sentAt)
-                importedNotes.insert(note.id)
-            }
             do {
                 try journal.remove(note.id)
             } catch {
@@ -1133,10 +1168,14 @@ final class OutboxCoordinator {
         for name in pending.unreadable where reportedUnreadable.insert("SentFiles/\(name)").inserted {
             Self.log.error("unreadable sent files \(name, privacy: .public)")
         }
+        for record in pending.records {
+            peerUsed(ConnectID(rawValue: record.peer), at: record.sentAt)
+        }
+        // The use is in peers.json before its record goes (`PeerDirectory.pendingUses`).
+        if directorySave != nil { saveDirectoryNow() }
         var removedJob = false
         for record in pending.records {
             let id = record.id
-            peerUsed(ConnectID(rawValue: record.peer), at: record.sentAt)
             let offered = transferOf[id].flatMap { model?.transfers[$0]?.state.isActive } ?? false
             switch SentFilesImport.action(jobAt: store.place(of: id), inUse: busy.contains(id) || offered) {
             case .keep:
@@ -1175,20 +1214,29 @@ final class OutboxCoordinator {
 
     // MARK: peers.json
 
-    /// The user sent something to this device: the sheet lists it first next time.
+    /// The user sent something to this device: the sheet lists it first next time. A device not
+    /// kept yet (seen, but never online) is kept from now on; a stranger never is (`PeerBook`).
     func peerUsed(_ peer: ConnectID, at date: Date = .now) {
         guard store != nil else { return }
-        if directory[peer.rawValue] == nil, let snapshot = model?.peers[peer] { record(snapshot) }
-        // A message the sheet sent is imported later; it must not make a later choice look older.
-        guard var entry = directory[peer.rawValue], (entry.lastUsedAt ?? .distantPast) < date else { return }
+        guard var entry = book[peer.rawValue] ?? model?.peers[peer].map(entry(from:)),
+              // A message the sheet sent is imported later; it must not make a later choice look older.
+              (entry.lastUsedAt ?? .distantPast) < date else { return }
         entry.lastUsedAt = date
-        directory[peer.rawValue] = entry
-        scheduleDirectorySave()
+        if book.store(entry) { scheduleDirectorySave() }
     }
 
+    /// A snapshot of a device: kept in peers.json if it is worth keeping and no stranger's, or
+    /// dropped (`PeerBook.store`). A device seen with another group code that the user did not
+    /// add by address is never written, also by its later snapshots (offline, connecting after a
+    /// Refresh or a resume, unreachable), and one never online with us, never added and never
+    /// used is not written until it is.
     private func record(_ peer: PeerSnapshot) {
-        let key = peer.id.rawValue
-        var entry = directory[key] ?? PeerEntry(id: key, title: peer.title, hostname: "", acceptsText: peer.acceptsText)
+        if book.store(entry(from: peer)) { scheduleDirectorySave() }
+    }
+
+    /// The device's entry as `peer` updates it: the one kept, else a new one.
+    private func entry(from peer: PeerSnapshot) -> PeerEntry {
+        var entry = book.entry(for: peer.id.rawValue, title: peer.title, acceptsText: peer.acceptsText, now: .now)
         // The name and whether it takes messages come with the peer's machine info, which only an
         // online snapshot carries. Before that (connecting, after a relaunch) a snapshot has
         // placeholders, the host name and "no messages", which must not replace what was learnt
@@ -1212,20 +1260,13 @@ final class OutboxCoordinator {
             entry.authPort = peer.authPort
             entry.apiVersion = peer.apiVersion
         }
-        entry.isManual = peer.isManual
-        switch peer.state {
-        case .online:
-            entry.lastState = .online
-            entry.lastOnlineAt = .now
-        case .wrongGroupCode:
-            entry.lastState = .wrongGroupCode
-        default:
-            // Retrying after a different group code is still a different group code.
-            if entry.lastState == .online { entry.lastState = .other }
+        let state: PeerEntry.LastState = switch peer.state {
+        case .online: .online
+        case .wrongGroupCode: .wrongGroupCode
+        default: .other
         }
-        guard entry != directory[key] else { return }
-        directory[key] = entry
-        scheduleDirectorySave()
+        entry.sighted(state, isManual: peer.isManual, isUserAdded: peer.isUserAdded, at: .now)
+        return entry
     }
 
     /// They were online until now.
@@ -1234,10 +1275,10 @@ final class OutboxCoordinator {
         let now = Date.now
         for id in ids {
             onlinePeers.remove(id)
-            guard var entry = directory[id.rawValue] else { continue }
+            guard var entry = book[id.rawValue] else { continue }
             entry.lastOnlineAt = now
             if entry.lastState == .online { entry.lastState = .other }
-            directory[id.rawValue] = entry
+            book.store(entry)
         }
         scheduleDirectorySave()
     }
@@ -1246,11 +1287,10 @@ final class OutboxCoordinator {
     private func noteTargetsUsed() {
         var changed = false
         for entry in entries {
-            guard let target = entry.job.target, var peer = directory[target.peer],
+            guard let target = entry.job.target, var peer = book[target.peer],
                   (peer.lastUsedAt ?? .distantPast) < entry.job.createdAt else { continue }
             peer.lastUsedAt = entry.job.createdAt
-            directory[target.peer] = peer
-            changed = true
+            if book.store(peer) { changed = true }
         }
         if changed { scheduleDirectorySave() }
     }
@@ -1269,13 +1309,23 @@ final class OutboxCoordinator {
         directorySave?.cancel()
         directorySave = nil
         guard let root else { return }
-        let kept = PeerDirectory.arranged(Array(directory.values))
+        // Without strangers, entries not worth keeping and expired entries (`PeerDirectory.kept`),
+        // which then leave memory too; the strangers stay known (`PeerBook.keepOnly`). Before an
+        // entry goes as unused, what the sheet did that is not imported yet counts (`pendingUses`):
+        // a save due when the app was suspended runs on resume before the import. Read only then:
+        // it lists folders.
+        let now = Date.now
+        let peers = Array(book.entries.values)
+        let uses = store.flatMap { store in
+            peers.contains { $0.isExpired(at: now) || !$0.isWorthKeeping } ? PeerDirectory.pendingUses(outbox: store) : nil
+        } ?? [:]
+        let kept = PeerDirectory.kept(peers, now: now, pendingUses: uses)
         do {
-            try PeerDirectory(root: root).save(kept)
+            try PeerDirectory(root: root).save(kept, now: now)
         } catch {
             Self.log.error("peers: \(String(describing: error), privacy: .public)")
         }
-        directory = Dictionary(kept.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        book.keepOnly(kept)
     }
 
     // MARK: Details

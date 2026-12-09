@@ -41,11 +41,20 @@ public struct PeerEntry: Codable, Sendable, Equatable, Identifiable {
     /// The device type's label ("Linux"; "" when not known). The sheet does not show it: the app
     /// keeps it to redraw `machine` when a snapshot leaves the type as it was (`take(_:isOnline:)`).
     public var kind: String?
+    /// When the app first saved the device: what a device never online and never used expires
+    /// by (`lastActivity`). Nil in files written before expiry; the app stamps those entries
+    /// when it reads them.
+    public var addedAt: Date?
+    /// The user added the device by its address, as opposed to it being found by discovery or
+    /// registering itself, which anyone can do (`isManual` covers both). Nil in older files,
+    /// where `isManual` stands in.
+    public var isUserAdded: Bool?
 
     public init(id: String, title: String, hostname: String, address: String? = nil, isManual: Bool = false,
                 acceptsText: Bool = true, lastState: LastState = .other, lastOnlineAt: Date? = nil,
                 lastUsedAt: Date? = nil, port: UInt16? = nil, authPort: UInt16? = nil, apiVersion: String? = nil,
-                host: String? = nil, machine: String? = nil, symbol: String? = nil, kind: String? = nil) {
+                host: String? = nil, machine: String? = nil, symbol: String? = nil, kind: String? = nil,
+                addedAt: Date? = nil, isUserAdded: Bool? = nil) {
         self.id = id
         self.title = title
         self.hostname = hostname
@@ -62,6 +71,40 @@ public struct PeerEntry: Codable, Sendable, Equatable, Identifiable {
         self.machine = machine
         self.symbol = symbol
         self.kind = kind
+        self.addedAt = addedAt
+        self.isUserAdded = isUserAdded
+    }
+}
+
+extension PeerEntry {
+    /// The user added the device by its address; in a file from a build before `isUserAdded`,
+    /// `isManual` stands in (the app fixes it once at launch, `settleAtLaunch`).
+    var isAddedByUser: Bool { isUserAdded ?? isManual }
+
+    /// Never online with our group code, last seen with another one, and not added by the user:
+    /// a device someone else's, which the sheet's list does not keep. One that was online with us
+    /// once and later shows another code is kept: that is the laptop whose code changed.
+    public var isStranger: Bool {
+        lastState == .wrongGroupCode && lastOnlineAt == nil && !isAddedByUser
+    }
+
+    /// Online with us once, added by the user, or used: a device the sheet's list keeps. One
+    /// seen only connecting, unreachable or offline is not (it may be anyone's, and the sheet
+    /// could send it nothing by itself); it is kept once it comes online with us.
+    public var isWorthKeeping: Bool {
+        lastOnlineAt != nil || isAddedByUser || lastUsedAt != nil
+    }
+
+    /// The latest of when it was last online, last used and first saved; nil when none is known.
+    public var lastActivity: Date? {
+        [lastOnlineAt, lastUsedAt, addedAt].compactMap { $0 }.max()
+    }
+
+    /// Not online and not used for longer than `PeerDirectory.expiry`. An entry without any date
+    /// never expires: the app stamps `addedAt` on such entries when it reads them.
+    public func isExpired(at now: Date) -> Bool {
+        guard let last = lastActivity else { return false }
+        return now.timeIntervalSince(last) > PeerDirectory.expiry
     }
 }
 
@@ -186,20 +229,67 @@ public struct PeerDirectory: Sendable {
         url = root.appending(path: Self.fileName, directoryHint: .notDirectory)
     }
 
-    /// The saved devices in display order. A missing, corrupt or newer file reads as no devices:
-    /// the sheet then offers "Choose in Warp Transfer", and the app rewrites the file soon.
-    public func load() -> [PeerEntry] {
+    /// How long an entry stays without the device being online or used (`PeerEntry.isExpired`).
+    public static let expiry: TimeInterval = 30 * 24 * 60 * 60
+
+    /// The saved devices in display order, without strangers, devices never online, added or
+    /// used, and expired entries (`kept`). A
+    /// missing, corrupt or newer file reads as no devices: the sheet then offers "Choose in Warp
+    /// Transfer", and the app rewrites the file soon.
+    ///
+    /// Only the app writes the file, so what the sheet sends by itself reaches `lastUsedAt` only
+    /// once the app runs. Both pass `pendingUses(outbox:)`: without it, a device the sheet sends
+    /// to every day while the app does not run would expire 30 days after the app last saw it.
+    public func load(now: Date = .now, pendingUses: [String: Date] = [:]) -> [PeerEntry] {
         guard let data = try? Data(contentsOf: url),
               let file = try? JSONFile.decoder().decode(File.self, from: data),
               file.v == Self.schemaVersion
         else { return [] }
-        return Self.arranged(file.peers)
+        return Self.kept(file.peers, now: now, pendingUses: pendingUses)
     }
 
-    /// Writes `peers` atomically, in display order, one entry per id, at most `maxEntries`.
-    public func save(_ peers: [PeerEntry]) throws {
-        let file = File(v: Self.schemaVersion, peers: Self.arranged(peers))
+    /// Writes what `kept` keeps of `peers` atomically.
+    public func save(_ peers: [PeerEntry], now: Date = .now) throws {
+        let file = File(v: Self.schemaVersion, peers: Self.kept(peers, now: now))
         try JSONFile.encoder().encode(file).write(to: url, options: .atomic)
+    }
+
+    /// `peers` without strangers (`PeerEntry.isStranger`), entries not worth keeping
+    /// (`PeerEntry.isWorthKeeping`) and entries expired at `now`, in display order, one entry per
+    /// id, at most `maxEntries`. The filter comes first, so that strangers cannot take the places
+    /// of devices that are kept.
+    ///
+    /// `pendingUses` (`pendingUses(outbox:)`) first moves each listed device's `lastUsedAt` up to
+    /// its date, so that a use the app has not taken in yet counts in the order and in expiry. It
+    /// never adds a device.
+    public static func kept(_ peers: [PeerEntry], now: Date, pendingUses: [String: Date] = [:]) -> [PeerEntry] {
+        let used = pendingUses.isEmpty ? peers : peers.map { entry in
+            var entry = entry
+            if let date = pendingUses[entry.id], (entry.lastUsedAt ?? .distantPast) < date { entry.lastUsedAt = date }
+            return entry
+        }
+        return arranged(used.filter { !$0.isStranger && $0.isWorthKeeping && !$0.isExpired(at: now) })
+    }
+
+    /// When the share sheet last used each device in ways the app has not taken in yet, by peer
+    /// id: the shares it sent by itself (`SentNotesJournal`, `SentFilesJournal`) and those it
+    /// queued for the app (ready/ and sending/, not finished or declined). The app moves these
+    /// into `lastUsedAt` as it imports and lists them (`OutboxCoordinator.peerUsed`,
+    /// `noteTargetsUsed`); until then `load` and `kept` count them. Unreadable records are left out.
+    public static func pendingUses(outbox: Outbox) -> [String: Date] {
+        var uses: [(String, Date)] = []
+        if let notes = try? SentNotesJournal(root: outbox.root) {
+            uses += notes.pending().notes.map { ($0.peer, $0.sentAt) }
+        }
+        if let files = try? SentFilesJournal(root: outbox.root) {
+            uses += files.pending().records.map { ($0.peer, $0.sentAt) }
+        }
+        for queue in [Outbox.Queue.ready, .sending] {
+            for job in outbox.jobs(in: queue).jobs where !job.lastKnownState.isFinal {
+                if let peer = job.target?.peer { uses.append((peer, job.createdAt)) }
+            }
+        }
+        return Dictionary(uses, uniquingKeysWith: max)
     }
 
     /// Last used first, then last online; devices never used or seen go last, by title. Keeps

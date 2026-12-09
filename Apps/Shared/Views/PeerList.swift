@@ -24,7 +24,17 @@ struct PeerList: View {
                 PeerRow(peer: peer, badge: model.attentionCount(for: peer.id))
                     .tag(Optional(peer.id))
                     .contextMenu {
-                        Button("Reconnect", systemImage: "arrow.clockwise") { model.reconnect(peer.id) }
+                        // Each only for a device that is not online and has nothing running, as
+                        // on the device page and in the menu bar (`DeviceActions`): either closes
+                        // its channel, which cuts a receive and fails the offers waiting.
+                        if model.reconnectBlocker(peer.id) == nil {
+                            Button("Reconnect", systemImage: "arrow.clockwise") { model.reconnect(peer.id) }
+                        }
+                        if model.canForget(peer.id) {
+                            Button("Forget Device…", systemImage: "trash", role: .destructive) {
+                                model.requestForget(peer.id)
+                            }
+                        }
                     }
                     #if os(macOS)
                     .dropDestination(for: URL.self) { urls, _ in
@@ -43,6 +53,10 @@ struct PeerList: View {
                 HiddenDevicesRow(count: hidden) { model.setShowsOfflineDevices(true) }
             }
         }
+        #if os(iOS)
+        // Asks the session only: the share cards above the devices are not touched.
+        .refreshable { await model.refreshDevices() }
+        #endif
         .overlay {
             if showsEmptyState {
                 if hidden == 0 {
@@ -51,6 +65,8 @@ struct PeerList: View {
                     } description: {
                         Text("Computers and phones running a Warpinator-compatible app on this network, with the same group code, appear here.")
                     }
+                    // Nothing to tap here: a pull to refresh that starts on it reaches the list.
+                    .allowsHitTesting(false)
                 } else {
                     // Every known device left the network, and the setting hides them all.
                     ContentUnavailableView {

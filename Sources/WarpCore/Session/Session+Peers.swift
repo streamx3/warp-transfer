@@ -28,7 +28,11 @@ final class PeerRecord {
     var wasOnline = false
     /// The user added this peer by address (`connect(toAddress:)`), which `isManual` does not
     /// tell apart from a registration anyone can send. Never forgotten to make room either.
-    var userAdded = false
+    /// Kept in the snapshot (`PeerSnapshot.isUserAdded`), which the apps use for the same test.
+    var userAdded: Bool {
+        get { snapshot.isUserAdded }
+        set { snapshot.isUserAdded = newValue }
+    }
     /// The latest DNS-SD record seen while the peer was online, applied at the next dial
     /// (`discovered`, `dialTarget`).
     var announced: DiscoveredService?
@@ -164,6 +168,34 @@ extension WarpSession {
         if peerTable[peer] != nil {
             discovery?.refresh(peer)
             restartConnection(peer)
+        }
+    }
+
+    /// Looks for devices again (Refresh Devices): restarts the DNS-SD browse, so that fresh
+    /// queries go out (`DNSSDDiscovery.restartBrowsing`), and dials again every known device that
+    /// is offline, unreachable or on another group code (`isRetriedByRefresh`). Never stops the
+    /// session, rebinds, re-announces, or touches a device that is online or awaiting duplex:
+    /// either may carry a receive, and closing its channel cuts it. A device connecting is an
+    /// attempt already under way. Ignored (false) unless the session runs, and within
+    /// `refreshInterval` of the last refresh.
+    @discardableResult public func refreshPeers() -> Bool {
+        guard case .running = status, !termination.isTerminated, !stopping else { return false }
+        let now = ContinuousClock.now
+        if let last = lastRefresh, now - last < refreshInterval { return false }
+        lastRefresh = now
+        discovery?.restartBrowsing()
+        // These records hold no channel (`runConnection` clears it before each of these states,
+        // `dropConnection` too), so the restart closes nothing.
+        let retried = peerTable.values.filter { Self.isRetriedByRefresh($0.snapshot.state) }.map(\.snapshot.id)
+        for id in retried { restartConnection(id) }
+        log("Looking for devices again; trying \(retried.count) that \(retried.count == 1 ? "is" : "are") not online")
+        return true
+    }
+
+    static func isRetriedByRefresh(_ state: PeerState) -> Bool {
+        switch state {
+        case .offline, .unreachable, .wrongGroupCode: true
+        case .connecting, .awaitingDuplex, .online: false
         }
     }
 
@@ -551,11 +583,58 @@ extension WarpSession {
         guard excess > 0 else { return }
         for r in unproven.sorted(by: { $0.added < $1.added }).prefix(excess) {
             let id = r.snapshot.id
-            dropConnection(id, reason: nil)   // cancels its loop and closes its channel
-            peerTable[id] = nil
+            removeRecord(id)
             emit(.peerRemoved(id))
             log("Forgot \(r.snapshot.hostname) (\(id)): too many devices that are not connected")
         }
+    }
+
+    /// Drops `id`'s record, stopping its connection loop and closing any channel to it. Every
+    /// record the session drops goes through here (`forget`, `forgetUnconnectedPeers`).
+    ///
+    /// DNS-SD is told to report the device again (`DNSSDDiscovery.reportAgain`): a browse
+    /// restart (Refresh Devices) reports a record only if it changed, as the session keeps one
+    /// for every device it was told of, and a device it dropped that is still on the network
+    /// must come back as a new record (`discovered`).
+    private func removeRecord(_ id: ConnectID) {
+        dropConnection(id, reason: nil)   // cancels its loop and closes its channel
+        peerTable[id] = nil
+        discovery?.reportAgain(id)
+    }
+
+    /// Forgets a device at the user's request: stops dialling it, closes any channel to it, and
+    /// drops its record, its transfer records and its notes. Files it sent stay where they are.
+    /// Its certificate goes with the record: the only copy is its channel's (`PeerLink`), and
+    /// every dial fetches the certificate afresh (`runConnection`), so a comeback starts clean.
+    /// Emits `.transferRemoved` for each transfer record and then `.peerRemoved`, also for a
+    /// device no longer known, so that a caller waiting for it always gets it.
+    ///
+    /// False, changing nothing, while the device is online or a transfer with it is busy
+    /// (`TransferRecord.isBusy`): forgetting must never stop a transfer without saying so.
+    ///
+    /// A device still on the network comes back as a new record when DNS-SD reports it again
+    /// (`discovered`, also after `refreshPeers`: `removeRecord` has the restart report its record
+    /// even unchanged), when it asks whether we have a channel to it (`peerAskedForDuplex`), or
+    /// when it registers. Until then its offers and notes are refused as from an unknown device.
+    @discardableResult public func forget(_ peer: ConnectID) -> Bool {
+        if let r = peerTable[peer] {
+            guard r.snapshot.state != .online,
+                  !transferTable.values.contains(where: { $0.snapshot.id.peer == peer && $0.isBusy })
+            else { return false }
+            removeRecord(peer)
+            log("Forgot \(r.snapshot.title) (\(peer)) at the user's request")
+        } else {
+            // Not known (any more): a record dropped earlier asked for this already
+            // (`removeRecord`); asking again does no harm.
+            discovery?.reportAgain(peer)
+        }
+        for id in transferTable.keys where id.peer == peer {
+            transferTable[id] = nil
+            emit(.transferRemoved(id))
+        }
+        notes.removeAll { $0.peer == peer }
+        emit(.peerRemoved(peer))
+        return true
     }
 
     static let maxUnconnectedPeers = 256

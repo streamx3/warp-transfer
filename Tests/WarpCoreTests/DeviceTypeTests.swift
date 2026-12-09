@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import dnssd
 import Foundation
+import Synchronization
 import Testing
+import WarpWire
 @testable import WarpCore
 #if canImport(AppKit)
 import AppKit
@@ -276,4 +279,325 @@ import AppKit
         }
     }
     #endif
+}
+
+/// Refresh Devices restarts the DNS-SD browse (`DNSSDDiscovery.restartBrowsing`). Driven here
+/// without mDNSResponder: the replies are fed in on the discovery queue.
+extension WarpSession {
+    func setDiscoveryForTest(_ d: DNSSDDiscovery) { discovery = d }
+}
+
+@Suite struct BrowseRestartTests {
+    static let name = "PEER-000000000000000000000001"
+    static let id = ConnectID(rawValue: name)
+    static let v4 = IPAddress("192.168.1.5")!
+    static let v6 = IPAddress("2001:db8::5")!
+
+    /// The records a discovery reported, in order.
+    final class Updates: Sendable {
+        private let seen = Mutex<[DiscoveredService]>([])
+
+        init(_ discovery: DNSSDDiscovery) {
+            let events = discovery.events
+            Task { [weak self] in
+                for await event in events {
+                    if case .updated(let service) = event { self?.seen.withLock { $0.append(service) } }
+                }
+            }
+        }
+
+        var all: [DiscoveredService] { seen.withLock { $0 } }
+    }
+
+    static let add = DNSServiceFlags(kDNSServiceFlagsAdd)
+
+    /// A discovery whose restarts and address queries keep their window for a minute, so that a
+    /// test that is not about the window never sees it end, however loaded the machine is.
+    static func discovery() -> DNSSDDiscovery {
+        let d = DNSSDDiscovery(live: false)
+        d.queue.sync { d.rediscoveryWindow = .seconds(60) }
+        return d
+    }
+
+    /// The browse reports `name`.
+    static func added(_ d: DNSSDDiscovery, _ name: String = name) {
+        d.queue.sync { d.browseReply(flags: add, ifIndex: 1, err: 0, name: name) }
+    }
+
+    static func resolved(_ d: DNSSDDiscovery, _ name: String = name, host: String = "peer.local.",
+                         port: UInt16 = 42000) {
+        let txt = DNSSDDiscovery.encodeTXT(DNSSDDiscovery.realTXT(hostname: "peer", authPort: 42001,
+                                                                 deviceKind: nil, alternate: false))
+        d.queue.sync { d.resolveReply(name: name, err: 0, host: host, port: port, txt: txt) }
+    }
+
+    static func address(_ d: DNSSDDiscovery, _ ip: IPAddress, _ name: String = name) {
+        d.queue.sync { d.addressReply(name: name, added: true, address: ip) }
+    }
+
+    /// A browse that has found `name` at `host` with both addresses.
+    static func found(_ d: DNSSDDiscovery, _ name: String = name, host: String = "peer.local.",
+                      addresses: [IPAddress] = [v4, v6]) {
+        added(d, name)
+        resolved(d, name, host: host)
+        for ip in addresses { address(d, ip, name) }
+    }
+
+    static func queries(_ d: DNSSDDiscovery, _ host: String = "peer.local.", _ name: String = name) -> Int {
+        d.queue.sync { d.startedForTest.count { $0 == "addr:\(name):\(host)" } }
+    }
+
+    /// Returns once every record reported so far has reached `updates`: the browse finds a device
+    /// of its own, whose records come after them on the same stream.
+    static func drained(_ d: DNSSDDiscovery, _ updates: Updates) async throws {
+        let marker = "MARKER-\(UUID().uuidString)"
+        found(d, marker, host: "marker.local.", addresses: [IPAddress("192.168.1.250")!])
+        try await LoopbackTests.until("the marker's record", timeout: 5) {
+            updates.all.contains { $0.ident.rawValue == marker && !$0.addresses.isEmpty }
+        }
+    }
+
+    /// What `updates` got for the device (`id`) after its first `skip` records.
+    static func records(_ updates: Updates, after skip: Int) -> [DiscoveredService] {
+        Array(updates.all.filter { $0.ident == id }.dropFirst(skip))
+    }
+
+    @Test func restartKeepsAnsweringForKnownDevices() throws {
+        let d = Self.discovery()
+        d.startBrowsing()
+        Self.found(d)
+        #expect(d.current(Self.id)?.addresses == [Self.v4, Self.v6])
+        d.restartBrowsing()
+        d.queue.sync {}
+        #expect(d.queue.sync { d.startedForTest.count { $0 == "browse" } } == 2)
+        #expect(d.current(Self.id)?.addresses == [Self.v4, Self.v6])
+        d.stopBrowsing()
+        #expect(d.current(Self.id) == nil)
+    }
+
+    /// Reported again after a restart, a device keeps its addresses, whichever address
+    /// mDNSResponder reports first, and a record that has not changed is not reported again. The
+    /// session would take it for news: for a device whose address came from a registration or
+    /// was typed in, the record's address is a move, which redials a device connecting or
+    /// awaiting duplex and fails the offers waiting on its channel (`WarpSession.discovered`).
+    @Test func aReaddedDeviceStartsFromItsAddresses() async throws {
+        let d = Self.discovery()
+        let updates = Updates(d)
+        d.startBrowsing()
+        Self.found(d)
+        try await LoopbackTests.until("first records", timeout: 5) { updates.all.count == 3 }
+        d.restartBrowsing()
+        let queries = Self.queries(d)
+        Self.added(d)
+        #expect(Self.queries(d) == queries + 1, "no address query for the known target")
+        Self.resolved(d)
+        Self.address(d, Self.v6)
+        Self.address(d, Self.v4)
+        #expect(d.current(Self.id)?.addresses == [Self.v4, Self.v6])
+        #expect(d.current(Self.id)?.preferredAddress == Self.v4)
+        try await Self.drained(d, updates)
+        #expect(Self.records(updates, after: 3).isEmpty, "an unchanged record was reported again")
+    }
+
+    /// What does change after a restart is reported as before: the record, a new address, an
+    /// address the restarted query did not confirm. Repeats of the record are not.
+    @Test func aChangeAfterARestartIsReported() async throws {
+        let d = Self.discovery()
+        let updates = Updates(d)
+        d.startBrowsing()
+        Self.found(d)
+        try await LoopbackTests.until("first records", timeout: 5) { updates.all.count == 3 }
+        d.restartBrowsing()
+        Self.added(d)
+        Self.resolved(d, port: 42010)
+        Self.resolved(d, port: 42010)     // a second interface, say: the same record
+        Self.address(d, Self.v4)
+        Self.address(d, Self.v6)
+        let other = IPAddress("192.168.1.9")!
+        Self.address(d, other)
+        try await Self.drained(d, updates)
+        let after = Self.records(updates, after: 3)
+        #expect(after.map(\.port) == [42010, 42010])
+        #expect(after.map(\.addresses) == [[Self.v4, Self.v6], [Self.v4, Self.v6, other]])
+    }
+
+    /// The session forgot the device (`WarpSession.forget`): its next record is reported even
+    /// unchanged, so that Refresh Devices brings back a device still on the network. Before the
+    /// restart or while its record is carried.
+    @Test(arguments: [true, false])
+    func aForgottenDeviceIsReportedAgain(beforeTheRestart: Bool) async throws {
+        let d = Self.discovery()
+        let updates = Updates(d)
+        d.startBrowsing()
+        Self.found(d)
+        try await LoopbackTests.until("first records", timeout: 5) { updates.all.count == 3 }
+        if beforeTheRestart { d.reportAgain(Self.id) }
+        d.restartBrowsing()
+        if !beforeTheRestart { d.reportAgain(Self.id) }
+        Self.added(d)
+        Self.resolved(d)
+        Self.resolved(d)
+        try await Self.drained(d, updates)
+        #expect(Self.records(updates, after: 3).map(\.addresses) == [[Self.v4, Self.v6]])
+    }
+
+    /// A session, not started, that takes `d` for its discovery.
+    static func session(_ d: DNSSDDiscovery) async -> WarpSession {
+        let config = WarpConfiguration(groupCode: "BrowseGroup", displayName: "Test", userName: "test",
+                                       hostname: "test", downloadDirectory: FileManager.default.temporaryDirectory,
+                                       useDiscovery: false)
+        let session = WarpSession(configuration: config, store: EphemeralStateStore())
+        await session.setDiscoveryForTest(d)
+        return session
+    }
+
+    /// The session's `forget` asks for that, for a device it has a record of and for one it
+    /// no longer knows.
+    @Test(arguments: [true, false])
+    func forgetAsksDiscoveryToReportTheDeviceAgain(known: Bool) async throws {
+        let d = Self.discovery()
+        let updates = Updates(d)
+        d.startBrowsing()
+        Self.found(d)
+        try await LoopbackTests.until("first records", timeout: 5) { updates.all.count == 3 }
+        let session = await Self.session(d)
+        if known {
+            // As the session's discovery task hands it over (`handleDiscovery`).
+            await session.discovered(try #require(updates.all.last))
+            #expect(await session.peers().map(\.id) == [Self.id])
+        }
+        #expect(await session.forget(Self.id))
+        #expect(await session.peers().isEmpty)
+        d.restartBrowsing()
+        Self.added(d)
+        Self.resolved(d)
+        try await Self.drained(d, updates)
+        #expect(Self.records(updates, after: 3).count == 1)
+    }
+
+    /// The session's other way of dropping a record asks for it as well: a flood of more than
+    /// `maxUnconnectedPeers` registrations pushes out the oldest records of devices never online
+    /// (`forgetUnconnectedPeers`), here one DNS-SD found that is still connecting. Its record does
+    /// not change, so without that a restart reported nothing, and Refresh Devices never brought
+    /// it back.
+    @Test func aDeviceAFloodPushedOutComesBackOnRefresh() async throws {
+        let d = Self.discovery()
+        let updates = Updates(d)
+        d.startBrowsing()
+        Self.found(d)
+        try await LoopbackTests.until("first records", timeout: 5) { updates.all.count == 3 }
+        let session = await Self.session(d)
+        await session.discovered(try #require(updates.all.last))
+        #expect(await session.peers().first { $0.id == Self.id }?.state == .connecting)
+        for i in 0..<WarpSession.maxUnconnectedPeers {
+            var presence = WirePresence()
+            presence.ident = "FLOOD\(i)-00000000000000000000"
+            presence.hostname = "flood\(i)"
+            presence.port = 9
+            presence.authPort = 9
+            presence.apiVersion = 2
+            _ = await session.manualRegistration(presence, remote: "ipv4:127.0.0.1:50000")
+        }
+        #expect(await !session.peers().contains { $0.id == Self.id }, "the flood did not push it out")
+
+        d.restartBrowsing()   // Refresh Devices (`refreshPeers`)
+        Self.added(d)
+        Self.resolved(d)
+        try await Self.drained(d, updates)
+        let again = Self.records(updates, after: 3)
+        #expect(again.map(\.addresses) == [[Self.v4, Self.v6]], "the restart did not report it again")
+        for record in again { await session.discovered(record) }
+        #expect(await session.peers().contains { $0.id == Self.id }, "Refresh did not bring it back")
+    }
+
+    /// Reconnect (`refresh`) reports the record again, changed or not, as it always has; also
+    /// after a restart.
+    @Test func reconnectReportsTheRecordAgain() async throws {
+        let d = Self.discovery()
+        let updates = Updates(d)
+        d.startBrowsing()
+        Self.found(d)
+        try await LoopbackTests.until("first records", timeout: 5) { updates.all.count == 3 }
+        d.restartBrowsing()
+        Self.added(d)
+        Self.resolved(d)
+        d.refresh(Self.id)
+        d.queue.sync {}
+        Self.resolved(d)
+        try await Self.drained(d, updates)
+        #expect(Self.records(updates, after: 3).map(\.addresses) == [[Self.v4, Self.v6]])
+    }
+
+    @Test func aNewTargetStartsAfresh() throws {
+        let d = Self.discovery()
+        d.startBrowsing()
+        Self.found(d)
+        d.restartBrowsing()
+        Self.added(d)
+        Self.resolved(d, host: "moved.local.")
+        #expect(d.current(Self.id)?.addresses == [])
+        #expect(Self.queries(d, "moved.local.") == 1)
+        Self.address(d, IPAddress("192.168.1.77")!)
+        #expect(d.current(Self.id)?.addresses == [IPAddress("192.168.1.77")!])
+    }
+
+    /// A restarted address query that does not report an address it started from within the
+    /// window drops it: it went while no query ran.
+    @Test func anAddressNotReportedAgainIsDropped() async throws {
+        let d = DNSSDDiscovery(live: false)
+        let updates = Updates(d)
+        d.queue.sync { d.rediscoveryWindow = .milliseconds(300) }
+        d.startBrowsing()
+        Self.found(d)
+        d.restartBrowsing()
+        Self.added(d)
+        Self.resolved(d)
+        Self.address(d, Self.v6)
+        try await LoopbackTests.until("the old address dropped", timeout: 5) {
+            d.current(Self.id)?.addresses == [Self.v6]
+        }
+        try await LoopbackTests.until("the drop reported", timeout: 5) {
+            updates.all.last { $0.ident == Self.id }?.addresses == [Self.v6]
+        }
+    }
+
+    /// Reconnect re-resolves a device (`refresh`). Its address query was cancelled with the
+    /// resolve and, with the same target, never started again: address changes went unseen.
+    @Test func refreshKeepsFollowingAddresses() throws {
+        let d = Self.discovery()
+        d.startBrowsing()
+        Self.found(d)
+        let queries = Self.queries(d)
+        d.refresh(Self.id)
+        d.queue.sync {}
+        Self.resolved(d)
+        #expect(Self.queries(d) == queries + 1)
+        #expect(d.current(Self.id)?.addresses == [Self.v4, Self.v6])
+    }
+
+    @Test func carriedRecordsExpire() async throws {
+        let d = Self.discovery()
+        let other = ConnectID(rawValue: "PEER-000000000000000000000002")
+        d.startBrowsing()
+        Self.found(d)
+        Self.found(d, other.rawValue, host: "other.local.", addresses: [IPAddress("192.168.1.6")!])
+        // Each restart takes the window as it is when it runs on the queue.
+        d.queue.sync { d.rediscoveryWindow = .milliseconds(300) }
+        d.restartBrowsing()
+        Self.added(d, other.rawValue)     // back; the first one is not
+        d.queue.sync { d.rediscoveryWindow = .seconds(60) }
+        d.restartBrowsing()
+        d.queue.sync {}
+        // The first restart's record is kept, as well as what the second browse had.
+        #expect(d.current(Self.id) != nil)
+        #expect(d.current(other) != nil)
+        // The first restart's window is over, the second's is not.
+        try await Task.sleep(for: .seconds(1))
+        #expect(d.current(Self.id) != nil, "the first restart's window ended the second's")
+        d.queue.sync { d.rediscoveryWindow = .milliseconds(300) }
+        d.restartBrowsing()
+        try await LoopbackTests.until("both gone", timeout: 10) {
+            d.current(Self.id) == nil && d.current(other) == nil
+        }
+    }
 }

@@ -17,6 +17,16 @@ struct AppAlert: Identifiable {
     var message: String
 }
 
+/// Forget Device, waiting for the user to confirm (`AppModel.requestForget`).
+struct ForgetRequest: Identifiable {
+    let peer: ConnectID
+    let title: String
+    /// iOS: shares queued for the device when the confirmation was shown, which forgetting
+    /// deletes. Always empty on macOS.
+    let shares: [UUID]
+    var id: ConnectID { peer }
+}
+
 /// A text note as the UI shows it. Mirrors `WarpCore.TextNote`, which has no public initialiser,
 /// so that the app can show a note it sent even if the session does not echo it back.
 struct NoteItem: Identifiable, Hashable {
@@ -164,6 +174,11 @@ final class AppModel {
     private(set) var downloadDirectory: URL
     private(set) var selectedPeer: ConnectID?
     var alert: AppAlert?
+    /// The Connect to Address sheet is shown. Here rather than in a view, so that the menu
+    /// command can open it with the window closed.
+    var showsConnectSheet = false
+    /// Forget Device is asking for confirmation.
+    var forgetRequest: ForgetRequest?
 
     /// iOS: shown by the status banner in place of the service's state while a share sheet sends
     /// files on this app's ports (vault §18.10 step 2): "Finishing a share from the share sheet…
@@ -191,6 +206,9 @@ final class AppModel {
     /// Settings changes queued in `commandChain`, oldest first; see `pendingSettings`.
     @ObservationIgnored private var queuedPatches: [SettingsPatch] = []
     @ObservationIgnored private var isStarted = false
+    /// Devices being forgotten, with the shares the user agreed to delete with them: cleared
+    /// from the app once the session reports them removed (`purge`).
+    @ObservationIgnored private var forgetting: [ConnectID: [UUID]] = [:]
     @ObservationIgnored private(set) var backgroundPhase = BackgroundPhase.foreground
     @ObservationIgnored private var graceTask: Task<Void, Never>?
     #if os(iOS)
@@ -556,6 +574,9 @@ final class AppModel {
             unseenReceived[id] = nil
             unseenUndelivered[id] = nil
             rechecking[id] = nil
+            // After every event the session emitted before the forget, so no older snapshot can
+            // bring the row back; a `.peer` from here on is the device coming back.
+            if let shares = forgetting.removeValue(forKey: id) { purge(id, shares: shares) }
 
         case .transfer(let transfer):
             let old = transfers[transfer.id]?.state
@@ -766,6 +787,70 @@ final class AppModel {
 
     var hasFinishedTransfers: Bool { transfers.values.contains { !$0.state.isActive } }
 
+    var isRunning: Bool {
+        if case .running = status { true } else { false }
+    }
+
+    /// Whether Start or Try Again applies: the cases where the status banner offers one. Never
+    /// while the service runs or starts, so it cannot cut a transfer.
+    var canStartService: Bool {
+        switch groupCodeStatus {
+        case .loading: return false
+        case .unreadable: return true
+        case .ready: break
+        }
+        guard sheetWait == nil else { return false }
+        switch status {
+        case .stopped, .failed, .localNetworkDenied: return true
+        case .starting, .running: return false
+        }
+    }
+
+    /// Offers from `peer` waiting for an answer, oldest first.
+    func waitingOffers(from peer: ConnectID) -> [TransferSnapshot] {
+        transfers.values.filter { $0.id.peer == peer && $0.isIncomingOffer }.sorted { $0.startedAt < $1.startedAt }
+    }
+
+    /// Transfers with `peer` that Stop (or, for a send still waiting, Cancel) applies to: active
+    /// and not an offer to us, which is answered instead. Oldest first.
+    func stoppableTransfers(with peer: ConnectID) -> [TransferSnapshot] {
+        transfers.values.filter { $0.id.peer == peer && $0.state.isActive && !$0.isIncomingOffer }
+            .sorted { $0.startedAt < $1.startedAt }
+    }
+
+    /// Forget Device applies: the device is known and not online, and nothing with it is running
+    /// (`forgetBlocker`).
+    func canForget(_ peer: ConnectID) -> Bool {
+        peers[peer] != nil && forgetBlocker(peer) == nil
+    }
+
+    /// Why `peer` cannot be forgotten now; nil if it can. Forgetting must not stop a transfer
+    /// without saying so, and the session refuses an online device (`WarpSession.forget`).
+    private func forgetBlocker(_ peer: ConnectID) -> String? {
+        if peers[peer]?.state == .online { return "it is online again" }
+        return busyReason(peer)
+    }
+
+    /// Why Reconnect is not offered for `peer` now; nil if it is: the device is known and not
+    /// online, and nothing with it is running or ending, as for Forget Device
+    /// (`DeviceActions.reconnectBlocker`). Reconnect closes the device's channel, which cuts a
+    /// receive running over it and fails the offers waiting on it.
+    func reconnectBlocker(_ peer: ConnectID) -> String? {
+        guard let state = peers[peer]?.state else { return "the device is not known" }
+        return DeviceActions.reconnectBlocker(state: state, busy: busyReason(peer))
+    }
+
+    /// A transfer with `peer` is active, or on iOS a share for it is being claimed, offered or
+    /// sent (`DeviceActions.busyReason`).
+    private func busyReason(_ peer: ConnectID) -> String? {
+        #if os(iOS)
+        let shareBeingSent = outbox?.canForget(peer) == false
+        #else
+        let shareBeingSent = false
+        #endif
+        return DeviceActions.busyReason(with: peer, transfers: transfers.values, shareBeingSent: shareBeingSent)
+    }
+
     /// A guess that Local Network access is denied or blocked; `now` comes from a timeline view.
     func networkHint(at now: Date) -> NetworkHint? {
         guard case .running = status else { return nil }
@@ -921,9 +1006,79 @@ final class AppModel {
         try await session.connect(toAddress: address)
     }
 
+    /// Ignored while `reconnectBlocker` stands in the way, whichever place offered it: the views
+    /// only hide or disable the action, and a menu item can still fire after the state changed.
     func reconnect(_ peer: ConnectID) {
+        guard reconnectBlocker(peer) == nil else { return }
         let session = session
         Task { await session.reconnect(peer) }
+    }
+
+    /// Refresh Devices: the session asks the network again and dials every device that is not
+    /// online (`WarpSession.refreshPeers`, which ignores a repeat within 2 s). Devices that had
+    /// left stay hidden while they are tried again, as after a start (`rechecking`). Takes at
+    /// least a second, so that pull to refresh shows its spinner.
+    func refreshDevices() async {
+        guard isRunning, backgroundPhase == .foreground else { return }
+        let started = ContinuousClock.now
+        let gone = peers.values.filter { $0.state == .offline && rechecking[$0.id] == nil }.map(\.id)
+        for id in gone { rechecking[id] = 0 }
+        if !(await session.refreshPeers()) {
+            // No new attempt is coming.
+            for id in gone where rechecking[id] == 0 { rechecking[id] = nil }
+        }
+        try? await Task.sleep(until: started + .seconds(1), clock: .continuous)
+    }
+
+    /// Asks the user to confirm Forget Device (`forgetRequest`).
+    func requestForget(_ peer: ConnectID) {
+        guard canForget(peer), let snapshot = peers[peer] else { return }
+        #if os(iOS)
+        let shares = outbox?.queuedShares(for: peer) ?? []
+        #else
+        let shares: [UUID] = []
+        #endif
+        forgetRequest = ForgetRequest(peer: peer, title: snapshot.title, shares: shares)
+    }
+
+    /// The user confirmed: the session forgets the device, and once it reports it removed, so
+    /// does the app (`purge`). Received files stay. A device still on the network may come back.
+    func forget(_ request: ForgetRequest) {
+        forgetRequest = nil
+        if let reason = forgetBlocker(request.peer) {
+            report("“\(request.title)” was not forgotten: \(reason).", title: "Device Not Forgotten")
+            return
+        }
+        forgetting[request.peer] = request.shares
+        let session = session
+        Task {
+            guard !(await session.forget(request.peer)) else { return }
+            forgetting[request.peer] = nil
+            report("“\(request.title)” was not forgotten: it is online again, or a transfer with it is still ending.",
+                   title: "Device Not Forgotten")
+        }
+    }
+
+    /// What the app keeps of a device the user forgot: its transfers (the session has removed
+    /// them already), its messages, its counts and notifications; on iOS also its entry in the
+    /// share sheet's list and the shares the user agreed to delete.
+    private func purge(_ peer: ConnectID, shares: [UUID]) {
+        for id in transfers.keys where id.peer == peer {
+            transfers[id] = nil
+            outgoing.release(id)
+            notifier.withdrawOffer(id)
+        }
+        notes.removeAll { $0.peer == peer }
+        unread[peer] = nil
+        unseenReceived[peer] = nil
+        unseenUndelivered[peer] = nil
+        rechecking[peer] = nil
+        strugglingSince[peer] = nil
+        notifier.withdrawAll(from: peer)
+        if selectedPeer == peer { select(nil) }
+        #if os(iOS)
+        outbox?.forgetDevice(peer, shares: shares)
+        #endif
     }
 
     /// Clears the messages with a device (its received-items count is separate).

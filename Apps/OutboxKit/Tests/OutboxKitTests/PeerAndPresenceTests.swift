@@ -5,8 +5,10 @@ import Testing
 @testable import OutboxKit
 
 @Suite struct PeerDirectoryTests {
-    func peer(_ id: String, used: Date? = nil, online: Date? = nil, title: String? = nil) -> PeerEntry {
-        PeerEntry(id: id, title: title ?? id, hostname: "\(id).local", lastOnlineAt: online, lastUsedAt: used)
+    func peer(_ id: String, used: Date? = nil, online: Date? = nil, title: String? = nil,
+              userAdded: Bool? = nil) -> PeerEntry {
+        PeerEntry(id: id, title: title ?? id, hostname: "\(id).local", lastOnlineAt: online, lastUsedAt: used,
+                  isUserAdded: userAdded)
     }
 
     @Test func roundTrip() throws {
@@ -15,31 +17,32 @@ import Testing
         let entry = PeerEntry(id: "thinkbook-1A2B3C", title: "thinkbook", hostname: "thinkbook",
                               address: "192.168.1.98", isManual: true, acceptsText: false,
                               lastState: .wrongGroupCode, lastOnlineAt: t0, lastUsedAt: t0 - 60)
-        try directory.save([entry])
-        #expect(directory.load() == [entry])
+        try directory.save([entry], now: t0)
+        #expect(directory.load(now: t0) == [entry])
     }
 
     @Test func orderIsLastUsedThenLastOnline() throws {
         let temp = try TempDir()
         let directory = PeerDirectory(root: temp.url)
+        // Never used or online, kept because the user added them.
         let peers = [
-            peer("never-b", title: "b"),
+            peer("never-b", title: "b", userAdded: true),
             peer("online-old", online: t0 - 200),
             peer("used-old", used: t0 - 100, online: t0),
-            peer("never-a", title: "a"),
+            peer("never-a", title: "a", userAdded: true),
             peer("online-new", online: t0 - 10),
             peer("used-new", used: t0 - 5),
         ]
-        try directory.save(peers)
-        #expect(directory.load().map(\.id) == ["used-new", "used-old", "online-new", "online-old", "never-a", "never-b"])
+        try directory.save(peers, now: t0)
+        #expect(directory.load(now: t0).map(\.id) == ["used-new", "used-old", "online-new", "online-old", "never-a", "never-b"])
     }
 
     @Test func atMostThirtyTwoAreKept() throws {
         let temp = try TempDir()
         let directory = PeerDirectory(root: temp.url)
         let peers = (0..<40).map { peer("p\($0)", used: t0 - Double($0)) }
-        try directory.save(peers)
-        let loaded = directory.load()
+        try directory.save(peers, now: t0)
+        let loaded = directory.load(now: t0)
         #expect(loaded.count == PeerDirectory.maxEntries)
         #expect(loaded.map(\.id) == (0..<32).map { "p\($0)" })
     }
@@ -48,8 +51,8 @@ import Testing
         let temp = try TempDir()
         let directory = PeerDirectory(root: temp.url)
         try directory.save([peer("a", used: t0 - 100, title: "old"), peer("b", used: t0 - 50),
-                            peer("a", used: t0, title: "new")])
-        #expect(directory.load().map(\.title) == ["new", "b"])
+                            peer("a", used: t0, title: "new")], now: t0)
+        #expect(directory.load(now: t0).map(\.title) == ["new", "b"])
     }
 
     @Test func missingOrCorruptFileMeansNoPeers() throws {
@@ -64,15 +67,235 @@ import Testing
         #expect(directory.load().isEmpty)
 
         // Saving over a corrupt file works.
-        try directory.save([peer("a")])
+        try directory.save([peer("a", online: t0)])
         #expect(directory.load().map(\.id) == ["a"])
+    }
+
+    // MARK: Strangers and expiry
+
+    /// Last seen with another group code, never online with ours, not added by the user.
+    func stranger(_ id: String, used: Date? = nil) -> PeerEntry {
+        PeerEntry(id: id, title: id, hostname: "\(id).local", lastState: .wrongGroupCode, lastUsedAt: used,
+                  addedAt: t0 - 60)
+    }
+
+    @Test func strangersAreNotSaved() throws {
+        let temp = try TempDir()
+        let directory = PeerDirectory(root: temp.url)
+        let friend = peer("friend", online: t0 - 60)
+        try directory.save([stranger("stranger"), friend], now: t0)
+        #expect(directory.load(now: t0) == [friend])
+        let text = try String(contentsOf: directory.url, encoding: .utf8)
+        #expect(!text.contains("stranger"))
+    }
+
+    /// A file an older build wrote may list strangers: they are not read.
+    @Test func strangersInAnOlderFileAreNotRead() throws {
+        let temp = try TempDir()
+        let directory = PeerDirectory(root: temp.url)
+        let json = #"{"v":1,"peers":[{"id":"s","title":"S","hostname":"s","isManual":false,"#
+            + #""acceptsText":true,"lastState":"wrongGroupCode"},"#
+            + #"{"id":"f","title":"F","hostname":"f","isManual":false,"#
+            + #""acceptsText":true,"lastState":"other","lastOnlineAt":"2027-01-15T08:00:00Z"}]}"#
+        try Data(json.utf8).write(to: directory.url)
+        #expect(directory.load(now: t0).map(\.id) == ["f"])
+    }
+
+    /// The laptop whose group code changed: online with us once, so it stays.
+    @Test func aDeviceOnceOnlineStaysOnAnotherCode() throws {
+        var entry = stranger("laptop")
+        entry.lastOnlineAt = t0 - 3600
+        #expect(!entry.isStranger)
+        #expect(PeerDirectory.kept([entry], now: t0) == [entry])
+    }
+
+    /// Added by the user, it stays whatever its code; registered by itself (`isManual` alone), it
+    /// does not. Older files have no `isUserAdded`, and there `isManual` decides.
+    @Test func whoAddedItDecides() {
+        var entry = stranger("x")
+        entry.isUserAdded = true
+        #expect(!entry.isStranger)
+        entry.isUserAdded = nil
+        entry.isManual = true
+        #expect(!entry.isStranger)
+        entry.isUserAdded = false
+        #expect(entry.isStranger)
+        #expect(PeerDirectory.kept([entry], now: t0).isEmpty)
+    }
+
+    /// Never online but not on another code (connecting, unreachable): not a stranger, but kept
+    /// only once it has been online with us, been added by the user or been used.
+    @Test func neverOnlineOtherIsNotAStranger() {
+        var entry = stranger("x")
+        entry.lastState = .other
+        #expect(!entry.isStranger)
+        #expect(!entry.isWorthKeeping)
+        #expect(PeerDirectory.kept([entry], now: t0).isEmpty)
+    }
+
+    /// What keeps a device that is not a stranger: online with us once, added by the user (in an
+    /// older file, `isManual`), or used, also by the sheet in a way the app has not taken in yet
+    /// (`pendingUses`). Registering by itself (`isManual` alone, with `isUserAdded` false) does
+    /// not.
+    @Test func onlineAddedOrUsedIsKept() {
+        let seen = PeerEntry(id: "x", title: "x", hostname: "x.local", addedAt: t0 - 60)
+        #expect(PeerDirectory.kept([seen], now: t0).isEmpty)
+        var registered = seen
+        registered.isManual = true
+        registered.isUserAdded = false
+        #expect(PeerDirectory.kept([registered], now: t0).isEmpty)
+        var older = seen
+        older.isManual = true
+        #expect(PeerDirectory.kept([older], now: t0) == [older])
+        for change in [{ (e: inout PeerEntry) in e.lastOnlineAt = t0 - 60 },
+                       { (e: inout PeerEntry) in e.isUserAdded = true },
+                       { (e: inout PeerEntry) in e.lastUsedAt = t0 - 60 }] {
+            var entry = seen
+            change(&entry)
+            #expect(entry.isWorthKeeping)
+            #expect(PeerDirectory.kept([entry], now: t0) == [entry])
+        }
+        let pending = PeerDirectory.kept([seen], now: t0, pendingUses: ["x": t0 - 60])
+        #expect(pending.map(\.id) == ["x"] && pending.first?.lastUsedAt == t0 - 60)
+    }
+
+    /// Strangers go before the cap: 40 recently used strangers cannot push a device out.
+    @Test func pruningComesBeforeTheCap() {
+        let strangers = (0..<40).map { stranger("s\($0)", used: t0 - Double($0)) }
+        let friend = peer("friend", online: t0 - 86_400)
+        #expect(PeerDirectory.kept(strangers + [friend], now: t0) == [friend])
+    }
+
+    @Test(arguments: [
+        // (last online, last used, added, kept), in days before t0.
+        (31.0, nil, nil, false),
+        (31, 29, nil, true),
+        (29, 31, nil, true),
+        (30, nil, nil, true),
+        (nil, nil, nil, true),
+        (nil, nil, 31, false),
+        (nil, nil, 29, true),
+        (-1, nil, nil, true),
+        (nil, nil, -1, true),
+    ] as [(Double?, Double?, Double?, Bool)])
+    func entriesExpireAfterThirtyDays(online: Double?, used: Double?, added: Double?, kept: Bool) {
+        let day: TimeInterval = 86_400
+        // Added by the user, so that a device never online or used is kept until it expires.
+        var entry = peer("x", used: used.map { t0 - $0 * day }, online: online.map { t0 - $0 * day },
+                         userAdded: true)
+        if let added { entry.addedAt = t0 - added * day }
+        #expect(entry.isExpired(at: t0) == !kept)
+        #expect(PeerDirectory.kept([entry], now: t0).count == (kept ? 1 : 0))
+    }
+
+    @Test func expiryIsExclusive() {
+        let entry = peer("x", online: t0)
+        #expect(!entry.isExpired(at: t0 + PeerDirectory.expiry))
+        #expect(entry.isExpired(at: t0 + PeerDirectory.expiry + 1))
+    }
+
+    /// The sheet only reads: an entry that expired since the app last wrote is not listed.
+    @Test func expiryAppliesWhenRead() throws {
+        let temp = try TempDir()
+        let directory = PeerDirectory(root: temp.url)
+        try directory.save([peer("a", online: t0)], now: t0)
+        #expect(directory.load(now: t0 + 29 * 86_400).map(\.id) == ["a"])
+        #expect(directory.load(now: t0 + 31 * 86_400).isEmpty)
+    }
+
+    // MARK: Uses the app has not imported yet
+
+    /// Online and used 40 days before t0 as far as the app knows, first saved 60 days before.
+    func seenLongAgo(_ id: String) -> PeerEntry {
+        var entry = peer(id, used: t0 - 40 * 86_400, online: t0 - 40 * 86_400)
+        entry.addedAt = t0 - 60 * 86_400
+        return entry
+    }
+
+    /// A share queued for `peer` in ready/, or in sending/ when `claimed`.
+    func queue(_ outbox: Outbox, to peer: String, createdAt: Date, state: OutboxJob.State = .new,
+               claimed: Bool = false) throws {
+        let job = OutboxJob(createdAt: createdAt, target: .init(peer: peer, title: peer), payload: .text("hi"),
+                            compress: false, lastKnownState: state)
+        _ = try outbox.stage(job.id)
+        try outbox.writeJob(job, in: .staging)
+        try outbox.commit(job.id)
+        if claimed { _ = try #require(try outbox.claim(job.id)) }
+    }
+
+    /// The finding of 2026-12-09: the sheet sends to the laptop by itself every day and the app
+    /// does not run. Only the app writes `lastUsedAt`, so the laptop must not expire 30 days
+    /// after the app last saw it, and the sheet's send also puts it first.
+    @Test func aMessageTheSheetSentKeepsTheDevice() throws {
+        let temp = try TempDir()
+        let outbox = try Outbox(root: temp.url)
+        let directory = PeerDirectory(root: temp.url)
+        try directory.save([seenLongAgo("laptop"), peer("phone", online: t0 - 86_400)], now: t0 - 35 * 86_400)
+        #expect(directory.load(now: t0).map(\.id) == ["phone"])
+
+        try SentNotesJournal(root: temp.url)
+            .record(SentNote(id: UUID(), peer: "laptop", text: "hi", sentAt: t0 - 86_400))
+        let uses = PeerDirectory.pendingUses(outbox: outbox)
+        #expect(uses == ["laptop": t0 - 86_400])
+        let loaded = directory.load(now: t0, pendingUses: uses)
+        #expect(loaded.map(\.id) == ["laptop", "phone"])
+        #expect(loaded.first?.lastUsedAt == t0 - 86_400)
+    }
+
+    /// Files the sheet delivered by itself, and shares it queued for the app (ready/ or sending/),
+    /// count as use like the app counts them (`peerUsed`, `noteTargetsUsed`). A finished or
+    /// declined share does not, and the latest use of a device wins.
+    @Test func filesSentAndSharesQueuedCountToo() throws {
+        let temp = try TempDir()
+        let outbox = try Outbox(root: temp.url)
+        let directory = PeerDirectory(root: temp.url)
+        let ids = ["files", "queued", "claimed", "finished", "declined"]
+        try directory.save(ids.map(seenLongAgo), now: t0 - 35 * 86_400)
+
+        let journal = try SentFilesJournal(root: temp.url)
+        try journal.record(SentFilesRecord(id: UUID(), peer: "files", items: 1, bytes: 1, sentAt: t0 - 3 * 86_400))
+        try journal.record(SentFilesRecord(id: UUID(), peer: "files", items: 1, bytes: 1, sentAt: t0 - 86_400))
+        try queue(outbox, to: "queued", createdAt: t0 - 2 * 86_400)
+        try queue(outbox, to: "claimed", createdAt: t0 - 4 * 86_400, state: .waiting, claimed: true)
+        try queue(outbox, to: "finished", createdAt: t0 - 2 * 86_400, state: .finished)
+        try queue(outbox, to: "declined", createdAt: t0 - 2 * 86_400, state: .declined, claimed: true)
+
+        let uses = PeerDirectory.pendingUses(outbox: outbox)
+        #expect(uses == ["files": t0 - 86_400, "queued": t0 - 2 * 86_400, "claimed": t0 - 4 * 86_400])
+        #expect(directory.load(now: t0, pendingUses: uses).map(\.id) == ["files", "queued", "claimed"])
+    }
+
+    /// A use never adds a device (one forgotten, or a stranger never saved), never makes a
+    /// stranger kept, and never moves `lastUsedAt` back.
+    @Test func aUseOnlyMovesLastUsedForward() {
+        let other = stranger("stranger")
+        let recent = peer("recent", used: t0 - 60)
+        let kept = PeerDirectory.kept([recent, other], now: t0,
+                                      pendingUses: ["recent": t0 - 3600, "stranger": t0, "forgotten": t0])
+        #expect(kept == [recent])
+    }
+
+    @Test func newFieldsRoundTripAndOlderFilesDecode() throws {
+        let temp = try TempDir()
+        let directory = PeerDirectory(root: temp.url)
+        var entry = peer("a", online: t0)
+        entry.addedAt = t0 - 100
+        entry.isUserAdded = true
+        try directory.save([entry], now: t0)
+        #expect(directory.load(now: t0) == [entry])
+
+        let json = #"{"v":1,"peers":[{"id":"a","title":"A","hostname":"a","isManual":true,"#
+            + #""acceptsText":true,"lastState":"wrongGroupCode"}]}"#
+        try Data(json.utf8).write(to: directory.url)
+        let old = try #require(directory.load(now: t0).first)
+        #expect(old.addedAt == nil && old.isUserAdded == nil)
     }
 
     @Test func unknownStateReadsAsOther() throws {
         let temp = try TempDir()
         let directory = PeerDirectory(root: temp.url)
         let json = #"{"v":1,"peers":[{"id":"a","title":"A","hostname":"a","isManual":false,"#
-            + #""acceptsText":true,"lastState":"sleeping"}]}"#
+            + #""acceptsText":true,"lastState":"sleeping","lastOnlineAt":"2027-01-15T08:00:00Z"}]}"#
         try Data(json.utf8).write(to: directory.url)
         #expect(directory.load().map(\.lastState) == [.other])
     }
@@ -160,7 +383,7 @@ import Testing
         let json = #"{"v":1,"peers":[{"id":"a","title":"A","hostname":"a","address":"10.0.0.2","isManual":false,"#
             + #""acceptsText":true,"lastState":"online","lastOnlineAt":"2027-01-15T08:00:00Z"}]}"#
         try Data(json.utf8).write(to: directory.url)
-        let loaded = try #require(directory.load().first)
+        let loaded = try #require(directory.load(now: t0).first)
         #expect(loaded.port == nil && loaded.authPort == nil && loaded.apiVersion == nil)
         #expect(loaded.directRoute == nil)
     }
@@ -168,8 +391,8 @@ import Testing
     @Test func newFieldsRoundTrip() throws {
         let temp = try TempDir()
         let directory = PeerDirectory(root: temp.url)
-        try directory.save([reachable()])
-        #expect(directory.load() == [reachable()])
+        try directory.save([reachable()], now: t0)
+        #expect(directory.load(now: t0) == [reachable()])
         let text = try String(contentsOf: directory.url, encoding: .utf8)
         #expect(text.contains(#""authPort":42001"#) && text.contains(#""port":42000"#) && text.contains(#""apiVersion":"2""#))
     }
@@ -215,7 +438,7 @@ import Testing
     @Test func displayFieldsRoundTrip() throws {
         let temp = try TempDir()
         let directory = PeerDirectory(root: temp.url)
-        let entry = PeerEntry(id: "THINKBOOK-1", title: "Andrii Shellestov", hostname: "thinkbook",
+        let entry = PeerEntry(id: "THINKBOOK-1", title: "Andrii Shellestov", hostname: "thinkbook", lastOnlineAt: t0,
                               host: "thinkbook", machine: "thinkbook · Linux", symbol: "pc", kind: "Linux")
         try directory.save([entry])
         #expect(directory.load() == [entry])
@@ -229,7 +452,7 @@ import Testing
         let temp = try TempDir()
         let directory = PeerDirectory(root: temp.url)
         let json = #"{"v":1,"peers":[{"id":"a","title":"iPad","hostname":"iOS-device","isManual":false,"#
-            + #""acceptsText":true,"lastState":"online"}]}"#
+            + #""acceptsText":true,"lastState":"online","lastOnlineAt":"2027-01-15T08:00:00Z"}]}"#
         try Data(json.utf8).write(to: directory.url)
         let loaded = try #require(directory.load().first)
         #expect(loaded.host == nil && loaded.machine == nil && loaded.symbol == nil && loaded.kind == nil)

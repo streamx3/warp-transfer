@@ -34,8 +34,12 @@ public struct PeerSnapshot: Sendable, Hashable, Identifiable {
     public var apiVersion: String
     public var state: PeerState
     public var acceptsText: Bool
-    /// Added by address rather than found by discovery.
+    /// Added by address rather than found by discovery: by the user, or by a RegisterService
+    /// call, which anyone can send.
     public var isManual: Bool
+    /// Added by the user by address (`WarpSession.connect(toAddress:)`) in this run. Unlike
+    /// `isManual`, never set by a registration someone else sent.
+    public var isUserAdded: Bool
     /// The kind of device the peer's TXT `device-type` states (this port's addition); nil when it
     /// states none, or was not found by discovery.
     public var statedKind: DeviceKind?
@@ -45,12 +49,13 @@ public struct PeerSnapshot: Sendable, Hashable, Identifiable {
     public init(id: ConnectID, hostname: String, displayName: String = "", userName: String = "",
                 address: String? = nil, apiVersion: String = "2", state: PeerState = .online,
                 acceptsText: Bool = true, isManual: Bool = false, port: UInt16 = 42000, authPort: UInt16 = 42001,
-                statedKind: DeviceKind? = nil, srvTarget: String? = nil) {
+                statedKind: DeviceKind? = nil, srvTarget: String? = nil, isUserAdded: Bool = false) {
         self.id = id; self.hostname = hostname; self.displayName = displayName; self.userName = userName
         self.address = address; self.apiVersion = apiVersion; self.state = state
         self.acceptsText = acceptsText; self.isManual = isManual
         self.port = port; self.authPort = authPort
         self.statedKind = statedKind; self.srvTarget = srvTarget
+        self.isUserAdded = isUserAdded
     }
 }
 

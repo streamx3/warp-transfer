@@ -114,6 +114,23 @@ extension WarpSession {
     func keptOfferForTest(_ id: TransferID) -> WireOffer? { transferTable[id]?.offer }
 
     var certificateForTest: String? { identity?.certificatePEM }
+
+    func setRefreshIntervalForTest(_ interval: Duration) { refreshInterval = interval }
+
+    /// The channel `id`'s record holds.
+    func linkForTest(_ id: ConnectID) -> PeerLink? { peerTable[id]?.link }
+}
+
+/// A session's events in the order it emitted them (`makeSession(onEvent:)`).
+final class EventLog: Sendable {
+    private let events = Mutex<[WarpEvent]>([])
+
+    func record(_ event: WarpEvent) { events.withLock { $0.append(event) } }
+
+    var count: Int { events.withLock { $0.count } }
+
+    /// The events from the `start`th on.
+    func since(_ start: Int) -> [WarpEvent] { events.withLock { Array($0.dropFirst(start)) } }
 }
 
 /// A one-shot gate to hold a receive job at (`WarpSession.beforeFinish`). Waiting ignores
@@ -1743,6 +1760,253 @@ final class Gate: Sendable {
         #expect(old.key == 1)
         #expect(await a.nextOpKey() > key)
 
+        await a.stop()
+        await b.stop()
+    }
+
+    // MARK: Refresh Devices and Forget Device
+
+    /// Refresh Devices dials again only what is not online: devices offline, unreachable or on
+    /// another group code. One online or awaiting duplex keeps its connection loop and its
+    /// channel (either may carry a receive), and one connecting is left to its attempt.
+    @Test func refreshRetriesOnlyDevicesThatAreNotOnline() async throws {
+        let (a, _, aPort) = try Self.makeSession("November6")
+        let (b, _, bPort) = try Self.makeSession("Oscar6")
+        let (c, _, cPort) = try Self.makeSession("Papa6", code: "OtherGroup")
+        await c.start()
+        try await Self.connectPair(a, b, bPort: bPort)
+        try await b.connect(toAddress: "127.0.0.1:\(cPort + 1)")
+        try await Self.until("another group code") { await Self.state(b, of: c.connectID) == .wrongGroupCode }
+        // Registered with ports nothing listens on: unreachable, and retrying.
+        var presence = WirePresence()
+        presence.ident = "NOWHERE6-00000000000000000000"
+        presence.hostname = "nowhere"
+        presence.port = 9
+        presence.authPort = 9
+        presence.apiVersion = 2
+        _ = await b.manualRegistration(presence, remote: "ipv4:127.0.0.1:50000")
+        let d = ConnectID(rawValue: presence.ident)
+        presence.ident = "GONE6-0000000000000000000000"
+        _ = await b.manualRegistration(presence, remote: "ipv4:127.0.0.1:50000")
+        let f = ConnectID(rawValue: presence.ident)
+        try await Self.until("unreachable") {
+            if case .unreachable? = await Self.state(b, of: d) { true } else { false }
+        }
+        // Offline, as when discovery no longer lists it: no loop.
+        await b.dropConnection(f, reason: .offline)
+        #expect(await b.connectTaskForTest(f) == nil)
+        // Awaiting duplex over a live channel, to a member's server with its certificate.
+        let e = ConnectID(rawValue: "HALF-OPEN-0000000000000000006")
+        let certificate = try #require(await a.certificateForTest)
+        let eLink = try PeerLink(address: IPAddress("127.0.0.1")!, port: aPort, certificatePEM: certificate)
+        _ = await b.addPeerForTest(e, link: eLink, state: .awaitingDuplex)
+
+        let aLoop = try #require(await b.connectTaskForTest(a.connectID))
+        let aLink = try #require(await b.linkForTest(a.connectID))
+        let cLoop = try #require(await b.connectTaskForTest(c.connectID))
+        let dLoop = try #require(await b.connectTaskForTest(d))
+
+        #expect(await b.refreshPeers())
+
+        #expect(await b.connectTaskForTest(a.connectID) == aLoop)
+        #expect(!aLoop.isCancelled)
+        #expect(await b.linkForTest(a.connectID) === aLink)
+        #expect(await Self.state(b, of: a.connectID) == .online)
+        #expect(await b.connectTaskForTest(e) == nil)
+        #expect(await b.linkForTest(e) === eLink)
+        #expect(await Self.state(b, of: e) == .awaitingDuplex)
+        #expect(dLoop.isCancelled)
+        #expect(await b.connectTaskForTest(d).map { $0 != dLoop } == true)
+        #expect(await b.connectTaskForTest(c.connectID).map { $0 != cLoop } == true)
+        #expect(await b.connectTaskForTest(f) != nil)
+        try await Self.until("another group code again") { await Self.state(b, of: c.connectID) == .wrongGroupCode }
+        try await b.sendText("still connected", to: a.connectID)
+        #expect(!WarpSession.isRetriedByRefresh(.connecting))
+
+        await a.stop()
+        await b.stop()
+        await c.stop()
+    }
+
+    @Test func refreshIsRateLimitedAndNeedsARunningSession() async throws {
+        let (a, _, _) = try Self.makeSession("Quebec6")
+        #expect(await !a.refreshPeers())
+        await a.start()
+        await a.setRefreshIntervalForTest(.seconds(30))
+        #expect(await a.refreshPeers())
+        #expect(await !a.refreshPeers())
+        // The limit runs from the last refresh: once it is over, refresh works again.
+        await a.setRefreshIntervalForTest(.milliseconds(100))
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await a.refreshPeers())
+        await a.stop()
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await !a.refreshPeers())
+    }
+
+    /// A refresh on either side while a receive runs leaves it alone: the receive pulls over the
+    /// receiver's channel to an online peer, which a refresh never closes. (Closing it is
+    /// graceful, `ClientHandle.close`, so here a stream already running would finish anyway: the
+    /// channels and the peers' states show whether the refresh touched them.)
+    @Test func refreshLeavesARunningTransferAlone() async throws {
+        let aEvents = EventLog(), bEvents = EventLog()
+        let (a, _, _) = try Self.makeSession("Romeo6", onEvent: aEvents.record)
+        let (b, bDownloads, bPort) = try Self.makeSession("Sierra6", autoAccept: true, onEvent: bEvents.record)
+        try await Self.connectPair(a, b, bPort: bPort)
+        let held = Gate()
+        await b.setAfterPiece { await held.wait() }
+
+        let src = try Scratch()
+        let payload = Data((0..<2_500_000).map { UInt8(truncatingIfNeeded: $0 &* 7 >> 2) })
+        try src.write("big.bin", payload)
+        let id = try await a.send([src.url("big.bin")], to: b.connectID)
+        let bid = TransferID(peer: a.connectID, key: id.key)
+        try await Self.until("receiving") { held.reached > 0 }
+        #expect(await b.transfers().first { $0.id == bid }?.state == .transferring)
+        let aLink = try #require(await a.linkForTest(b.connectID))
+        let bLink = try #require(await b.linkForTest(a.connectID))
+        let (aSeen, bSeen) = (aEvents.count, bEvents.count)
+
+        #expect(await b.refreshPeers())
+        #expect(await a.refreshPeers())
+        // Time for anything a refresh set off to reach the channels.
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(await a.linkForTest(b.connectID) === aLink)
+        #expect(await b.linkForTest(a.connectID) === bLink)
+        held.open()
+        try await Self.until("ended on both sides") {
+            let x = await a.transfers().first { $0.id == id }?.state
+            let y = await b.transfers().first { $0.id == bid }?.state
+            return x?.isActive == false && y?.isActive == false
+        }
+        #expect(await a.transfers().first { $0.id == id }?.state == .finished)
+        #expect(await b.transfers().first { $0.id == bid }?.state == .finished)
+        #expect(try Data(contentsOf: bDownloads.appendingPathComponent("big.bin")) == payload)
+        func leftOnline(_ events: [WarpEvent], _ peer: ConnectID) -> Bool {
+            events.contains { if case .peer(let p) = $0 { p.id == peer && p.state != .online } else { false } }
+        }
+        #expect(!leftOnline(aEvents.since(aSeen), b.connectID))
+        #expect(!leftOnline(bEvents.since(bSeen), a.connectID))
+
+        await a.stop()
+        await b.stop()
+    }
+
+    /// Forget Device drops a device that is not online with all it left: its record, its
+    /// transfer records and its notes, and stops dialling it. When it comes back it starts with
+    /// nothing.
+    @Test func forgetDropsAnUnconnectedDeviceAndItsHistory() async throws {
+        let events = EventLog()
+        let (a, _, aPort) = try Self.makeSession("Tango6", autoAccept: true)
+        let (b, _, bPort) = try Self.makeSession("Uniform6", autoAccept: true, onEvent: events.record)
+        try await Self.connectPair(a, b, bPort: bPort)
+        try await a.sendText("hello", to: b.connectID)
+        try await b.sendText("hi", to: a.connectID)
+        let src = try Scratch()
+        try src.write("x.txt", Data("x".utf8))
+        let sentByA = try await a.send([src.url("x.txt")], to: b.connectID)
+        let received = TransferID(peer: a.connectID, key: sentByA.key)
+        let sent = try await b.send([src.url("x.txt")], to: a.connectID)
+        try await Self.until("both finished") {
+            let x = await b.transfers().first { $0.id == received }?.state
+            let y = await b.transfers().first { $0.id == sent }?.state
+            return x == .finished && y == .finished
+        }
+        try await Self.until("jobs ended") { await !b.hasActiveTransfers() }
+        #expect(await b.textNotes().count { $0.peer == a.connectID } == 2)
+
+        await a.stop()
+        await b.reconnect(a.connectID)
+        try await Self.until("unreachable") {
+            if case .unreachable? = await Self.state(b, of: a.connectID) { true } else { false }
+        }
+        let loop = try #require(await b.connectTaskForTest(a.connectID))
+        let before = events.count
+
+        #expect(await b.forget(a.connectID))
+        #expect(await !b.peers().contains { $0.id == a.connectID })
+        #expect(await !b.transfers().contains { $0.id.peer == a.connectID })
+        #expect(await !b.textNotes().contains { $0.peer == a.connectID })
+        #expect(loop.isCancelled)
+        func isRemoval(_ event: WarpEvent) -> Bool {
+            if case .peerRemoved(let id) = event { id == a.connectID } else { false }
+        }
+        try await Self.until("removal reported") { events.since(before).contains(where: isRemoval) }
+        let after = events.since(before)
+        let removed = after.compactMap { event -> TransferID? in
+            if case .transferRemoved(let id) = event { id } else { nil }
+        }
+        #expect(Set(removed) == [received, sent])
+        let removal = try #require(after.firstIndex(where: isRemoval))
+        let lastTransfer = try #require(after.lastIndex { if case .transferRemoved = $0 { true } else { false } })
+        #expect(lastTransfer < removal)
+        try await Task.sleep(for: .seconds(3))
+        #expect(!events.since(before + removal).contains { event in
+            if case .peer(let p) = event { p.id == a.connectID } else { false }
+        }, "a forgotten device was reported again")
+
+        // Back on the network: a new record, with nothing of the old one.
+        await a.start()
+        try await b.connect(toAddress: "127.0.0.1:\(aPort + 1)")
+        try await Self.until("online again") { await Self.state(b, of: a.connectID) == .online }
+        #expect(await !b.transfers().contains { $0.id.peer == a.connectID })
+        #expect(await !b.textNotes().contains { $0.peer == a.connectID })
+        try await b.sendText("back", to: a.connectID)
+
+        await a.stop()
+        await b.stop()
+    }
+
+    @Test func forgetRefusesAnOnlineOrBusyDevice() async throws {
+        let (a, _, _) = try Self.makeSession("Victor6")
+        let (b, _, bPort) = try Self.makeSession("Whiskey6")
+        try await Self.connectPair(a, b, bPort: bPort)
+        #expect(await !b.forget(a.connectID))
+        #expect(await Self.state(b, of: a.connectID) == .online)
+        try await b.sendText("still here", to: a.connectID)
+
+        await a.stop()
+        await b.reconnect(a.connectID)
+        try await Self.until("unreachable") {
+            if case .unreachable? = await Self.state(b, of: a.connectID) { true } else { false }
+        }
+        let src = try Scratch()
+        try src.write("x.txt", Data("x".utf8))
+        let busy = TransferID(peer: a.connectID, key: 77)
+        try await b.stageOutgoing([src.url("x.txt")], key: busy.key, to: a.connectID)
+        await b.forceTransferStateForTest(busy, .transferring)
+        #expect(await !b.forget(a.connectID))
+        #expect(await b.peers().contains { $0.id == a.connectID })
+        #expect(await b.transfers().contains { $0.id == busy })
+
+        // Once nothing with it is busy, it can go.
+        await b.forceTransferStateForTest(busy, .failed("gone"))
+        #expect(await b.forget(a.connectID))
+        #expect(await !b.transfers().contains { $0.id == busy })
+        await b.stop()
+    }
+
+    /// The app waits for `.peerRemoved` before it clears what it shows of a forgotten device.
+    @Test func forgettingAnUnknownDeviceStillReportsIt() async throws {
+        let events = EventLog()
+        let (a, _, _) = try Self.makeSession("Xray6", onEvent: events.record)
+        let nobody = ConnectID(rawValue: "NOBODY")
+        #expect(await a.forget(nobody))
+        try await Self.until("removal reported") {
+            events.since(0).contains { if case .peerRemoved(let id) = $0 { id == nobody } else { false } }
+        }
+    }
+
+    /// Only a device the user added by address is user-added; one that registered itself with
+    /// us is manual too, but not that.
+    @Test func userAddedReachesTheSnapshot() async throws {
+        let (a, _, _) = try Self.makeSession("Yankee6")
+        let (b, _, bPort) = try Self.makeSession("Zulu6")
+        try await Self.connectPair(a, b, bPort: bPort)
+        let atA = try #require(await a.peers().first { $0.id == b.connectID })
+        #expect(atA.isManual && atA.isUserAdded)
+        let atB = try #require(await b.peers().first { $0.id == a.connectID })
+        #expect(atB.isManual && !atB.isUserAdded)
         await a.stop()
         await b.stop()
     }

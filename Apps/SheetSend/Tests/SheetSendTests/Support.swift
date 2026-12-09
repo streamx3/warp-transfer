@@ -357,9 +357,35 @@ final class Fixture: Sendable {
     private func drain(_ toSend: [OutboxJob], decisions: [UUID: ReofferDecision], with app: WarpSession,
                        acceptAll: Bool) async throws -> [TransferID] {
         var accepted: [TransferID] = []
-        // As the laptop would once its pings to the sheet's dead session fail.
-        await receiver.reconnect(appID)
-        try await app.connect(toAddress: "127.0.0.1:\(receiverPort + 1)")
+        if await receiver.peers().first(where: { $0.id == appID })?.state == .online {
+            // The laptop redials a record of the sheet that still reads online, as it would once
+            // its pings to the sheet's dead session fail. Such a record keeps its waiting rows
+            // when it redials (`closeLink`), but a registration that reaches the laptop while the
+            // redial holds a new link and is not yet online restarts it (`manualRegistration`),
+            // and that restart fails every row still waiting ("Connection lost"). The app
+            // registers on `connect(toAddress:)`, and through its nudge whenever the laptop's
+            // WaitingForDuplex finds no channel for 5 s (a redial stalled on a loaded machine).
+            // So the app calls the laptop only once the redial holds its channel, and learns of
+            // the laptop as DNS-SD tells the real app (`discovered`), which registers nothing: its
+            // WaitingForDuplex finds that channel at once, and it has no cause to nudge. The
+            // laptop's own nudge goes to the app and touches no row of the laptop's. What can
+            // still fail the row is the redial itself failing (`clearLink`), as it would.
+            await receiver.reconnect(appID)
+            try await until("the laptop's redial holds its channel") {
+                let state = await receiver.peers().first { $0.id == appID }?.state
+                // Online only if the laptop's nudge brought the app in first.
+                return state == .awaitingDuplex || state == .online
+            }
+            await app.discovered(DiscoveredService(ident: receiver.connectID, hostname: receiverHost, apiVersion: "2",
+                                                   authPort: receiverPort + 1, port: receiverPort, isFlush: false,
+                                                   addresses: [IPAddress("127.0.0.1")!]))
+        } else {
+            // No record of the sheet yet, or one that is not online: the app registers with the
+            // laptop, as by address, which makes the laptop dial it. A row the sheet left under
+            // such a record went with its channel; the row a test looks for waits under a record
+            // that reads online (`TwoProcessTests`, killed at `.offered` while asking).
+            try await app.connect(toAddress: "127.0.0.1:\(receiverPort + 1)")
+        }
         try await until("the app online") {
             let mine = await app.peers().first { $0.id == receiver.connectID }?.state
             let theirs = await receiver.peers().first { $0.id == appID }?.state

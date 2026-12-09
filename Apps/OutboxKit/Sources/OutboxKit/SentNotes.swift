@@ -82,7 +82,8 @@ public struct SentNotesJournal: Sendable {
         try journal.record(note)
     }
 
-    /// App only. The notes waiting, oldest first, and the names of files that could not be read.
+    /// The app, and the sheet for `PeerDirectory.pendingUses`. The notes waiting, oldest first, and
+    /// the names of files that could not be read.
     public func pending() -> (notes: [SentNote], unreadable: [String]) {
         let pending = journal.pending()
         return (pending.records, pending.unreadable)

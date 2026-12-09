@@ -65,6 +65,9 @@ public actor WarpSession {
     var lastOpKey: UInt64 = 0
     /// The last generation handed to a peer's connection attempt (`nextGeneration`).
     var lastGeneration = 0
+    /// When `refreshPeers()` last ran, and how soon after it another is ignored (tests shorten it).
+    var lastRefresh: ContinuousClock.Instant?
+    var refreshInterval: Duration = .seconds(2)
     /// Measures the space left for the download folder (`FreeSpace.available`). Tests replace it
     /// to pin what the volume reports.
     var freeSpace: @Sendable (URL) -> UInt64? = { FreeSpace.available(at: $0) }

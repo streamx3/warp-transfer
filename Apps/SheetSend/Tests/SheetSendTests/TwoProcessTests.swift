@@ -35,6 +35,18 @@ extension SheetSendSuites {
             let send = try f.makeSend(job) { options in
                 options.onStep = { reached in
                     guard reached == step, let send = box.current else { return }
+                    if reached == .offered, !autoAccept {
+                        // Killed with its offer waiting at a laptop that has the sheet online.
+                        // The laptop's own handshake (WaitingForDuplex, then the machine info) can
+                        // end just after the sheet's offer has arrived. A row taken while the
+                        // laptop's record still awaited duplex is failed ("Connection lost") by
+                        // the first redial of that record, as offers left under a channel that
+                        // never came online are (`closeLink`), so it could not still wait when
+                        // the app came, and the check below would fail on a race.
+                        try? await until("the laptop has the sheet online") {
+                            await f.receiver.peers().first { $0.id == f.appID }?.state == .online
+                        }
+                    }
                     // Counted first: the kill wakes `run`, which may return before this hook does.
                     killed.add()
                     send.killForTest()

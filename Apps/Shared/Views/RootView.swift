@@ -6,7 +6,6 @@ import WarpCore
 /// Device list on the left (or as the root on iPhone), the selected device on the right.
 struct RootView: View {
     @Environment(AppModel.self) private var model
-    @State private var showingConnect = false
     #if os(iOS)
     @State private var showingSettings = false
     #endif
@@ -16,7 +15,10 @@ struct RootView: View {
             PeerList()
                 .navigationTitle("Devices")
                 #if os(macOS)
-                .navigationSplitViewColumnWidth(min: 240, ideal: 290)
+                // Capped: a sidebar dragged wider takes its width from the detail column when the
+                // window shrinks, and at the minimum width (680 pt) the device page's toolbar
+                // needs about 300 pt of it (PeerDetail). 300 leaves it 380.
+                .navigationSplitViewColumnWidth(min: 240, ideal: 290, max: 300)
                 // The split view takes each column's minimum size from its content at a zero
                 // proposal. At zero width the banners' wrapping text (StatusBanner) is one glyph
                 // per line, thousands of points tall, so the sidebar claimed a minimum far taller
@@ -25,12 +27,13 @@ struct RootView: View {
                 // A minimum-only frame reports the proposal instead; the content is laid out at
                 // the column's real size as before.
                 .frame(minHeight: 0)
-                #endif
+                #else
                 .toolbar { sidebarToolbar }
+                #endif
         } detail: {
             detail
         }
-        .sheet(isPresented: $showingConnect) {
+        .sheet(isPresented: Binding(get: { model.showsConnectSheet }, set: { model.showsConnectSheet = $0 })) {
             ManualConnectSheet()
         }
         #if os(iOS)
@@ -45,9 +48,20 @@ struct RootView: View {
         } message: { alert in
             Text(alert.message)
         }
+        .confirmationDialog(model.forgetRequest.map { "Forget “\($0.title)”?" } ?? "",
+                            isPresented: Binding(get: { model.forgetRequest != nil },
+                                                 set: { if !$0 { model.forgetRequest = nil } }),
+                            titleVisibility: .visible,
+                            presenting: model.forgetRequest) { request in
+            Button("Forget", role: .destructive) { model.forget(request) }
+            Button("Cancel", role: .cancel) {}
+        } message: { request in
+            Text(Self.forgetMessage(request))
+        }
         // A tapped notification opens a device: nothing may cover its page.
         .onChange(of: model.revealRequest) {
-            showingConnect = false
+            model.showsConnectSheet = false
+            model.forgetRequest = nil
             #if os(iOS)
             showingSettings = false
             #endif
@@ -65,19 +79,62 @@ struct RootView: View {
             ContentUnavailableView("No Device Selected",
                                    systemImage: "laptopcomputer.and.iphone",
                                    description: Text("Choose a device to send it files, or to see what it sent you."))
+                #if os(macOS)
+                // The same "+" in the same place as on a device's page (PeerDetail).
+                .toolbar {
+                    ToolbarItemGroup(placement: .primaryAction) { ConnectToAddressButton() }
+                }
+                #endif
         }
     }
 
+    #if os(iOS)
+    /// Settings and "+" above the device list. On macOS that strip holds only the system's
+    /// sidebar button, and "+" is in the window's main toolbar (`detail`, PeerDetail): above the
+    /// sidebar, the labels of Icon and Text mode left no room for it beside the sidebar button,
+    /// and it went into the toolbar's overflow menu.
     @ToolbarContentBuilder private var sidebarToolbar: some ToolbarContent {
-        #if os(iOS)
         ToolbarItem(placement: .topBarLeading) {
             Button("Settings", systemImage: "gearshape") { showingSettings = true }
         }
-        #endif
         ToolbarItem(placement: .primaryAction) {
-            Button("Connect to Address", systemImage: "plus") { showingConnect = true }
-                .help("Add a device by its IP address")
+            ConnectToAddressButton()
         }
+    }
+    #endif
+
+    /// What the Forget confirmation says will go, and what stays.
+    static func forgetMessage(_ request: ForgetRequest) -> String {
+        var lines = ["Its messages and transfer list will be removed from this app. Received files stay where they are."]
+        #if os(iOS)
+        lines.append("It will also leave the share sheet's list.")
+        switch request.shares.count {
+        case 0: break
+        case 1: lines.append("1 share waiting for it will be deleted.")
+        case let n: lines.append("\(n) shares waiting for it will be deleted.")
+        }
+        #endif
+        lines.append("If it is still on the network, it may appear again.")
+        return lines.joined(separator: " ")
+    }
+}
+
+/// Adds a device by its address (`ManualConnectSheet`).
+struct ConnectToAddressButton: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        #if os(macOS)
+        // A short toolbar label, as PeerDetail's: Icon and Text mode at the minimum width.
+        Button("Connect", systemImage: "plus") { model.showsConnectSheet = true }
+            .accessibilityLabel("Connect to Address")
+            .help("Connect to Address: add a device by its IP address")
+            // As File ▸ Connect to Address…: a registration needs the service running.
+            .disabled(!model.isRunning)
+        #else
+        Button("Connect to Address", systemImage: "plus") { model.showsConnectSheet = true }
+            .help("Add a device by its IP address")
+        #endif
     }
 }
 
