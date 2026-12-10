@@ -19,6 +19,9 @@ enum DirectSend {
     /// Kept back from the budget for that closing, and the least worth dialling with.
     static let closeAllowance: Duration = .seconds(1)
     static let minimumDial: Duration = .seconds(1)
+    /// The reason `run` settles with when the device refuses a sender it does not know (it has
+    /// restarted since it last saw this one): only a session that registers first can send then.
+    static let unknownSender = DirectNoteError.refused(.unknownSender).localizedDescription
 
     /// `gate`: the caller's, so that its expiry handler can stop the send too (`SendGate.expire`).
     static func run(text: String, identity: AppIdentity, route: DirectRoute, gate: SendGate,

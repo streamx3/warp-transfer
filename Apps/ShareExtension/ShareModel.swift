@@ -944,9 +944,15 @@ final class ShareModel {
         while true {
             let gate = SendGate()
             guard gates.open(gate) else { return }   // the expiry settled it
-            let outcome: SendGate.Outcome
+            var outcome: SendGate.Outcome
             if let route {
                 outcome = await DirectSend.run(text: message, identity: identity, route: route, gate: gate)
+                if case .queue(DirectSend.unknownSender, false) = outcome, !closed {
+                    // The device restarted since it last saw this one: introduced first by a
+                    // session of the sheet's own, as files go.
+                    outcome = await sendTextFromSession(message, route: route, identity: identity, peer: peer,
+                                                        gates: gates)
+                }
             } else {
                 outcome = .queue(reason: "no route", mayHaveArrived: false)
             }
@@ -1024,6 +1030,36 @@ final class ShareModel {
             }
             return
         }
+    }
+
+    /// A text the device refused from a sender it does not know (it restarted since it last saw
+    /// this phone; `DirectNote` only dials): sent from a session of the sheet's own on the app's
+    /// ports, as files go (`FileSend` with a text payload): lease, bind, register, online, then
+    /// the call; net.wanted and the lease as for files. Its outcome as `DirectSend`'s: a session
+    /// that could not reach the device is nothing sent, a call that started and failed may have
+    /// arrived. The expiry handler cuts it through `gates`. The staged job stays the caller's.
+    private func sendTextFromSession(_ message: String, route: DirectRoute, identity: AppIdentity,
+                                     peer: PeerEntry, gates: GateBox) async -> SendGate.Outcome {
+        guard let root else { return .queue(reason: "no App Group", mayHaveArrived: false) }
+        Diagnostics.log.notice("text: the device does not know this one: sending from a session")
+        let target = OutboxJob.Target(peer: peer.id, title: peer.title, address: peer.address)
+        let job = OutboxJob(id: jobID, target: target, payload: .text(message), compress: false)
+        let send: FileSend
+        do {
+            send = try FileSend(request: FileSend.Request(root: root, job: job, identity: identity, route: route,
+                                                          groupCode: Self.readGroupCode))
+        } catch {
+            Diagnostics.log.error("text session: \(String(describing: error), privacy: .public)")
+            return .queue(reason: String(describing: error), mayHaveArrived: false)
+        }
+        // Closed: the expiry handler has settled the share.
+        guard gates.open(send.textCall, session: send) else {
+            return .queue(reason: "settled", mayHaveArrived: false)
+        }
+        let result = await send.run()
+        let outcome = await send.textCall.outcome()
+        Diagnostics.log.notice("text session: \(result.reason.description, privacy: .public)")
+        return outcome
     }
 
     /// Rule A for a text the sheet was trying again: saved for the app with "Finish in Warp
@@ -2095,37 +2131,45 @@ final class LeaveFlag: Sendable {
 }
 
 /// Text: the attempt's `SendGate`, so that the expiry handler expires the one running now, and no
-/// attempt starts after it.
+/// attempt starts after it. An attempt through a session of the sheet's own (`FileSend`) is cut
+/// with it.
 final class GateBox: Sendable {
     private struct State: Sendable {
         var closed = false
         var gate: SendGate?
+        var session: FileSend?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     var isClosed: Bool { state.withLock { $0.closed } }
 
-    /// False once closed.
-    func open(_ gate: SendGate) -> Bool {
+    /// False once closed. `session`: the attempt's, whose call `gate` is.
+    func open(_ gate: SendGate, session: FileSend? = nil) -> Bool {
         state.withLock { state in
             guard !state.closed else { return false }
             state.gate = gate
+            state.session = session
             return true
         }
     }
 
     /// Closes the box and expires the attempt running now (a fresh gate's outcome if none ran).
+    /// A session is cut synchronously, after its gate has decided: its ports are free and its
+    /// lease released when this returns.
     @discardableResult
     func close() -> SendGate.Outcome {
-        let gate = state.withLock { state -> SendGate in
+        let (gate, session) = state.withLock { state -> (SendGate, FileSend?) in
             state.closed = true
-            if let gate = state.gate { return gate }
+            defer { state.session = nil }
+            if let gate = state.gate { return (gate, state.session) }
             let fresh = SendGate()
             state.gate = fresh
-            return fresh
+            return (fresh, nil)
         }
-        return gate.expire()
+        let outcome = gate.expire()
+        session?.expire()
+        return outcome
     }
 }
 

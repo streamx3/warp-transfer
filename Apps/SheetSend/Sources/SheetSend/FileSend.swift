@@ -32,6 +32,12 @@ import WarpCore
 ///
 /// Create one per share and call `run` once. The actions (`cancel`, `stop`, `handOff`,
 /// `expire`) may come from any thread, before, during or after `run`.
+///
+/// A text (`OutboxJob.Payload.text`, 2026-12-10) goes the same way when the device refused the
+/// sheet's `DirectNote` as a sender it does not know (it restarted since it last saw the phone):
+/// probe, lease, bind, register, online, then one SendTextMessage instead of the offer. Its job
+/// is never held and never settled here: it stays in staging/ for the sheet's text path, which
+/// reads the call's outcome from `textCall` once `run` returns.
 public final class FileSend: Sendable {
     // MARK: Types
 
@@ -39,7 +45,7 @@ public final class FileSend: Sendable {
         /// The App Group root.
         public var root: URL
         /// The share as the sheet would commit it: its id is the staged job's, and it has a target
-        /// and files. Held and offered as it is.
+        /// and files (held and offered as it is) or a text (sent, never held).
         public var job: OutboxJob
         public var identity: AppIdentity
         public var route: FileRoute
@@ -245,7 +251,7 @@ public final class FileSend: Sendable {
     }
 
     public enum SetupError: Error, Equatable {
-        /// The job has no target, or is not a share of files.
+        /// The job has no target, or is neither a share of files nor a text.
         case notAFileShare
         case outbox(String)
     }
@@ -308,13 +314,27 @@ public final class FileSend: Sendable {
     private let gate: FileSendGate
     private let peer: ConnectID
     private let files: [OutboxJob.File]
+    /// A text share's message; nil for files.
+    private let text: String?
+    /// A text share's call, as `DirectSend`'s: it starts only through this gate, so an expiry
+    /// (`SendGate.expire`) before it means nothing went out, and after it that it may have
+    /// arrived. Settled by the time `run` returns. Unused for files.
+    public let textCall = SendGate()
     private let started = ContinuousClock.now
     private let control: Mutex<Control>
     private let ownership = Mutex(Ownership())
     private let killed = Atomic(false)
 
     public init(request: Request, options: Options = Options()) throws(SetupError) {
-        guard let target = request.job.target, case .files(let files) = request.job.payload, !files.isEmpty else {
+        guard let target = request.job.target else { throw .notAFileShare }
+        switch request.job.payload {
+        case .files(let list) where !list.isEmpty:
+            files = list
+            text = nil
+        case .text(let message) where !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+            files = []
+            text = message
+        default:
             throw .notAFileShare
         }
         do {
@@ -325,7 +345,6 @@ public final class FileSend: Sendable {
         }
         self.request = request
         self.options = options
-        self.files = files
         leaseFile = SheetLeaseFile(root: request.root)
         boot = currentBootID()
         gate = FileSendGate(outbox: outbox, boot: boot, frozenAfter: options.frozenAfter)
@@ -352,7 +371,8 @@ public final class FileSend: Sendable {
             _ = await gate.outcome()
             return finishNow(.normal)
         }
-        note("start: \(files.count) item(s), \(request.job.totalBytes) bytes to \(peer.rawValue)")
+        note(text == nil ? "start: \(files.count) item(s), \(request.job.totalBytes) bytes to \(peer.rawValue)"
+                         : "start: a text to \(peer.rawValue)")
         observeNetworkWanted()
         let steps = Task.detached { await self.steps() }
         let outcome = await gate.outcome()
@@ -361,6 +381,9 @@ public final class FileSend: Sendable {
         emit(.settling)
         steps.cancel()
         let result = await finalize(outcome)
+        // A text's call, unless it has its outcome: settled for the stage it reached (the session
+        // is cut now), so a call that started counts as one that may have arrived.
+        if text != nil { textCall.expire() }
         await drain()
         return result
     }
@@ -490,12 +513,15 @@ public final class FileSend: Sendable {
         }
         await step(.leased)
         guard !isOver else { return }
-        switch hold() {
-        case .held: break
-        case .over: return
-        case .failed(let why): return settle(.new, .holdFailed(why))
+        // A text stays in staging/, for the sheet's text path.
+        if text == nil {
+            switch hold() {
+            case .held: break
+            case .over: return
+            case .failed(let why): return settle(.new, .holdFailed(why))
+            }
+            await step(.held)
         }
-        await step(.held)
         guard gate.startConnecting() else { return }
         startTick()
 
@@ -534,6 +560,7 @@ public final class FileSend: Sendable {
         note("online")
         await step(.online)
         guard !isOver else { return }
+        if let text { return await sendText(text, on: session) }
 
         // 6. Offer, under a key written down first.
         let key = await session.reserveOfferKey()
@@ -570,6 +597,36 @@ public final class FileSend: Sendable {
         }
         await step(.offered)
         // 7, 8: the events, the monitor, the actions and the tick decide from here.
+    }
+
+    /// A text share's call, once the device holds this session online (it knows the sender now).
+    /// Steps `.offering` before the call and `.offered` after it. The call starts only through
+    /// `textCall`; the gate here settles once it has returned (`sent` from connecting reads as
+    /// `reached`, which a text never uses: its outcome is `textCall`'s).
+    private func sendText(_ text: String, on session: WarpSession) async {
+        control.withLock { $0.leaseStage = .waiting }
+        await step(.offering)
+        guard !isOver else { return }
+        // Settled meanwhile (an expiry): no call.
+        guard textCall.startDialing(), textCall.startCall() else { return settle(.new, .expired) }
+        control.withLock { $0.offered = true }
+        do {
+            try await session.sendText(text, to: peer)
+            textCall.settle(.sent)
+            note("text sent")
+            settle(.sent, .delivered)
+        } catch {
+            let why = Self.describe(error)
+            // The session's own checks come before the call; anything else may have arrived.
+            let beforeTheCall = switch error as? WarpError {
+            case .notRunning?, .unknownPeer?, .peerNotOnline?, .nothingToSend?: true
+            default: false
+            }
+            textCall.settle(.queue(reason: why, mayHaveArrived: !beforeTheCall))
+            note("text not sent (\(why)); may have arrived: \(!beforeTheCall)")
+            settle(.new, .offerFailed(why))
+        }
+        await step(.offered)
     }
 
     /// The core's `mayStart`, on the session's actor when the receiver calls StartTransfer.
@@ -705,6 +762,8 @@ public final class FileSend: Sendable {
     private func settleJob(_ outcome: FileSendGate.Outcome, held: Bool,
                            reason: Reason) -> (Result.Placement, OutboxJob) {
         let id = request.job.id
+        // A text is never held, and its staged job is the sheet's text path's to settle.
+        if text != nil { return (.restaged, heldJob) }
         guard held else {
             if outcome == .discarded {
                 _ = try? outbox.remove(id, from: .staging)
