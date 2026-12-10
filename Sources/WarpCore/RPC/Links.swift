@@ -26,6 +26,41 @@ func resolvableTarget(_ ip: IPAddress, port: UInt16) -> any ResolvableTarget {
             : ResolvableTargets.IPv6.ipv6(address: ip.description, port: Int(port))
 }
 
+/// Binds a socket to one interface (IP_BOUND_IF / IPV6_BOUND_IF): it then sends and receives
+/// through that interface only. Set before the socket binds or connects.
+func bindToInterface(_ channel: any Channel, index: UInt32, v4: Bool) -> EventLoopFuture<Void> {
+    let option = v4
+        ? ChannelOptions.Types.SocketOption(level: SocketOptionLevel(IPPROTO_IP), name: IP_BOUND_IF)
+        : ChannelOptions.Types.SocketOption(level: SocketOptionLevel(IPPROTO_IPV6), name: IPV6_BOUND_IF)
+    return channel.setOption(option, value: SocketOptionValue(index))
+}
+
+extension NetworkInterfaces.Route {
+    /// Makes every connection of a client to `destination` leave through this route's interface
+    /// (`NetworkInterfaces.route`), ahead of the hook set already (`ClientChannels`).
+    func install(in config: inout PosixClient.Config, towards destination: IPAddress) {
+        guard case .interface(let index) = self else { return }
+        let next = config.channelDebuggingCallbacks.onCreateTCPConnection
+        let v4 = destination.isV4
+        config.channelDebuggingCallbacks.onCreateTCPConnection = { channel in
+            bindToInterface(channel, index: index, v4: v4).flatMap {
+                next?(channel) ?? channel.eventLoop.makeSucceededVoidFuture()
+            }
+        }
+    }
+}
+
+/// Makes a server's listening socket accept only through one interface, after the hook set
+/// already (`ServerConnections`).
+func bindListener(in config: inout PosixServer.Config, index: UInt32, v4: Bool) {
+    let previous = config.channelDebuggingCallbacks.onBindTCPListener
+    config.channelDebuggingCallbacks.onBindTCPListener = { channel in
+        (previous?(channel) ?? channel.eventLoop.makeSucceededVoidFuture()).flatMap {
+            bindToInterface(channel, index: index, v4: v4)
+        }
+    }
+}
+
 /// The TCP channels of one client, so that its owner can end a connect still pending. Nothing
 /// else does: cancelling the client or shutting it down leaves a connect running, and the
 /// transport keeps NIO's fixed 10 s connect timeout, so a dial to an address that never answers
@@ -142,9 +177,13 @@ final class PeerLink: Sendable {
     /// connections an abort must be able to close (`Termination.clients`). `ownsChannels` false
     /// for channels shared with other clients (the session's): `shutdown` then leaves them alone,
     /// as closing them for good at its cutoff would end every other client's too.
-    init(address: IPAddress, port: UInt16, certificatePEM: String,
+    ///
+    /// `scope`: the networks it may leave through (`NetworkInterfaces.route`); throws
+    /// `OutsideNetworkScope` for an address outside them, before anything is sent.
+    init(address: IPAddress, port: UInt16, certificatePEM: String, scope: NetworkScope = .local,
          eventLoopGroup: any EventLoopGroup = .singletonMultiThreadedEventLoopGroup,
          channels: ClientChannels? = nil, ownsChannels: Bool = true) throws {
+        let route = try NetworkInterfaces.route(to: address, scope: scope)
         let transport = try PosixClient(
             target: resolvableTarget(address, port: port),
             transportSecurity: .tls { tls in
@@ -158,6 +197,7 @@ final class PeerLink: Sendable {
                 config.connection.keepalive = Keepalive.client
                 config.backoff = .init(initial: .milliseconds(500), max: .seconds(5), multiplier: 1.6, jitter: 0.2)
                 channels?.install(in: &config)
+                route.install(in: &config, towards: address)
             },
             serviceConfig: ServiceConfig(methodConfig: [
                 MethodConfig(names: [MethodConfig.Name(service: "Warp")], maxResponseMessageBytes: 16 << 20),
@@ -191,11 +231,16 @@ final class PeerLink: Sendable {
 /// Short-lived plaintext client for the registration service.
 enum RegistrationCall {
     /// `channels`: where the client's TCP channels are kept, so that a session's `abortNow` can
-    /// close them (`Termination.clients`).
-    static func with<R: Sendable>(_ address: IPAddress, port: UInt16, channels: ClientChannels? = nil,
+    /// close them (`Termination.clients`). `scope`: as `PeerLink`'s.
+    static func with<R: Sendable>(_ address: IPAddress, port: UInt16, scope: NetworkScope = .local,
+                                   channels: ClientChannels? = nil,
                                    _ body: @Sendable (WireWarpRegistration.Client<PosixClient>) async throws -> R) async throws -> R {
+        let route = try NetworkInterfaces.route(to: address, scope: scope)
         let transport = try PosixClient(target: resolvableTarget(address, port: port), transportSecurity: .plaintext,
-                                        config: .defaults { channels?.install(in: &$0) })
+                                        config: .defaults {
+                                            channels?.install(in: &$0)
+                                            route.install(in: &$0, towards: address)
+                                        })
         let handle = ClientHandle(transport: transport)
         defer { handle.close() }
         return try await body(WireWarpRegistration.Client(wrapping: handle.client))
@@ -203,12 +248,16 @@ enum RegistrationCall {
 
     /// Like `with`, on `group`, and it returns only once the client has stopped, so the caller
     /// may then shut `group` down.
-    static func once<R: Sendable>(_ address: IPAddress, port: UInt16, on group: any EventLoopGroup,
-                                  grace: Duration = .seconds(1),
+    static func once<R: Sendable>(_ address: IPAddress, port: UInt16, scope: NetworkScope = .local,
+                                  on group: any EventLoopGroup, grace: Duration = .seconds(1),
                                   _ body: @Sendable (WireWarpRegistration.Client<PosixClient>) async throws -> R) async throws -> R {
+        let route = try NetworkInterfaces.route(to: address, scope: scope)
         let channels = ClientChannels()
         let transport = try PosixClient(target: resolvableTarget(address, port: port), transportSecurity: .plaintext,
-                                        config: .defaults { channels.install(in: &$0) }, eventLoopGroup: group)
+                                        config: .defaults {
+                                            channels.install(in: &$0)
+                                            route.install(in: &$0, towards: address)
+                                        }, eventLoopGroup: group)
         let handle = ClientHandle(transport: transport, channels: channels)
         let result: Result<R, any Error>
         do {

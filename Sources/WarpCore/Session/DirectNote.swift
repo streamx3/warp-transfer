@@ -57,14 +57,22 @@ public enum DirectNote {
         /// belongs to another device is never used. Both upstream and this core put the host name
         /// there.
         public var hostname: String?
+        /// The networks the dial may leave through (`WarpConfiguration.networkScope`): the local
+        /// network only unless the user allowed more, and always with the default group code.
+        public var networkScope: NetworkScope
 
-        public init(address: String, port: UInt16, authPort: UInt16, apiVersion: String, hostname: String? = nil) {
+        public init(address: String, port: UInt16, authPort: UInt16, apiVersion: String, hostname: String? = nil,
+                    networkScope: NetworkScope = .local) {
             self.address = address
             self.port = port
             self.authPort = authPort
             self.apiVersion = apiVersion
             self.hostname = hostname
+            self.networkScope = networkScope
         }
+
+        /// `networkScope`, but the local network only with the default group code.
+        func scope(with key: GroupKey) -> NetworkScope { key.isInsecureDefault ? .local : networkScope }
     }
 
     static let certificateBudget: Duration = .seconds(2)
@@ -223,7 +231,8 @@ public enum DirectNote {
             let query = CertificateRequest.query(asking: ip, hostname: hostname)
             let budget = min(certificateBudget, remaining)
             DirectTrace.note("certificate: asking", before: deadline)
-            let sealed = try await RegistrationCall.once(ip, port: target.authPort, on: group, grace: closeGrace) {
+            let sealed = try await RegistrationCall.once(ip, port: target.authPort, scope: target.scope(with: key),
+                                                         on: group, grace: closeGrace) {
                 try await $0.requestCertificate(query, options: .timeout(budget)).box
             }
             DirectTrace.note("certificate: answered, client closed", before: deadline)
@@ -257,8 +266,8 @@ public enum DirectNote {
 
         let link: PeerLink
         do {
-            link = try PeerLink(address: ip, port: target.port, certificatePEM: pem, eventLoopGroup: group,
-                                channels: ClientChannels())
+            link = try PeerLink(address: ip, port: target.port, certificatePEM: pem, scope: target.scope(with: key),
+                                eventLoopGroup: group, channels: ClientChannels())
         } catch {
             return .failure(.unreachable(describe(error)))
         }

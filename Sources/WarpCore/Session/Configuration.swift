@@ -33,8 +33,13 @@ public struct WarpConfiguration: Sendable {
     public var useDiscovery: Bool
     /// Override the addresses put in the certificate and announced (tests, unusual setups).
     public var addressOverride: [IPAddress]?
-    /// Bind address for both servers. nil = all interfaces.
+    /// Bind address for both servers (tests: "127.0.0.1"). nil = each address of the interfaces
+    /// `networkScope` allows, and nothing else.
     public var bindAddress: String?
+    /// The kinds of network the session listens, announces, browses and dials on: `.local` by
+    /// default. VPN and carrier networks only when the user turned them on, and never with the
+    /// default group code (`allowedNetworkScope`).
+    public var networkScope: NetworkScope
     /// Seconds for each half of the discovery flush dance (3 on deployed peers).
     public var flushDelay: Double
     /// Keep free on the destination volume, in bytes, beyond each offer's size.
@@ -73,7 +78,8 @@ public struct WarpConfiguration: Sendable {
                 flushDelay: Double = 3,
                 minimumFreeSpace: UInt64 = 64 << 20,
                 acceptsIncoming: Bool = true,
-                restartsOnNetworkChange: Bool = true) {
+                restartsOnNetworkChange: Bool = true,
+                networkScope: NetworkScope = .local) {
         self.groupCode = groupCode
         self.displayName = displayName
         self.userName = userName
@@ -93,9 +99,14 @@ public struct WarpConfiguration: Sendable {
         self.minimumFreeSpace = minimumFreeSpace
         self.acceptsIncoming = acceptsIncoming
         self.restartsOnNetworkChange = restartsOnNetworkChange
+        self.networkScope = networkScope
     }
 
     public var isInsecureGroupCode: Bool { GroupKey(code: groupCode).isInsecureDefault }
+
+    /// The scope the session uses: `networkScope`, but only the local network while the group code
+    /// is the insecure default, which anyone outside could know.
+    public var allowedNetworkScope: NetworkScope { isInsecureGroupCode ? .local : networkScope }
 }
 
 /// The few values that must survive restarts.

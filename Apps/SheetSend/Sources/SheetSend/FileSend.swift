@@ -92,9 +92,13 @@ public final class FileSend: Sendable {
         /// The session takes nothing in (`acceptsIncoming` off); it still needs a folder.
         public var downloadDirectory = FileManager.default.temporaryDirectory
         /// The addresses the session puts in its certificate and registration. nil, as the app:
-        /// this device's own. Tests on loopback set 127.0.0.1. The bind is on every address
-        /// either way: a bind to one address would not lock out the app's.
+        /// this device's own, on the networks `networkScope` allows, which are also where it binds,
+        /// as the app's session does: the second bind of the same address fails, which is the lock.
+        /// Tests on loopback set 127.0.0.1, and the bind is then on every address.
         public var addressOverride: [IPAddress]?
+        /// The networks the session and its probe may use. nil: those the user allowed in the app
+        /// (`SheetSettings.outsideNetworks`, the App Group's), as the app's session uses them.
+        public var networkScope: NetworkScope?
         /// Tests: awaited at each step, where a test can act (kill the sheet, accept, expire).
         var onStep: (@Sendable (Step) async -> Void)?
         /// Tests: awaited before each event of the session is handled, where a test can hold them.
@@ -490,7 +494,8 @@ public final class FileSend: Sendable {
         guard !isOver else { return }
         let route = request.route
         let target = DirectNote.Target(address: route.address, port: route.port, authPort: route.authPort,
-                                       apiVersion: "2", hostname: route.hostname)
+                                       apiVersion: "2", hostname: route.hostname,
+                                       networkScope: networkScope(groupCode: code))
         do throws(DirectNoteError) {
             try await DirectNote.check(as: ConnectID(rawValue: request.identity.connectID),
                                        hostname: request.identity.hostname, to: target, groupCode: code,
@@ -893,17 +898,25 @@ public final class FileSend: Sendable {
         }
     }
 
+    /// `options.networkScope`, or the one the user allowed in the app.
+    private func networkScope(groupCode: String) -> NetworkScope {
+        if let scope = options.networkScope { return scope }
+        let allowed = SheetSettings.outsideNetworks(usesDefaultGroupCode: GroupKey(code: groupCode).isInsecureDefault)
+        return NetworkScope(allowsVPN: allowed.vpn, allowsCarrier: allowed.carrier)
+    }
+
     private func makeSession(groupCode: String, ports: AppIdentity.Ports) -> WarpSession? {
         ownership.withLock { own in
             guard own.finished == nil else { return nil }
             let identity = request.identity
-            // Never `bindAddress`: two every-address binds of one port fail, which is the lock;
-            // one address and every address coexist.
+            // Never `bindAddress`: the app's session binds the same addresses (those of
+            // `networkScope`), and the second bind of one fails, which is the lock.
             let configuration = WarpConfiguration(
                 groupCode: groupCode, displayName: identity.displayName, hostname: identity.hostname,
                 port: ports.port, authPort: ports.authPort, downloadDirectory: options.downloadDirectory,
                 autoAccept: false, useDiscovery: false, addressOverride: options.addressOverride,
-                acceptsIncoming: false, restartsOnNetworkChange: false)
+                acceptsIncoming: false, restartsOnNetworkChange: false,
+                networkScope: networkScope(groupCode: groupCode))
             let session = WarpSession(configuration: configuration,
                                       store: EphemeralStateStore(id: ConnectID(rawValue: identity.connectID)))
             own.session = session

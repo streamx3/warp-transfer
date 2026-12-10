@@ -19,8 +19,9 @@ final class ServerConnections: Sendable {
     }
 
     private struct State {
-        /// The listening socket, from when it is made until it closes.
-        var listener: (any Channel)?
+        /// The listening sockets, from when each is made until it closes: one per address bound
+        /// (`WarpSession.startServers`), all sharing this.
+        var listeners: [ObjectIdentifier: any Channel] = [:]
         var connections: [ObjectIdentifier: any Channel] = [:]
         /// Connections accepted since the server started, for tests.
         var accepted = 0
@@ -58,14 +59,12 @@ final class ServerConnections: Sendable {
         let key = ObjectIdentifier(channel)
         let added = state.withLock { state in
             guard !state.closed else { return false }
-            state.listener = channel
+            state.listeners[key] = channel
             return true
         }
         guard added else { return channel.eventLoop.makeFailedFuture(ChannelError.ioOnClosedChannel) }
         channel.closeFuture.whenComplete { [self] _ in
-            state.withLock { state in
-                if let listener = state.listener, ObjectIdentifier(listener) == key { state.listener = nil }
-            }
+            state.withLock { _ = $0.listeners.removeValue(forKey: key) }
         }
         return channel.eventLoop.makeSucceededVoidFuture()
     }
@@ -145,14 +144,14 @@ final class ServerConnections: Sendable {
     /// can wait until the port is free and the connections are gone (`Termination`). A graceful
     /// shutdown closes the listener too, but lets the streams it serves run on; this does not.
     func closeEverything() -> [any Channel] {
-        let (listener, connections) = state.withLock { state in
+        let (listeners, connections) = state.withLock { state in
             state.closed = true
             state.streams = [:]
-            return (state.listener, Array(state.connections.values))
+            return (Array(state.listeners.values), Array(state.connections.values))
         }
-        listener?.close(promise: nil)
+        for listener in listeners { listener.close(promise: nil) }
         for channel in connections { channel.closeNow() }
-        return (listener.map { [$0] } ?? []) + connections
+        return listeners + connections
     }
 
     /// Tests: the pings sent so far on the connections open now, summed.
@@ -161,8 +160,8 @@ final class ServerConnections: Sendable {
     /// Tests: the connections accepted since the server started.
     var acceptedCount: Int { state.withLock { $0.accepted } }
 
-    /// Tests: the listening socket, while it is open.
-    var listenerForTest: (any Channel)? { state.withLock { $0.listener } }
+    /// Tests: a listening socket, while one is open.
+    var listenerForTest: (any Channel)? { state.withLock { $0.listeners.values.first } }
 }
 
 /// The PINGs that make a grpc-core receiver write the window updates a held send waits for

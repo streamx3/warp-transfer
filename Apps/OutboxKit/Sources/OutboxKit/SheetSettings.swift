@@ -16,4 +16,18 @@ public enum SheetSettings {
     public static func finishesInApp(_ defaults: UserDefaults? = SheetSettings.defaults) -> Bool {
         defaults?.bool(forKey: finishInAppKey) ?? false
     }
+
+    /// Settings ▸ Experimental, "Allow sharing over VPN" and "Allow sharing over carrier
+    /// network": the app's session and the share sheet's both listen, announce and dial there
+    /// only when these are on. Off by default; the app writes them, the sheet reads them.
+    public static let allowsVPNKey = "allowSharingOverVPN"
+    public static let allowsCarrierKey = "allowSharingOverCarrier"
+
+    /// Which of the two are on. Both off when unset or unreadable, and while the group code is the
+    /// shipped default, which anyone could know (the core applies the same rule again).
+    public static func outsideNetworks(_ defaults: UserDefaults? = SheetSettings.defaults,
+                                       usesDefaultGroupCode: Bool) -> (vpn: Bool, carrier: Bool) {
+        guard !usesDefaultGroupCode, let defaults else { return (false, false) }
+        return (defaults.bool(forKey: allowsVPNKey), defaults.bool(forKey: allowsCarrierKey))
+    }
 }

@@ -7,18 +7,104 @@ public struct LocalAddress: Sendable, Hashable {
     public let interface: String
     public let address: IPAddress
     public let prefixLength: Int
+    /// The interface's index (`if_nametoindex`), for binding a socket or a DNS-SD operation to
+    /// it; 0 when not known (an address override).
+    public let index: UInt32
+
+    init(interface: String, address: IPAddress, prefixLength: Int, index: UInt32 = 0) {
+        self.interface = interface
+        self.address = address
+        self.prefixLength = prefixLength
+        self.index = index
+    }
+}
+
+/// Which kinds of network the session may use: it listens, announces, browses and dials only on
+/// interfaces of these kinds ("dark forest": nothing outside, so that nobody there learns the
+/// device is there). The default is `.local`.
+public struct NetworkScope: OptionSet, Sendable, Hashable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+
+    /// Wi-Fi, wired and USB Ethernet, and bridges to local devices (Personal Hotspot clients, a
+    /// Thunderbolt bridge, virtual machines).
+    public static let local = NetworkScope(rawValue: 1 << 0)
+    /// VPN and other tunnels.
+    public static let vpn = NetworkScope(rawValue: 1 << 1)
+    /// The cellular data interface.
+    public static let carrier = NetworkScope(rawValue: 1 << 2)
+
+    /// The local network, plus VPN and carrier networks where the user allowed them.
+    public init(allowsVPN: Bool, allowsCarrier: Bool) {
+        self = .local
+        if allowsVPN { insert(.vpn) }
+        if allowsCarrier { insert(.carrier) }
+    }
+}
+
+/// What kind of network an interface is on, from its name.
+public enum InterfaceClass: Sendable, Equatable {
+    case local, vpn, carrier
+    /// Never used: loopback, AWDL and its low-latency companion, the iPhone/Mac USB link
+    /// (`anpi`), the Wi-Fi soft AP's own interface, 6in4/6to4 tunnels, and anything unknown.
+    case never
+
+    /// Classifies by the interface's BSD name without its unit number (`en0` → `en`). Unknown
+    /// kinds are `never`, so a new kind of interface stays dark until someone classifies it.
+    public static func of(_ name: String) -> InterfaceClass {
+        let kind = String(name.prefix { !$0.isNumber })
+        switch kind {
+        case "en", "bridge": return .local
+        case "utun", "ipsec", "ppp", "tun", "tap", "wg", "zt", "feth", "gpd": return .vpn
+        case "pdp_ip": return .carrier
+        default: return .never
+        }
+    }
+
+    /// Whether `scope` allows this kind of interface.
+    public func isAllowed(in scope: NetworkScope) -> Bool {
+        switch self {
+        case .local: scope.contains(.local)
+        case .vpn: scope.contains(.vpn)
+        case .carrier: scope.contains(.carrier)
+        case .never: false
+        }
+    }
+}
+
+/// Why a dial was refused (`NetworkInterfaces.route`).
+struct OutsideNetworkScope: Error, LocalizedError {
+    let address: IPAddress
+    var errorDescription: String? {
+        "\(address) is not on a network this device is allowed to use (Settings ▸ Experimental)."
+    }
 }
 
 public enum NetworkInterfaces {
-    /// Addresses a peer could dial: up, running, not loopback, not link-local, and not on
-    /// tunnel-style interfaces (utun, ipsec, awdl, llw), which no LAN peer can reach.
-    public static func usableAddresses() -> [LocalAddress] {
+    /// Addresses a peer could dial on the interfaces `scope` allows: up, running, not loopback,
+    /// not link-local.
+    public static func usableAddresses(scope: NetworkScope = .local) -> [LocalAddress] {
+        select(allAddresses(), scope: scope)
+    }
+
+    /// The addresses of `all` on interfaces `scope` allows, in a stable order: IPv4 before IPv6,
+    /// then by interface name (en0 first on most Macs).
+    static func select(_ all: [LocalAddress], scope: NetworkScope) -> [LocalAddress] {
+        all.filter { InterfaceClass.of($0.interface).isAllowed(in: scope) }.sorted {
+            if $0.address.isV4 != $1.address.isV4 { return $0.address.isV4 }
+            if $0.interface != $1.interface { return $0.interface < $1.interface }
+            return $0.address.description < $1.address.description
+        }
+    }
+
+    /// Every address on an interface that is up and running, but for loopback and link-local
+    /// ones, whatever kind of interface it is on.
+    static func allAddresses() -> [LocalAddress] {
         var result: [LocalAddress] = []
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0, let first = head else { return [] }
         defer { freeifaddrs(head) }
 
-        let skippedPrefixes = ["utun", "ipsec", "awdl", "llw", "lo", "gif", "stf", "anpi", "ap"]
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let entry = cursor?.pointee {
             defer { cursor = entry.ifa_next }
@@ -26,8 +112,6 @@ public enum NetworkInterfaces {
             guard flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0,
                   let sa = entry.ifa_addr else { continue }
             let name = String(cString: entry.ifa_name)
-            if skippedPrefixes.contains(where: { name.hasPrefix($0) }) { continue }
-
             let family = Int32(sa.pointee.sa_family)
             var bytes: [UInt8] = []
             var prefix = 0
@@ -56,14 +140,10 @@ public enum NetworkInterfaces {
                 continue
             }
             guard let ip = IPAddress(bytes: bytes), !ip.isLinkLocal, !ip.isLoopback else { continue }
-            result.append(LocalAddress(interface: name, address: ip, prefixLength: prefix))
+            result.append(LocalAddress(interface: name, address: ip, prefixLength: prefix,
+                                       index: if_nametoindex(entry.ifa_name)))
         }
-        // Stable order: IPv4 before IPv6, then by interface name (en0 first on most Macs).
-        return result.sorted {
-            if $0.address.isV4 != $1.address.isV4 { return $0.address.isV4 }
-            if $0.interface != $1.interface { return $0.interface < $1.interface }
-            return $0.address.description < $1.address.description
-        }
+        return result
     }
 
     /// The address to tell a peer to use for us: the local IPv4 sharing a subnet with the
@@ -88,5 +168,84 @@ public enum NetworkInterfaces {
             remaining -= bits
         }
         return true
+    }
+
+    // MARK: Dialing
+
+    /// How an outgoing connection must leave this device.
+    enum Route: Equatable {
+        /// Not bound: a loopback destination, which never leaves the device (tests dial it).
+        case unbound
+        /// Bound to this interface index (IP_BOUND_IF / IPV6_BOUND_IF), so that the kernel cannot
+        /// send it out of any other interface, even if the routes change while it connects.
+        case interface(UInt32)
+    }
+
+    /// The dialing rule (no dialing outside the networks `scope` allows):
+    /// 1. A loopback destination is dialed unbound: it never leaves the device.
+    /// 2. A destination on the subnet of an allowed interface goes out through that interface.
+    /// 3. Otherwise it goes out through the interface the system would route it through (the one
+    ///    holding `routedSource`, the source address the kernel picks for it), if `scope` allows
+    ///    that interface: a LAN subnet behind the Wi-Fi router, say, or a VPN peer with VPN on.
+    /// 4. Otherwise the dial is refused. The cost: while a full-tunnel VPN is up and VPN is not
+    ///    allowed, a LAN subnet that is reached only through a router (not on-link) is refused
+    ///    too, as the system would send it into the tunnel.
+    static func route(to destination: IPAddress, scope: NetworkScope, among all: [LocalAddress],
+                      routedSource: IPAddress?) throws -> Route {
+        if destination.isLoopback { return .unbound }
+        let allowed = select(all, scope: scope)
+        if let onLink = allowed.first(where: { $0.index != 0 && sameSubnet($0.address, destination, prefix: $0.prefixLength) }) {
+            return .interface(onLink.index)
+        }
+        if let routedSource, let via = allowed.first(where: { $0.address == routedSource && $0.index != 0 }) {
+            return .interface(via.index)
+        }
+        throw OutsideNetworkScope(address: destination)
+    }
+
+    /// `route(to:scope:among:routedSource:)` with this device's interfaces and routes now.
+    static func route(to destination: IPAddress, scope: NetworkScope) throws -> Route {
+        if destination.isLoopback { return .unbound }
+        return try route(to: destination, scope: scope, among: allAddresses(),
+                         routedSource: routedSource(to: destination))
+    }
+
+    /// The source address the kernel would pick for `destination`: connects a UDP socket to it,
+    /// which sends nothing, and reads the address it was given.
+    static func routedSource(to destination: IPAddress) -> IPAddress? {
+        let fd = socket(destination.isV4 ? AF_INET : AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        if destination.isV4 {
+            var sin = sockaddr_in()
+            sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            sin.sin_family = sa_family_t(AF_INET)
+            sin.sin_port = UInt16(9).bigEndian
+            withUnsafeMutableBytes(of: &sin.sin_addr) { $0.copyBytes(from: destination.bytes) }
+            var out = sockaddr_in()
+            guard connectAndName(fd, &sin, &out) else { return nil }
+            return IPAddress(bytes: withUnsafeBytes(of: &out.sin_addr) { Array($0) })
+        } else {
+            var sin6 = sockaddr_in6()
+            sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            sin6.sin6_family = sa_family_t(AF_INET6)
+            sin6.sin6_port = UInt16(9).bigEndian
+            withUnsafeMutableBytes(of: &sin6.sin6_addr) { $0.copyBytes(from: destination.bytes) }
+            var out = sockaddr_in6()
+            guard connectAndName(fd, &sin6, &out) else { return nil }
+            return IPAddress(bytes: withUnsafeBytes(of: &out.sin6_addr) { Array($0) })
+        }
+    }
+
+    private static func connectAndName<T>(_ fd: Int32, _ to: inout T, _ out: inout T) -> Bool {
+        let size = socklen_t(MemoryLayout<T>.size)
+        let connected = withUnsafePointer(to: &to) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, size) }
+        }
+        guard connected == 0 else { return false }
+        var length = size
+        return withUnsafeMutablePointer(to: &out) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+        } == 0
     }
 }

@@ -323,7 +323,8 @@ extension WarpSession {
         let presence = ourPresence(towards: target.address)
         log("\(target.hostname) has not connected back; registering with it directly.")
         do {
-            _ = try await RegistrationCall.with(target.address, port: target.authPort, channels: termination.clients) {
+            _ = try await RegistrationCall.with(target.address, port: target.authPort,
+                                                scope: configuration.allowedNetworkScope, channels: termination.clients) {
                 try await $0.registerService(presence, options: .timeout(.seconds(5)))
             }
         } catch {
@@ -343,6 +344,7 @@ extension WarpSession {
             do {
                 let pem = try await fetchCertificate(target)
                 let l = try PeerLink(address: target.address, port: target.port, certificatePEM: pem,
+                                     scope: await configuration.allowedNetworkScope,
                                      channels: termination.clients, ownsChannels: false)
                 link = l
                 guard try await installLink(id, generation, l) else { l.close(); return }
@@ -389,10 +391,13 @@ extension WarpSession {
         guard !termination.isTerminated else { throw WarpError.notRunning }
         let sealed: String
         if target.apiVersion == "1" || target.authPort == 0 {
-            sealed = try await LegacyRegistration.request(target.address, port: target.port)
+            sealed = try await LegacyRegistration.request(target.address, port: target.port,
+                                                          scope: await configuration.allowedNetworkScope)
         } else {
             let query = CertificateRequest.query(asking: target.address, hostname: await configuration.hostname)
-            sealed = try await RegistrationCall.with(target.address, port: target.authPort, channels: termination.clients) {
+            sealed = try await RegistrationCall.with(target.address, port: target.authPort,
+                                                     scope: await configuration.allowedNetworkScope,
+                                                     channels: termination.clients) {
                 try await $0.requestCertificate(query, options: .timeout(.seconds(5))).box
             }
         }
@@ -681,7 +686,8 @@ extension WarpSession {
         let presence = ourPresence(towards: ip)
         let reply: WirePresence
         do {
-            reply = try await RegistrationCall.with(ip, port: port, channels: termination.clients) {
+            reply = try await RegistrationCall.with(ip, port: port, scope: configuration.allowedNetworkScope,
+                                                    channels: termination.clients) {
                 try await $0.registerService(presence, options: .timeout(.seconds(5)))
             }
         } catch {

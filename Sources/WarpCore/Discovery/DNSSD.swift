@@ -45,10 +45,13 @@ public final class DNSSDDiscovery: @unchecked Sendable {
     private let continuation: AsyncStream<DiscoveryEvent>.Continuation
     public let events: AsyncStream<DiscoveryEvent>
 
-    private var registration: DNSServiceRef?
-    private var registrationContext: Unmanaged<Callback>?
-    private var browseRef: DNSServiceRef?
-    private var browseContext: Unmanaged<Callback>?
+    /// One registration, and one browse, per interface in `interfaces`.
+    private var registrations: [(ref: DNSServiceRef, context: Unmanaged<Callback>)] = []
+    private var browses: [(ref: DNSServiceRef, context: Unmanaged<Callback>)] = []
+    /// The interfaces this announces and browses on (dns_sd interface indexes): those of the
+    /// networks the session may use (`WarpConfiguration.allowedNetworkScope`), never
+    /// kDNSServiceInterfaceIndexAny. Empty: nothing is announced or browsed.
+    let interfaces: [UInt32]
     private var browsing = false
     private var instances: [String: Instance] = [:]
     private var selfIdent: ConnectID?
@@ -125,21 +128,21 @@ public final class DNSSDDiscovery: @unchecked Sendable {
         }
     }
 
-    public convenience init() { self.init(live: true) }
+    /// Announces and browses on these interfaces only (dns_sd interface indexes).
+    public convenience init(interfaces: [UInt32]) { self.init(live: true, interfaces: interfaces) }
 
     /// `live` false: nothing reaches mDNSResponder (tests drive the replies through `queue`).
-    init(live: Bool) {
+    init(live: Bool, interfaces: [UInt32] = [0]) {
         self.live = live
+        self.interfaces = interfaces
         var c: AsyncStream<DiscoveryEvent>.Continuation!
         events = AsyncStream(bufferingPolicy: .unbounded) { c = $0 }
         continuation = c
     }
 
     deinit {
-        if let r = registration { DNSServiceRefDeallocate(r) }
-        registrationContext?.release()
-        if let b = browseRef { DNSServiceRefDeallocate(b) }
-        browseContext?.release()
+        for r in registrations { DNSServiceRefDeallocate(r.ref); r.context.release() }
+        for b in browses { DNSServiceRefDeallocate(b.ref); b.context.release() }
         for i in instances.values { i.cancelAll() }
         continuation.finish()
     }
@@ -227,8 +230,8 @@ public final class DNSSDDiscovery: @unchecked Sendable {
     }
 
     private func deallocateRegistration() {
-        if let r = registration { DNSServiceRefDeallocate(r); registration = nil }
-        registrationContext?.release(); registrationContext = nil
+        for r in registrations { DNSServiceRefDeallocate(r.ref); r.context.release() }
+        registrations = []
     }
 
     @discardableResult
@@ -238,27 +241,28 @@ public final class DNSSDDiscovery: @unchecked Sendable {
             return true
         }
         let bytes = Self.encodeTXT(txt)
-        let ctx = Unmanaged.passRetained(Callback(owner: self, name: ad.ident.rawValue))
-        var ref: DNSServiceRef?
-        let err = bytes.withUnsafeBufferPointer { buf in
-            DNSServiceRegister(&ref, DNSServiceFlags(kDNSServiceFlagsNoAutoRename), 0,
-                               ad.ident.rawValue, Discovery.serviceType, nil, nil,
-                               ad.port.bigEndian, UInt16(buf.count), buf.baseAddress,
-                               { _, _, err, _, _, _, ctx in
-                                   guard let ctx else { return }
-                                   let cb = Unmanaged<Callback>.fromOpaque(ctx).takeUnretainedValue()
-                                   cb.owner?.registrationReply(err)
-                               }, ctx.toOpaque())
+        for index in interfaces {
+            let ctx = Unmanaged.passRetained(Callback(owner: self, name: ad.ident.rawValue))
+            var ref: DNSServiceRef?
+            let err = bytes.withUnsafeBufferPointer { buf in
+                DNSServiceRegister(&ref, DNSServiceFlags(kDNSServiceFlagsNoAutoRename), index,
+                                   ad.ident.rawValue, Discovery.serviceType, nil, nil,
+                                   ad.port.bigEndian, UInt16(buf.count), buf.baseAddress,
+                                   { _, _, err, _, _, _, ctx in
+                                       guard let ctx else { return }
+                                       let cb = Unmanaged<Callback>.fromOpaque(ctx).takeUnretainedValue()
+                                       cb.owner?.registrationReply(err)
+                                   }, ctx.toOpaque())
+            }
+            guard err == kDNSServiceErr_NoError, let ref else {
+                ctx.release()
+                continuation.yield(.failed(code: err, what: "register"))
+                continue
+            }
+            DNSServiceSetDispatchQueue(ref, queue)
+            registrations.append((ref, ctx))
         }
-        guard err == kDNSServiceErr_NoError, let ref else {
-            ctx.release()
-            continuation.yield(.failed(code: err, what: "register"))
-            return false
-        }
-        DNSServiceSetDispatchQueue(ref, queue)
-        registration = ref
-        registrationContext = ctx
-        return true
+        return !registrations.isEmpty
     }
 
     private func registrationReply(_ err: DNSServiceErrorType) {
@@ -283,22 +287,23 @@ public final class DNSSDDiscovery: @unchecked Sendable {
             browsing = true
             return
         }
-        let ctx = Unmanaged.passRetained(Callback(owner: self, name: ""))
-        var ref: DNSServiceRef?
-        let err = DNSServiceBrowse(&ref, 0, 0, Discovery.serviceType, nil, { _, flags, ifIndex, err, name, _, _, ctx in
-            guard let ctx, let name else { return }
-            let cb = Unmanaged<Callback>.fromOpaque(ctx).takeUnretainedValue()
-            cb.owner?.browseReply(flags: flags, ifIndex: ifIndex, err: err, name: String(cString: name))
-        }, ctx.toOpaque())
-        guard err == kDNSServiceErr_NoError, let ref else {
-            ctx.release()
-            continuation.yield(.failed(code: err, what: "browse"))
-            return
+        for index in interfaces {
+            let ctx = Unmanaged.passRetained(Callback(owner: self, name: ""))
+            var ref: DNSServiceRef?
+            let err = DNSServiceBrowse(&ref, 0, index, Discovery.serviceType, nil, { _, flags, ifIndex, err, name, _, _, ctx in
+                guard let ctx, let name else { return }
+                let cb = Unmanaged<Callback>.fromOpaque(ctx).takeUnretainedValue()
+                cb.owner?.browseReply(flags: flags, ifIndex: ifIndex, err: err, name: String(cString: name))
+            }, ctx.toOpaque())
+            guard err == kDNSServiceErr_NoError, let ref else {
+                ctx.release()
+                continuation.yield(.failed(code: err, what: "browse"))
+                continue
+            }
+            DNSServiceSetDispatchQueue(ref, queue)
+            browses.append((ref, ctx))
         }
-        DNSServiceSetDispatchQueue(ref, queue)
-        browseRef = ref
-        browseContext = ctx
-        browsing = true
+        browsing = !browses.isEmpty
     }
 
     public func stopBrowsing() {
@@ -310,8 +315,8 @@ public final class DNSSDDiscovery: @unchecked Sendable {
     }
 
     private func stopBrowsingLocked() {
-        if let b = browseRef { DNSServiceRefDeallocate(b); browseRef = nil }
-        browseContext?.release(); browseContext = nil
+        for b in browses { DNSServiceRefDeallocate(b.ref); b.context.release() }
+        browses = []
         browsing = false
         for i in instances.values { i.cancelAll() }
         instances = [:]
@@ -420,7 +425,8 @@ public final class DNSSDDiscovery: @unchecked Sendable {
         }
         let ctx = Unmanaged.passRetained(Callback(owner: self, name: name))
         var ref: DNSServiceRef?
-        let err = DNSServiceResolve(&ref, 0, 0, name, Discovery.serviceType, Discovery.domain, { _, _, _, err, _, host, port, txtLen, txt, ctx in
+        // On an interface it was found on, which are only those `interfaces` lists.
+        let err = DNSServiceResolve(&ref, 0, inst.interfaces.min() ?? 0, name, Discovery.serviceType, Discovery.domain, { _, _, _, err, _, host, port, txtLen, txt, ctx in
             guard let ctx else { return }
             let cb = Unmanaged<Callback>.fromOpaque(ctx).takeUnretainedValue()
             let txtBytes = txt.map { Array(UnsafeBufferPointer(start: $0, count: Int(txtLen))) } ?? []
@@ -474,7 +480,7 @@ public final class DNSSDDiscovery: @unchecked Sendable {
         }
         let ctx = Unmanaged.passRetained(Callback(owner: self, name: name))
         var ref: DNSServiceRef?
-        let err = DNSServiceGetAddrInfo(&ref, 0, 0, DNSServiceProtocol(kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6), host, { _, flags, _, err, _, sa, _, ctx in
+        let err = DNSServiceGetAddrInfo(&ref, 0, inst.interfaces.min() ?? 0, DNSServiceProtocol(kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6), host, { _, flags, _, err, _, sa, _, ctx in
             guard let ctx else { return }
             let cb = Unmanaged<Callback>.fromOpaque(ctx).takeUnretainedValue()
             var ip: IPAddress?

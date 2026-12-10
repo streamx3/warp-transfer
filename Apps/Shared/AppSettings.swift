@@ -2,6 +2,9 @@
 
 import Foundation
 import WarpCore
+#if os(iOS)
+import OutboxKit
+#endif
 #if os(macOS)
 import SystemConfiguration
 #else
@@ -40,12 +43,28 @@ struct AppSettings: Equatable, Sendable {
     /// App only, not part of the session's configuration: whether the device list keeps devices
     /// that left the network (`AppModel.visiblePeers`).
     var showOfflineDevices: Bool
+    /// Settings ▸ Experimental: listen, announce and dial on VPN interfaces too. Off by default,
+    /// and of no effect while the group code is the default (`networkScope`).
+    var allowsVPN = false
+    /// Likewise for the cellular interface (iOS only; macOS never sets it).
+    var allowsCarrier = false
 
     static let defaultPort: UInt16 = 42000
     static let defaultAuthPort: UInt16 = 42001
 
     /// The shipped default code, which protects nothing. The session refuses to auto-accept with it.
     var usesDefaultGroupCode: Bool { GroupKey(code: groupCode).isInsecureDefault }
+
+    /// The networks the session may use: the local network, plus those the user allowed, unless
+    /// the group code is the default (the core applies that rule too: `allowedNetworkScope`).
+    var networkScope: NetworkScope {
+        guard !usesDefaultGroupCode else { return .local }
+        #if os(iOS)
+        return NetworkScope(allowsVPN: allowsVPN, allowsCarrier: allowsCarrier)
+        #else
+        return NetworkScope(allowsVPN: allowsVPN, allowsCarrier: false)
+        #endif
+    }
 
     @MainActor
     static var defaultDisplayName: String {
@@ -67,7 +86,8 @@ struct AppSettings: Equatable, Sendable {
                           downloadDirectory: downloadDirectory,
                           autoAccept: autoAccept,
                           overwriteExisting: overwriteExisting,
-                          preferCompression: preferCompression)
+                          preferCompression: preferCompression,
+                          networkScope: networkScope)
     }
 
     /// These settings with every field that `edited` changed relative to `base` taken from
@@ -83,8 +103,16 @@ struct AppSettings: Equatable, Sendable {
         if edited.port != base.port { out.port = edited.port }
         if edited.authPort != base.authPort { out.authPort = edited.authPort }
         if edited.showOfflineDevices != base.showOfflineDevices { out.showOfflineDevices = edited.showOfflineDevices }
-        // The default code protects nothing, so the session refuses auto-accept with it anyway.
-        if out.usesDefaultGroupCode { out.autoAccept = false }
+        if edited.allowsVPN != base.allowsVPN { out.allowsVPN = edited.allowsVPN }
+        if edited.allowsCarrier != base.allowsCarrier { out.allowsCarrier = edited.allowsCarrier }
+        // The default code protects nothing, so the session refuses auto-accept with it anyway,
+        // and stays on the local network; going back to it turns both off for good, so that a
+        // new code later does not quietly make the device visible outside again.
+        if out.usesDefaultGroupCode {
+            out.autoAccept = false
+            out.allowsVPN = false
+            out.allowsCarrier = false
+        }
         return out
     }
 }
@@ -96,6 +124,9 @@ struct AppSettings: Equatable, Sendable {
 @MainActor
 struct SettingsStore {
     let defaults: UserDefaults
+    /// Where "Allow sharing over VPN / carrier network" are kept: on iOS the App Group's defaults,
+    /// which the share sheet reads (`SheetSettings`), else `defaults`.
+    let scopeDefaults: UserDefaults
     /// The iOS share extension reads this item in place: keep it in step with `AppGroupCode`
     /// (OutboxKit), and keep it in the app's default access group.
     let groupCodeItem = KeychainItem(service: "com.streamx3.warpcore.group-code", account: "group-code")
@@ -108,10 +139,22 @@ struct SettingsStore {
         static let port = "app.port"
         static let authPort = "app.authPort"
         static let showOfflineDevices = "app.showOfflineDevices"
+        #if os(iOS)
+        static let allowsVPN = SheetSettings.allowsVPNKey
+        static let allowsCarrier = SheetSettings.allowsCarrierKey
+        #else
+        static let allowsVPN = "allowSharingOverVPN"
+        static let allowsCarrier = "allowSharingOverCarrier"
+        #endif
     }
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
+        #if os(iOS)
+        scopeDefaults = SheetSettings.defaults ?? defaults
+        #else
+        scopeDefaults = defaults
+        #endif
     }
 
     /// Everything but the group code, which is left at the default until the Keychain is read.
@@ -125,7 +168,9 @@ struct SettingsStore {
             preferCompression: defaults.object(forKey: Key.preferCompression) as? Bool ?? true,
             port: port(Key.port) ?? AppSettings.defaultPort,
             authPort: port(Key.authPort) ?? AppSettings.defaultAuthPort,
-            showOfflineDevices: defaults.object(forKey: Key.showOfflineDevices) as? Bool ?? false)
+            showOfflineDevices: defaults.object(forKey: Key.showOfflineDevices) as? Bool ?? false,
+            allowsVPN: scopeDefaults.bool(forKey: Key.allowsVPN),
+            allowsCarrier: scopeDefaults.bool(forKey: Key.allowsCarrier))
     }
 
     /// Writes everything but the group code.
@@ -137,6 +182,8 @@ struct SettingsStore {
         defaults.set(Int(new.port), forKey: Key.port)
         defaults.set(Int(new.authPort), forKey: Key.authPort)
         defaults.set(new.showOfflineDevices, forKey: Key.showOfflineDevices)
+        scopeDefaults.set(new.allowsVPN, forKey: Key.allowsVPN)
+        scopeDefaults.set(new.allowsCarrier, forKey: Key.allowsCarrier)
     }
 
     private func port(_ key: String) -> UInt16? {

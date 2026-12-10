@@ -7,17 +7,27 @@ import Foundation
 enum LegacyRegistration {
     static let request = Array("REQUEST".utf8)
 
-    static func request(_ address: IPAddress, port: UInt16, timeout: TimeInterval = 5) async throws -> String {
-        try await Task.detached {
-            try exchange(address, port: port, timeout: timeout)
+    static func request(_ address: IPAddress, port: UInt16, scope: NetworkScope = .local,
+                        timeout: TimeInterval = 5) async throws -> String {
+        let route = try NetworkInterfaces.route(to: address, scope: scope)
+        return try await Task.detached {
+            try exchange(address, port: port, route: route, timeout: timeout)
         }.value
     }
 
-    private static func exchange(_ address: IPAddress, port: UInt16, timeout: TimeInterval) throws -> String {
+    private static func exchange(_ address: IPAddress, port: UInt16, route: NetworkInterfaces.Route,
+                                 timeout: TimeInterval) throws -> String {
         let family = address.isV4 ? AF_INET : AF_INET6
         let fd = socket(family, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { throw CertificateFetchError.legacyTimeout }
         defer { close(fd) }
+        // Out through an allowed interface only (`NetworkInterfaces.route`).
+        if case .interface(var index) = route {
+            let ok = address.isV4
+                ? setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size))
+                : setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size))
+            guard ok == 0 else { throw OutsideNetworkScope(address: address) }
+        }
         var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 

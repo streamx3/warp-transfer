@@ -1486,6 +1486,7 @@ final class AppModel {
         let portsChange = old.port != next.port || old.authPort != next.authPort
         // What restarts a running session (`WarpSession.update`) starts it again: behind the gate.
         let restarts = portsChange || old.groupCode != next.groupCode
+            || old.allowedNetworkScope != next.allowedNetworkScope
         if portsChange {
             // Withdrawn before the change is applied, so no share sheet binds the two ports being
             // left while the session moves (fail closed: without ports the sheet leaves its files

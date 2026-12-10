@@ -50,6 +50,8 @@ struct SettingsForm: View {
     @State private var portText: String
     @State private var authPortText: String
     @State private var revealCode = false
+    /// The network a toggle in Experimental is asking to turn on, while its confirmation shows.
+    @State private var confirmingNetwork: OutsideNetwork?
 
     init(settings: AppSettings) {
         _draft = State(initialValue: settings)
@@ -68,6 +70,7 @@ struct SettingsForm: View {
             #if os(iOS)
             shareSheetSection
             #endif
+            experimentalSection
             if hasChanges {
                 Section {
                     HStack {
@@ -257,6 +260,57 @@ struct SettingsForm: View {
         } footer: {
             Text("Compression is used only when both devices want it. Other devices expect ports \(String(AppSettings.defaultPort)) and \(String(AppSettings.defaultAuthPort)) unless they were changed there too.")
         }
+    }
+
+    /// A network outside the local one that the user may allow (Settings ▸ Experimental).
+    enum OutsideNetwork: Identifiable {
+        case vpn, carrier
+        var id: Self { self }
+        var key: WritableKeyPath<AppSettings, Bool> { self == .vpn ? \.allowsVPN : \.allowsCarrier }
+        var name: String { self == .vpn ? "a VPN" : "a carrier network" }
+    }
+
+    private var experimentalSection: some View {
+        Section {
+            Toggle("Allow sharing over VPN", isOn: outsideNetworkBinding(.vpn))
+                .disabled(outsideNetworksBlocked)
+            #if os(iOS)
+            Toggle("Allow sharing over carrier network", isOn: outsideNetworkBinding(.carrier))
+                .disabled(outsideNetworksBlocked)
+            #endif
+        } header: {
+            Text("Experimental")
+        } footer: {
+            if outsideNetworksBlocked {
+                Text("Set your own group code first: with the default one, this device stays on the local network, as anyone could know the code.")
+            } else {
+                Text("Off: this device listens, announces itself and connects only on Wi-Fi and other local networks.")
+            }
+        }
+        .alert("Make this device visible outside your local network?",
+               isPresented: Binding(get: { confirmingNetwork != nil }, set: { if !$0 { confirmingNetwork = nil } }),
+               presenting: confirmingNetwork) { network in
+            Button("Cancel", role: .cancel) { confirmingNetwork = nil }
+                .keyboardShortcut(.defaultAction)
+            Button("I Accept the Risk", role: .destructive) {
+                confirmingNetwork = nil
+                toggleBinding(network.key).wrappedValue = true
+            }
+        } message: { network in
+            Text("On \(network.name), this device answers anyone who can reach it. Answering at all reveals that it is there, and whoever finds it may attack it: the group code cannot hide it. Turn this on only if you accept that risk entirely. Warp Transfer and its authors are not responsible for anything that follows.")
+        }
+    }
+
+    /// Like auto-accept: needs a real group code, both typed and saved.
+    private var outsideNetworksBlocked: Bool { draft.usesDefaultGroupCode || base.usesDefaultGroupCode }
+
+    /// Shown off while blocked. Turning it on asks first (`confirmingNetwork`); off goes at once.
+    private func outsideNetworkBinding(_ network: OutsideNetwork) -> Binding<Bool> {
+        let stored = toggleBinding(network.key)
+        return Binding(get: { stored.wrappedValue && !outsideNetworksBlocked },
+                       set: { on in
+                           if on { confirmingNetwork = network } else { stored.wrappedValue = false }
+                       })
     }
 
     /// A text field with a visible title. iOS forms show a `TextField`'s title only as its

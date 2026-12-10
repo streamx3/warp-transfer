@@ -55,8 +55,10 @@ public actor WarpSession {
     /// The addresses last seen by the address-change check, with `restartsOnNetworkChange` off:
     /// each change is reported once (`addressChanges`).
     var seenAddresses: Set<IPAddress> = []
-    /// This device's usable addresses now. Tests replace it to fake a network change.
-    var currentAddresses: @Sendable () -> [IPAddress] = { NetworkInterfaces.usableAddresses().map(\.address) }
+    /// This device's usable addresses now; nil: those of the interfaces the configuration allows
+    /// (`WarpConfiguration.allowedNetworkScope`), so that a change elsewhere (cellular, a VPN) is
+    /// no network change. Tests set it to fake one.
+    var currentAddresses: (@Sendable () -> [IPAddress])?
 
     // Peers and transfers
     var peerTable: [ConnectID: PeerRecord] = [:]
@@ -294,6 +296,7 @@ public actor WarpSession {
         let needsRestart = old.groupCode != new.groupCode || old.port != new.port || old.authPort != new.authPort
             || old.hostname != new.hostname || old.deviceKind != new.deviceKind || old.useDiscovery != new.useDiscovery
             || old.addressOverride != new.addressOverride || old.bindAddress != new.bindAddress
+            || old.allowedNetworkScope != new.allowedNetworkScope
         if needsRestart, case .running = status {
             await stop()
             // Suspended meanwhile: resume() starts it.
@@ -324,17 +327,29 @@ public actor WarpSession {
     private func startServers() async throws {
         localAddresses = configuration.addressOverride.map { list in
             list.map { LocalAddress(interface: "override", address: $0, prefixLength: $0.isV4 ? 24 : 64) }
-        } ?? NetworkInterfaces.usableAddresses()
+        } ?? NetworkInterfaces.usableAddresses(scope: configuration.allowedNetworkScope)
         let hostname = configuration.hostname
         let addresses = localAddresses.map(\.address)
         let id = try await Task.detached { try LocalIdentity.generate(hostname: hostname, addresses: addresses) }.value
         identity = id
         announceVariant = store.nextAnnouncementVariant()
 
-        let bind = configuration.bindAddress ?? "0.0.0.0"
-        let bindIsV6 = bind.contains(":")
-        func address(_ port: UInt16) -> GRPCNIOTransportCore.SocketAddress {
-            bindIsV6 ? .ipv6(host: bind, port: Int(port)) : .ipv4(host: bind, port: Int(port))
+        // Where both servers listen: on each address of the interfaces the configuration allows,
+        // each socket also bound to its interface (IP_BOUND_IF), so that nothing outside them
+        // gets an answer, not even a SYN-ACK; with no such address, nowhere. Loopback is never
+        // among them. Tests bind `bindAddress`, or with only `addressOverride` every address, as
+        // before.
+        struct Bind { var host: String; var v6: Bool; var index: UInt32 }
+        let binds: [Bind]
+        if let bind = configuration.bindAddress {
+            binds = [Bind(host: bind, v6: bind.contains(":"), index: 0)]
+        } else if configuration.addressOverride != nil {
+            binds = [Bind(host: "0.0.0.0", v6: false, index: 0)]
+        } else {
+            binds = localAddresses.map { Bind(host: $0.address.description, v6: !$0.address.isV4, index: $0.index) }
+        }
+        func address(_ bind: Bind, _ port: UInt16) -> GRPCNIOTransportCore.SocketAddress {
+            bind.v6 ? .ipv6(host: bind.host, port: Int(port)) : .ipv4(host: bind.host, port: Int(port))
         }
 
         let warpConnections = ServerConnections()
@@ -345,31 +360,48 @@ public actor WarpSession {
             termination.release(warpConnections)
             throw WarpError.notRunning
         }
-        let warpTransport = PosixServer(
-            address: address(configuration.port),
-            transportSecurity: .tls(
-                certificateChain: [.bytes(Array(id.certificatePEM.utf8), format: .pem)],
-                privateKey: .bytes(Array(id.privateKeyPEM.utf8), format: .pem)),
-            config: .defaults {
-                $0.connection.keepalive = Keepalive.server
-                // Room for the acks of the pings that held sends need (`ConnectionPinger`).
-                $0.http2.rateLimits.controlFrames = ServerConnections.controlFrameLimit
-                warpConnections.install(in: &$0)
-            })
-        let warp = RunningServer(transport: warpTransport, services: [WarpService(session: self)],
-                                 connections: warpConnections)
-        servers.append(warp)
         self.warpConnections = warpConnections
+        var started: [(warp: RunningServer, reg: RunningServer)] = []
+        for bind in binds {
+            let warpTransport = PosixServer(
+                address: address(bind, configuration.port),
+                transportSecurity: .tls(
+                    certificateChain: [.bytes(Array(id.certificatePEM.utf8), format: .pem)],
+                    privateKey: .bytes(Array(id.privateKeyPEM.utf8), format: .pem)),
+                config: .defaults {
+                    $0.connection.keepalive = Keepalive.server
+                    // Room for the acks of the pings that held sends need (`ConnectionPinger`).
+                    $0.http2.rateLimits.controlFrames = ServerConnections.controlFrameLimit
+                    warpConnections.install(in: &$0)
+                    if bind.index != 0 { bindListener(in: &$0, index: bind.index, v4: !bind.v6) }
+                })
+            let warp = RunningServer(transport: warpTransport, services: [WarpService(session: self)],
+                                     connections: warpConnections)
+            servers.append(warp)
 
-        let regTransport = PosixServer(address: address(configuration.authPort), transportSecurity: .plaintext,
-                                       config: .defaults { regConnections.install(in: &$0) })
-        let reg = RunningServer(transport: regTransport, services: [RegistrationService(session: self)],
-                                connections: regConnections)
-        servers.append(reg)
+            let regTransport = PosixServer(address: address(bind, configuration.authPort), transportSecurity: .plaintext,
+                                           config: .defaults {
+                                               regConnections.install(in: &$0)
+                                               if bind.index != 0 { bindListener(in: &$0, index: bind.index, v4: !bind.v6) }
+                                           })
+            let reg = RunningServer(transport: regTransport, services: [RegistrationService(session: self)],
+                                    connections: regConnections)
+            servers.append(reg)
+            started.append((warp, reg))
+        }
 
-        let boundWarp = try await warp.bound()
-        let boundReg = try await reg.bound()
-        log("Listening: TLS \(boundWarp), registration \(boundReg); certificate covers \(addresses.map(\.description).joined(separator: ", "))")
+        if binds.isEmpty {
+            // No server holds them, so none would give them back (`stopServers`).
+            termination.release(warpConnections)
+            termination.release(regConnections)
+        }
+        var bound: [String] = []
+        for (warp, reg) in started {
+            bound.append("TLS \(try await warp.bound()), registration \(try await reg.bound())")
+        }
+        log(bound.isEmpty
+            ? "Not listening: no address on a network this device may use."
+            : "Listening: \(bound.joined(separator: "; ")); certificate covers \(addresses.map(\.description).joined(separator: ", "))")
     }
 
     private func stopServers() async {
@@ -392,7 +424,8 @@ public actor WarpSession {
 
     private func startDiscovery() {
         announcedAt = nil
-        let d = DNSSDDiscovery()
+        // Only on the interfaces the servers listen on (`startServers`).
+        let d = DNSSDDiscovery(interfaces: Array(Set(localAddresses.map(\.index).filter { $0 != 0 })).sorted())
         discovery = d
         let hostname = configuration.hostname
         log(configuration.deviceKind.map { "Announcing \(hostname) as \($0.label)" }
@@ -468,7 +501,8 @@ public actor WarpSession {
     /// must name them; with `restartsOnNetworkChange` off, reports the change instead.
     func restartIfAddressesChanged() async {
         guard !termination.isTerminated else { return }
-        let now = Set(currentAddresses())
+        let now = Set(currentAddresses?()
+            ?? NetworkInterfaces.usableAddresses(scope: configuration.allowedNetworkScope).map(\.address))
         guard configuration.restartsOnNetworkChange else {
             // Reported once per change, back to the old set included: the certificate still
             // names the addresses the session started with, whatever they are now.

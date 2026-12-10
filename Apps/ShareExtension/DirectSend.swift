@@ -42,8 +42,11 @@ enum DirectSend {
                 return
             }
             guard gate.startDialing() else { return }   // the time ran out first: no dial at all
+            // The networks the app may use (Settings ▸ Experimental), the local one by default.
+            let allowed = SheetSettings.outsideNetworks(usesDefaultGroupCode: GroupKey(code: groupCode).isInsecureDefault)
             let target = DirectNote.Target(address: route.address, port: route.port, authPort: route.authPort,
-                                           apiVersion: "2", hostname: route.hostname)
+                                           apiVersion: "2", hostname: route.hostname,
+                                           networkScope: NetworkScope(allowsVPN: allowed.vpn, allowsCarrier: allowed.carrier))
             do throws(DirectNoteError) {
                 try await DirectNote.send(text, as: ConnectID(rawValue: identity.connectID), hostname: identity.hostname,
                                           to: target, groupCode: groupCode, timeout: min(dialTimeout, left),
