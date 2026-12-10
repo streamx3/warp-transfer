@@ -82,9 +82,54 @@ struct OutsideNetworkScope: Error, LocalizedError {
 
 public enum NetworkInterfaces {
     /// Addresses a peer could dial on the interfaces `scope` allows: up, running, not loopback,
-    /// not link-local.
+    /// not link-local, and on a local interface not a global IPv6 one (`isListenable`).
     public static func usableAddresses(scope: NetworkScope = .local) -> [LocalAddress] {
-        select(allAddresses(), scope: scope)
+        select(allAddresses(), scope: scope).filter(isListenable)
+    }
+
+    /// Whether the session may listen on (and so name) `local`: on a local interface only IPv4 and
+    /// unique local IPv6 (fc00::/7). A global or temporary IPv6 address there is reachable from the
+    /// internet wherever the router does not filter inbound IPv6, and the temporary one is the
+    /// source of every connection the device makes, so whoever it talks to learns it. Upstream
+    /// peers dial IPv4. On VPN and carrier interfaces, which the user allowed knowing that, every
+    /// address.
+    static func isListenable(_ local: LocalAddress) -> Bool {
+        guard InterfaceClass.of(local.interface) == .local else { return true }
+        return local.address.isV4 || local.address.bytes[0] & 0xFE == 0xFC
+    }
+
+    /// Whether a socket can be bound to `address` (port 0) now, through interface `index` unless 0.
+    /// Not for an address that is gone, or not usable yet or any more: an IPv6 address still
+    /// checked for duplicates or left from an old prefix (the kernel says EADDRNOTAVAIL).
+    static func canBind(_ address: IPAddress, index: UInt32) -> Bool {
+        let fd = socket(address.isV4 ? AF_INET : AF_INET6, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        if index != 0 {
+            var value = Int32(bitPattern: index)
+            let set = address.isV4
+                ? setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &value, socklen_t(MemoryLayout<Int32>.size))
+                : setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &value, socklen_t(MemoryLayout<Int32>.size))
+            guard set == 0 else { return false }
+        }
+        func bound<T>(_ sa: inout T) -> Bool {
+            withUnsafePointer(to: &sa) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<T>.size)) }
+            } == 0
+        }
+        if address.isV4 {
+            var sin = sockaddr_in()
+            sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            sin.sin_family = sa_family_t(AF_INET)
+            withUnsafeMutableBytes(of: &sin.sin_addr) { $0.copyBytes(from: address.bytes) }
+            return bound(&sin)
+        } else {
+            var sin6 = sockaddr_in6()
+            sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            sin6.sin6_family = sa_family_t(AF_INET6)
+            withUnsafeMutableBytes(of: &sin6.sin6_addr) { $0.copyBytes(from: address.bytes) }
+            return bound(&sin6)
+        }
     }
 
     /// The addresses of `all` on interfaces `scope` allows, in a stable order: IPv4 before IPv6,

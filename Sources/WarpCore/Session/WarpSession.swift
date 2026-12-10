@@ -33,6 +33,9 @@ public actor WarpSession {
     var groupKey: GroupKey
     var identity: LocalIdentity?
     var localAddresses: [LocalAddress] = []
+    /// Addresses whose listeners could not bind at the last start, as the address could not be
+    /// bound at all (`startServers`): a network change restarts once one can (`restartIfAddressesChanged`).
+    var unboundAddresses: [(address: IPAddress, index: UInt32)] = []
     var servers: [any ServerHandle] = []
     /// The TLS server's connections and StartTransfer streams, while it runs.
     var warpConnections: ServerConnections?
@@ -395,9 +398,21 @@ public actor WarpSession {
             termination.release(warpConnections)
             termination.release(regConnections)
         }
+        // An address that cannot be bound at all (gone since it was listed, a Wi-Fi drop say, or
+        // an IPv6 address not usable yet or any more) costs only its own listeners: the rest
+        // run, and a network change restarts once it can be bound. Any other failure (a port in
+        // use) fails the start, as before.
         var bound: [String] = []
-        for (warp, reg) in started {
-            bound.append("TLS \(try await warp.bound()), registration \(try await reg.bound())")
+        unboundAddresses = []
+        for (bind, (warp, reg)) in zip(binds, started) {
+            do {
+                bound.append("TLS \(try await warp.bound()), registration \(try await reg.bound())")
+            } catch {
+                guard let ip = IPAddress(bind.host), !NetworkInterfaces.canBind(ip, index: bind.index) else { throw error }
+                warp.shutdown(); reg.shutdown()
+                unboundAddresses.append((ip, bind.index))
+                log("Not listening on \(bind.host) for now: the address cannot be bound.")
+            }
         }
         log(bound.isEmpty
             ? "Not listening: no address on a network this device may use."
@@ -512,8 +527,14 @@ public actor WarpSession {
             addressSink.yield(now.map(\.description).sorted())
             return
         }
-        guard now != Set(localAddresses.map(\.address)) else { return }
-        log("Network addresses changed; restarting with a new certificate.")
+        if now == Set(localAddresses.map(\.address)) {
+            // Same addresses, but one could not be bound at the start (`startServers`): restart
+            // once it can, not before, so that one left over for hours restarts nothing.
+            guard unboundAddresses.contains(where: { NetworkInterfaces.canBind($0.address, index: $0.index) }) else { return }
+            log("An address that could not be bound can be now; restarting.")
+        } else {
+            log("Network addresses changed; restarting with a new certificate.")
+        }
         await stop()
         // Suspended meanwhile (this runs outside the app's own ordering): resume() starts it.
         if suspended { resumeStarts = true; return }
