@@ -213,12 +213,17 @@ public enum FileSendEnding {
     /// byte of it (of everything in it, for a folder), plus `inFlight`, plus at least one more byte
     /// was pulled: upstream removes the item its last piece named, which is still the finished
     /// one until a piece of the next arrives. So the last item never counts as complete. A receiver
-    /// that keeps nothing of a cut transfer (`keepsCompleted` false: our own apps) gets every item
-    /// again. Empty when every item is complete (not reached while the receiver may still be
-    /// writing the last one): the share is sent.
+    /// that may keep nothing of a cut transfer (`keepsCompleted` false: our own apps, or one of
+    /// unknown kind) gets every item again. So does a pull that offered zlib (`compressed`): `pulledBytes` counts bytes before
+    /// compression, while what is in flight is bounded in bytes on the wire, so no allowance
+    /// covers it; upstream removes an existing item before receiving it again
+    /// (transfers.py clean_existing_files), so this makes no second copy. Empty when every item
+    /// is complete (not reached while the receiver may still be writing the last one): the share
+    /// is sent.
     public static func remainingFiles(_ files: [OutboxJob.File], pulledBytes: UInt64, keepsCompleted: Bool,
+                                      compressed: Bool = false,
                                       inFlight: UInt64 = inFlightAllowance) -> [OutboxJob.File] {
-        guard keepsCompleted else { return files }
+        guard keepsCompleted, !compressed else { return files }
         var end: UInt64 = 0
         for (index, file) in files.enumerated() {
             end += file.bytes
@@ -230,12 +235,13 @@ public enum FileSendEnding {
 
     /// Whether the receiver keeps the top-level items it finished when a transfer is cut. Our own
     /// apps do not: `IncomingWriter` writes into a hidden staging folder and removes all of it on
-    /// a cut (`abort()`). They are the ones that state an Apple device type (`DeviceKind`; `kind`
-    /// is `PeerEntry.kind`, its label); every other receiver is taken to behave as upstream.
+    /// a cut (`abort()`). Only a receiver that states a non-Apple device type (`DeviceKind`; `kind`
+    /// is `PeerEntry.kind`, its label) is taken to behave as upstream; an unknown one (no kind:
+    /// known only by its address, or from an older file) may be ours, so it gets every item again.
     public static func receiverKeepsCompletedItems(kind: String?) -> Bool {
-        guard let kind, !kind.isEmpty else { return true }
-        let ours = DeviceKind.allCases.filter { ![.linux, .windows, .android].contains($0) }.map(\.label)
-        return !ours.contains(kind)
+        guard let kind, !kind.isEmpty else { return false }
+        let others = [DeviceKind.linux, .windows, .android].map(\.label)
+        return others.contains(kind)
     }
 
     /// The notification for a share dropped because the sheet closed before it was sent.

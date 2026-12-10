@@ -531,6 +531,8 @@ final class ShareModel {
     /// sheet may be sending.
     private func deliverFiles(root: URL) async {
         localNetwork.start()
+        // Its first answer comes asynchronously; until then the local network counts as down.
+        await localNetwork.firstAnswer()
         while !closed, !committed, !attempts.isOver {
             if appRequested {
                 // "Send from Warp Transfer": the app has opened.
@@ -715,10 +717,11 @@ final class ShareModel {
     private func keepUnfinished(after result: FileSend.Result, peer: PeerEntry, device: String) -> Bool {
         guard case .reached = result.outcome else { return true }
         let keeps = FileSendEnding.receiverKeepsCompletedItems(kind: peer.kind)
-        let remaining = FileSendEnding.remainingFiles(files, pulledBytes: result.pulledBytes, keepsCompleted: keeps)
+        let remaining = FileSendEnding.remainingFiles(files, pulledBytes: result.pulledBytes, keepsCompleted: keeps,
+                                                      compressed: result.job.compress)
         Diagnostics.log.notice("""
             files: \(result.pulledBytes) bytes pulled before the cut; \(remaining.count) of \(self.files.count) \
-            item(s) to send again (receiver keeps finished items: \(keeps))
+            item(s) to send again (receiver keeps finished items: \(keeps), zlib offered: \(result.job.compress))
             """)
         guard !remaining.isEmpty else {
             guard attempts.finish() else { return false }

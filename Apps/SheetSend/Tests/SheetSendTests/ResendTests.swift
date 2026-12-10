@@ -135,9 +135,9 @@ extension SheetSendSuites.EndingTests {
     /// went out count as complete: upstream removes the item its last piece named.
     @Test func remainingFilesSkipsOnlyCompletedTopLevelItems() {
         let names = { (files: [OutboxJob.File]) in files.map(\.name) }
-        func left(_ pulled: UInt64, inFlight: UInt64 = 0, keeps: Bool = true) -> [String] {
+        func left(_ pulled: UInt64, inFlight: UInt64 = 0, keeps: Bool = true, compressed: Bool = false) -> [String] {
             names(FileSendEnding.remainingFiles(Self.three, pulledBytes: pulled, keepsCompleted: keeps,
-                                                inFlight: inFlight))
+                                                compressed: compressed, inFlight: inFlight))
         }
         #expect(left(0) == ["a.jpg", "folder", "c.mov"])
         // a.jpg's last byte went out, nothing after it: upstream may still name it current.
@@ -156,14 +156,21 @@ extension SheetSendSuites.EndingTests {
                 == ["a.jpg", "folder", "c.mov"])
         // A receiver that keeps nothing of a cut transfer (our apps) gets everything again.
         #expect(left(1_400, keeps: false) == ["a.jpg", "folder", "c.mov"])
+        // With zlib offered, bytes counted before compression say nothing about what is in
+        // flight on the wire: every item again (upstream replaces, so no second copy).
+        #expect(left(1_400, compressed: true) == ["a.jpg", "folder", "c.mov"])
+        #expect(left(101, compressed: true) == ["a.jpg", "folder", "c.mov"])
     }
 
-    @Test func onlyOurAppsKeepNothingOfACutTransfer() {
-        for ours in ["MacBook", "iMac", "Mac mini", "Mac Studio", "Mac Pro", "Mac", "iPhone", "iPad"] {
-            #expect(!FileSendEnding.receiverKeepsCompletedItems(kind: ours), "\(ours)")
+    /// Only a receiver that states a non-Apple device type keeps its finished items; one of ours,
+    /// or one whose kind is unknown (it may be ours), gets every item again.
+    @Test func onlyStatedNonAppleReceiversKeepFinishedItems() {
+        for ours in ["MacBook", "iMac", "Mac mini", "Mac Studio", "Mac Pro", "Mac", "iPhone", "iPad", "", nil]
+            as [String?] {
+            #expect(!FileSendEnding.receiverKeepsCompletedItems(kind: ours), "\(String(describing: ours))")
         }
-        for other in ["Linux", "Windows", "Android", "", nil] as [String?] {
-            #expect(FileSendEnding.receiverKeepsCompletedItems(kind: other), "\(String(describing: other))")
+        for other in ["Linux", "Windows", "Android"] {
+            #expect(FileSendEnding.receiverKeepsCompletedItems(kind: other), "\(other)")
         }
     }
 
@@ -203,7 +210,8 @@ extension SheetSendSuites.EndingTests {
     /// Up while Wi-Fi or wired Ethernet is; "was down" until `networkCutWindow` after it is back.
     @Test func theLocalNetworkIsWiFiOrWired() {
         let watch = LocalNetworkWatch()
-        #expect(watch.isUp)   // nothing said otherwise yet
+        // Down until it is known: nothing is dialled before the first answer.
+        #expect(!watch.isUp)
         let t0 = ContinuousClock.now
         watch.record(.wifi, satisfied: false, at: t0)
         watch.record(.wired, satisfied: false, at: t0)
@@ -216,5 +224,30 @@ extension SheetSendSuites.EndingTests {
         watch.record(.wifi, satisfied: false, at: t0 + .seconds(30))
         watch.record(.wired, satisfied: true, at: t0 + .seconds(31))
         #expect(watch.isUp)
+    }
+
+    /// The first attempt waits for the first answer; an answer of "up" is not a return after a drop.
+    @Test func theFirstAnswerIsAwaitedAndIsNotAReturn() async {
+        let watch = LocalNetworkWatch()
+        let begun = ContinuousClock.now
+        await watch.firstAnswer(within: .milliseconds(200))
+        #expect(ContinuousClock.now - begun >= .milliseconds(200))   // no answer: waited it out
+        #expect(!watch.isUp)
+        let t0 = ContinuousClock.now
+        watch.record(.wifi, satisfied: true, at: t0)
+        let answered = ContinuousClock.now
+        await watch.firstAnswer(within: .seconds(30))
+        #expect(ContinuousClock.now - answered < .seconds(5))
+        #expect(watch.isUp)
+        #expect(!watch.wasDown(within: FileSendEnding.networkCutWindow, now: t0))
+
+        // Wi-Fi off from the start: known down once both have answered.
+        let off = LocalNetworkWatch()
+        off.record(.wifi, satisfied: false)
+        off.record(.wired, satisfied: false)
+        let asked = ContinuousClock.now
+        await off.firstAnswer(within: .seconds(30))
+        #expect(ContinuousClock.now - asked < .seconds(5))
+        #expect(!off.isUp)
     }
 }

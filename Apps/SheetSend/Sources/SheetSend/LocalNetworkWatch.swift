@@ -14,8 +14,9 @@ import Synchronization
 /// the network (`FileSendEnding.isNetworkCut`).
 ///
 /// One monitor per interface type, each with that type required: a path over Wi-Fi is satisfied
-/// also while the system routes the internet over cellular (a Wi-Fi without internet). Up until
-/// the first answer, which comes at once. Thread-safe; `start` once, `cancel` when done.
+/// also while the system routes the internet over cellular (a Wi-Fi without internet). Down until
+/// the first answer, which comes asynchronously soon after `start` (`firstAnswer`): nothing is
+/// dialled before it is known. Thread-safe; `start` once, `cancel` when done.
 public final class LocalNetworkWatch: Sendable {
     private struct State {
         var wifi: Bool?
@@ -51,9 +52,19 @@ public final class LocalNetworkWatch: Sendable {
         monitors.forEach { $0.cancel() }
     }
 
-    /// Wi-Fi or wired Ethernet is usable now (also before the first answer).
+    /// Wi-Fi or wired Ethernet is usable now (false before the first answer).
     public var isUp: Bool {
         state.withLock { Self.isUp($0) }
+    }
+
+    /// Waits, at most `limit`, until the monitors have said whether the local network is up, so
+    /// that the first attempt neither dials before it is known nor shows "Waiting for Wi-Fi…" for
+    /// a moment.
+    public func firstAnswer(within limit: Duration = .seconds(1)) async {
+        let deadline = ContinuousClock.now + limit
+        while !state.withLock({ Self.isKnown($0) }), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
     }
 
     /// Down now, or back for less than `window`.
@@ -70,18 +81,23 @@ public final class LocalNetworkWatch: Sendable {
     /// One monitor's answer. Internal, so that tests can drive it.
     func record(_ kind: Kind, satisfied: Bool, at now: ContinuousClock.Instant = .now) {
         state.withLock { s in
-            let wasUp = Self.isUp(s)
+            // Back only after being known down: the first answer is not a return.
+            let wasDown = Self.isKnown(s) && !Self.isUp(s)
             switch kind {
             case .wifi: s.wifi = satisfied
             case .wired: s.wired = satisfied
             }
-            if !wasUp, Self.isUp(s) { s.cameBackAt = now }
+            if wasDown, Self.isUp(s) { s.cameBackAt = now }
         }
     }
 
     private static func isUp(_ s: State) -> Bool {
-        // Unknown counts as up: nothing has said otherwise yet.
-        if s.wifi == nil && s.wired == nil { return true }
-        return s.wifi == true || s.wired == true
+        // Unknown counts as down: with Wi-Fi off, nothing is dialled over cellular or a VPN.
+        s.wifi == true || s.wired == true
+    }
+
+    /// Up, or both monitors have answered.
+    private static func isKnown(_ s: State) -> Bool {
+        isUp(s) || (s.wifi != nil && s.wired != nil)
     }
 }
