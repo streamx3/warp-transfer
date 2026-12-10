@@ -140,6 +140,11 @@ targets:
         NSLocalNetworkUsageDescription: "Warp Transfer uses the local network to find nearby computers and exchange files with them."
         NSBonjourServices:
           - _warpinator._tcp
+        # "Send from Warp Transfer" in the share sheet opens the app with warptransfer://share?job=<id>.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.streamx3.warpcore.ios
+            CFBundleURLSchemes:
+              - warptransfer
     # Only the App Group. Never add keychain-access-groups here: it would change the app's default
     # keychain access group (today its application identifier), and the stored group code would
     # no longer be found.

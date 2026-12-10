@@ -32,6 +32,27 @@ import Testing
         #expect(ShareRouting.route(textOnly: true, text: link, peer: nil, identity: identity) == .queue(.noDevice))
     }
 
+    /// Owner's rule (2026-12-10): a device with no route is looked for from the sheet, a text that
+    /// goes as a file is sent from the sheet as one; only what the sheet cannot handle goes to the
+    /// app.
+    @Test func sheetKeepsWhatItCanSend() {
+        #expect(ShareRouting.sheetAction(for: .noRoute, chosen: true, appPhase: nil) == .lookForDevice)
+        #expect(ShareRouting.sheetAction(for: .asFile, chosen: true, appPhase: nil) == .sendAsFile)
+        #expect(ShareRouting.sheetAction(for: .busy, chosen: true, appPhase: nil) == .waitForApp)
+        #expect(ShareRouting.sheetAction(for: .appReachable, chosen: true, appPhase: .grace) == .waitForApp)
+    }
+
+    @Test func sheetHandsTheAppOnlyWhatItCannotSend() {
+        #expect(ShareRouting.sheetAction(for: .appReachable, chosen: true, appPhase: .foreground) == .toApp)
+        for reason: QueueReason in [.files, .noDevice, .noIdentity, .localNetwork, .noPorts] {
+            #expect(ShareRouting.sheetAction(for: reason, chosen: true, appPhase: nil) == .toApp)
+        }
+        // "Choose in Warp Transfer": a long text then routes as asFile, and still goes to the app.
+        for reason: QueueReason in [.asFile, .noRoute, .noDevice] {
+            #expect(ShareRouting.sheetAction(for: reason, chosen: false, appPhase: nil) == .toApp)
+        }
+    }
+
     @Test func deviceWithoutARoute() {
         var old = peer
         old.port = nil

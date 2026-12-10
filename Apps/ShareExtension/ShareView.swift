@@ -12,6 +12,7 @@ struct ShareView: View {
     var body: some View {
         NavigationStack {
             content
+                .safeAreaInset(edge: .bottom) { appButton }
                 .navigationTitle(ShareModel.appName)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { toolbar }
@@ -62,7 +63,7 @@ struct ShareView: View {
                 Text(message)
                     .font(.headline)
                     .multilineTextAlignment(.center)
-                Button("Try Again") { model.tryAgain() }
+                Button(model.isTextShare ? "Send Again" : "Try Again") { model.tryAgain() }
                     .buttonStyle(.borderedProminent)
             }
             .padding(24)
@@ -122,6 +123,16 @@ struct ShareView: View {
             }
         case .failed(let message):
             EndScreen(symbol: "exclamationmark.triangle.fill", tint: .orange, message: message)
+        }
+    }
+
+    /// "Send from Warp Transfer": only offered (`ShareModel.offersApp`), never automatic.
+    @ViewBuilder
+    private var appButton: some View {
+        if model.offersApp {
+            Button("Send from \(ShareModel.appName)") { model.sendFromApp() }
+                .buttonStyle(.bordered)
+                .padding(.bottom, 12)
         }
     }
 

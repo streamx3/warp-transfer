@@ -16,6 +16,17 @@
 	<string>Warp Transfer</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.streamx3.warpcore.ios</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>warptransfer</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>

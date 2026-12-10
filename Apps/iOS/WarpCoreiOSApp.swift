@@ -19,6 +19,8 @@ struct WarpCoreiOSApp: App {
             RootView()
                 .environment(delegate.model)
                 .task { delegate.model.start() }
+                // "Send from Warp Transfer" in the share sheet: warptransfer://share?job=<id>.
+                .onOpenURL { url in delegate.model.outbox?.openFromSheet(url) }
         }
         .onChange(of: scenePhase) { _, phase in
             let model = delegate.model

@@ -82,6 +82,24 @@ public enum ShareRouting {
         return .directFiles(route)
     }
 
+    /// What the sheet does, while it is on screen, with a share that `route` or `routeFiles` did not
+    /// send at once (owner's rule, 2026-12-10: a share goes from the sheet; the app only for what
+    /// the sheet cannot handle). Pure.
+    ///
+    /// - Parameters:
+    ///   - chosen: a device is chosen (not "Choose in Warp Transfer").
+    ///   - appPhase: presence.json's phase when the app is reachable, else nil.
+    public static func sheetAction(for reason: QueueReason, chosen: Bool, appPhase: Presence.Phase?) -> SheetAction {
+        guard chosen else { return .toApp }
+        switch reason {
+        case .asFile: return .sendAsFile
+        case .noRoute: return .lookForDevice
+        case .busy: return .waitForApp
+        case .appReachable: return appPhase == .grace ? .waitForApp : .toApp
+        case .files, .noDevice, .noIdentity, .localNetwork, .noPorts: return .toApp
+        }
+    }
+
     /// Whether the sheet asks the app to leave the network (`OutboxSignal.sheetWantsNetwork`), then
     /// decides again: the app, in its grace period, is all that keeps the share from going from
     /// the sheet. Never an app in front (an iPad in Split View): it is not pushed off the network.
@@ -117,6 +135,19 @@ public enum ShareRouting {
         case .grace: busy.map { .stay($0) } ?? .leave
         }
     }
+}
+
+/// What the sheet does with a share it did not send at once (`ShareRouting.sheetAction`).
+public enum SheetAction: Sendable, Equatable {
+    /// To the app: "Choose in Warp Transfer", the first-run cases, the app in front.
+    case toApp
+    /// Tried again from the sheet: "Looking for <device>…", peers.json read again on each pass.
+    case lookForDevice
+    /// "Waiting for Warp Transfer to finish…": another sheet holds the ports, or the app in its
+    /// grace period stays on the network.
+    case waitForApp
+    /// A text sent from the sheet as the file "Shared text.txt", with the rules for files.
+    case sendAsFile
 }
 
 /// The app's answer to a sheet that asks it to leave the network (`ShareRouting.appAnswer`).

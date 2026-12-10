@@ -29,6 +29,10 @@ final class ShareViewController: UIViewController {
         model.onBusy = { [weak self] busy in
             self?.isModalInPresentation = busy
         }
+        model.openApp = { [weak self] url, completion in
+            guard let self else { return completion(false) }
+            self.openThroughHost(url, completion: completion)
+        }
 
         let host = UIHostingController(rootView: ShareView(model: model))
         addChild(host)
@@ -50,6 +54,7 @@ final class ShareViewController: UIViewController {
         started = true
         Diagnostics.log.notice("first frame \(Diagnostics.sinceLaunch(), privacy: .public) after launch")
         metrics.start()
+        model.canOpenApp = hostApplication() != nil
         let items = extensionContext?.inputItems.compactMap { $0 as? NSExtensionItem } ?? []
         model.start(with: items)
     }
@@ -66,6 +71,34 @@ final class ShareViewController: UIViewController {
         // the share off if the host leaves meanwhile: the host's events go only once the model has
         // closed (`onComplete`, `onCancel`).
         if model.isClosed { removeHostObservers() }
+    }
+
+    /// The host's UIApplication, found up the responder chain: `NSExtensionContext.open` fails for
+    /// share extensions, and `UIApplication.shared` is unavailable in extensions.
+    private func hostApplication() -> UIApplication? {
+        var responder: UIResponder? = self
+        while let current = responder {
+            if let application = current as? UIApplication { return application }
+            responder = current.next
+        }
+        return nil
+    }
+
+    /// Opens `url` with the host's -openURL:options:completionHandler:, called through the runtime
+    /// (the Swift method is unavailable in extensions). Spike, iOS 27.2 Simulator: the app opens in
+    /// about 60 ms warm, 2.8 s cold, and the completion says true.
+    private func openThroughHost(_ url: URL, completion: @escaping @Sendable (Bool) -> Void) {
+        let selector = NSSelectorFromString("openURL:options:completionHandler:")
+        guard let application = hostApplication(), application.responds(to: selector),
+              let imp = application.method(for: selector) else {
+            Diagnostics.log.error("open app: no UIApplication that opens URLs")
+            return completion(false)
+        }
+        typealias OpenURL = @convention(c) (AnyObject, Selector, NSURL, NSDictionary,
+                                            (@convention(block) (Bool) -> Void)?) -> Void
+        let open = unsafeBitCast(imp, to: OpenURL.self)
+        let block: @convention(block) (Bool) -> Void = { success in completion(success) }
+        open(application, selector, url as NSURL, NSDictionary(), block)
     }
 
     private func removeHostObservers() {

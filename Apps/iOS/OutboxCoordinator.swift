@@ -63,6 +63,9 @@ final class OutboxCoordinator {
     /// Jobs whose "Ready to send" notification was tapped. That tap is the user's: the job goes
     /// out as a tap, past the 24 h and attempt limits, once its device is online.
     private var tapped: Set<UUID> = []
+    /// "Send from Warp Transfer" opened the app for this job before the sheet committed it:
+    /// opened once it arrives (`signalled`).
+    private var openOnArrival: UUID?
     /// The gate of each job's latest offer: its `mayStart`, which `networkSuspended` shuts. None
     /// opens from then until the suspend has run (`networkLeft`).
     @ObservationIgnored private var gates = OfferGates()
@@ -193,7 +196,36 @@ final class OutboxCoordinator {
             writePresence(.foreground())
             listNow()
         }
+        if let id = openOnArrival {
+            reload()
+            if entries.contains(where: { $0.id == id }) {
+                openOnArrival = nil
+                return open(id)   // drains
+            }
+        }
         drain()
+    }
+
+    /// The share sheet's "Send from Warp Transfer": warptransfer://share?job=<id>. The job is
+    /// sent as a tap and shown, as for its notification (`open`); the sheet commits it a moment
+    /// after opening the app, so one not yet listed is opened when it arrives. Other URLs are
+    /// ignored.
+    func openFromSheet(_ url: URL) {
+        guard url.scheme == "warptransfer", url.host() == "share",
+              let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                  .queryItems?.first(where: { $0.name == "job" })?.value,
+              let id = UUID(uuidString: value) else {
+            Self.log.notice("open URL ignored: \(url.absoluteString, privacy: .public)")
+            return
+        }
+        reload()
+        if entries.contains(where: { $0.id == id }) {
+            openOnArrival = nil
+            open(id)
+        } else {
+            openOnArrival = id
+            drain()
+        }
     }
 
     /// Lists the jobs now, not when the drain gets to them: a drain may wait up to 15 s on each

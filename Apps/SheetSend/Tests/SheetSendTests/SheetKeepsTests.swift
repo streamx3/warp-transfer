@@ -136,6 +136,56 @@ extension SheetSendSuites.FileSendTests {
         }
     }
 
+    /// "Send from Warp Transfer" while the device asks: the app has opened, so the sheet's keep rule
+    /// says no (`ShareModel`'s `appChosen`), and the hand-off commits the share for the app once
+    /// and withdraws the offer. net.wanted as the app comes up afterwards changes nothing.
+    @Test func sendFromTheAppWhileWaitingHandsTheShareOverOnce() async throws {
+        try await withFixture(autoAccept: false) { f in
+            let job = try f.stage()
+            let updates = Updates()
+            let chosen = ChosenFlag()
+            let send = try f.makeSend(job, keeping: { _ in !chosen.isSet })
+            let running = Task { await send.run { updates.add($0) } }
+            try await until("waiting for Accept") { updates.sawWaiting }
+            let row = try #require(await f.waitingRows().first)
+            chosen.set()
+            send.handOff(.continueInApp)
+            send.handOff(.networkWanted)
+            let result = await running.value
+            #expect(result.outcome == .new)
+            #expect(result.isForTheApp)
+            #expect(FileSendEnding.next(for: result, left: false) == .ended)
+            #expect(f.outbox.place(of: job.id) == .ready)
+            #expect(f.outbox.jobs(in: .ready).jobs.count == 1)
+            #expect(!FileManager.default.fileExists(atPath: f.outbox.jobURL(job.id, in: .staging).path))
+            send.handOff(.continueInApp)
+            #expect(f.outbox.jobs(in: .ready).jobs.count == 1)
+            expectLetGo(f)
+            try await until("the row withdrawn") { await f.incoming().first { $0.id == row.id }?.state == .cancelledBySender }
+            #expect(f.received().isEmpty)
+        }
+    }
+
+    /// The app comes up and asks for its ports (net.wanted) before the button's hand-off: the share
+    /// is kept for the sheet (`next` is `.toApp`, which the sheet commits once); a late
+    /// "Send from Warp Transfer" hand-off on the settled send changes nothing.
+    @Test func netWantedBeforeTheButtonLeavesOneHandOff() async throws {
+        try await withFixture(autoAccept: false) { f in
+            let job = try f.stage()
+            let updates = Updates()
+            let send = try f.makeSend(job, keeping: Self.keeps(settingOn: false))
+            let running = Task { await send.run { updates.add($0) } }
+            try await until("waiting for Accept") { updates.sawWaiting }
+            send.handOff(.networkWanted)
+            let result = await running.value
+            #expect(result.placement == .restaged)
+            #expect(FileSendEnding.next(for: result, left: false) == .toApp)
+            send.handOff(.continueInApp)
+            expectKeptForTheSheet(f, job)
+            expectLetGo(f)
+        }
+    }
+
     /// Leaving with "Finish in Warp Transfer" off: the offer is withdrawn and the share kept for the
     /// sheet, which drops it; nothing is left in the outbox for the app (its sweep finds nothing).
     @Test(arguments: [FileSend.HandOff.hostLeft, .resignedActive])
@@ -223,4 +273,11 @@ extension SheetSendSuites.FileSendTests {
         #expect(keepOff(.handOff(.hostLeft)))
         #expect(keepOff(.expired))
     }
+}
+
+/// "Send from Warp Transfer" has opened the app (`ShareModel`'s `appChosen`).
+private final class ChosenFlag: Sendable {
+    private let flag = Atomic<Bool>(false)
+    var isSet: Bool { flag.load(ordering: .relaxed) }
+    func set() { flag.store(true, ordering: .relaxed) }
 }
