@@ -26,7 +26,7 @@ enum ShareNotice {
     /// thinkbook. Tap to send again." A tap opens the job in the app, as the "Ready to send" one.
     /// Returns whether it was posted.
     @discardableResult
-    static func post(job: UUID, title: String, body: String) async -> Bool {
+    static func post(job: UUID, title: String, body: String, actionable: Bool = true) async -> Bool {
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
         guard allows(settings.authorizationStatus) else {
@@ -34,7 +34,7 @@ enum ShareNotice {
             return false
         }
         do {
-            try await center.add(request(job: job, title: title, body: body))
+            try await center.add(request(job: job, title: title, body: body, actionable: actionable))
             Diagnostics.log.notice("notice posted")
             return true
         } catch {
@@ -46,7 +46,7 @@ enum ShareNotice {
     /// `post`, synchronously: for an expiry handler, or a hand-off after which the extension may
     /// be suspended at once, so that the notification is with the system before that. Waits at
     /// most `limit` for it to be taken. Returns whether it was posted in time.
-    static func postNow(job: UUID, title: String, body: String,
+    static func postNow(job: UUID, title: String, body: String, actionable: Bool = true,
                         limit: DispatchTimeInterval = .seconds(1)) -> Bool {
         let posted = OSAllocatedUnfairLock(initialState: false)
         let done = DispatchSemaphore(value: 0)
@@ -57,7 +57,8 @@ enum ShareNotice {
                 done.signal()
                 return
             }
-            UNUserNotificationCenter.current().add(request(job: job, title: title, body: body)) { error in
+            UNUserNotificationCenter.current().add(request(job: job, title: title, body: body,
+                                                           actionable: actionable)) { error in
                 if let error {
                     Diagnostics.log.error("notice failed: \(error, privacy: .public)")
                 } else {
@@ -90,12 +91,17 @@ enum ShareNotice {
         }
     }
 
-    private static func request(job: UUID, title: String, body: String) -> UNNotificationRequest {
+    /// `actionable` false: for information only ("Not sent to thinkbook"), with no category and
+    /// no job, so nothing on it sends anything.
+    private static func request(job: UUID, title: String, body: String,
+                                actionable: Bool = true) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.categoryIdentifier = NoticeKeys.category
-        content.userInfo = [NoticeKeys.jobKey: job.uuidString]
+        if actionable {
+            content.categoryIdentifier = NoticeKeys.category
+            content.userInfo = [NoticeKeys.jobKey: job.uuidString]
+        }
         return UNNotificationRequest(identifier: NoticeKeys.requestID(for: job), content: content, trigger: nil)
     }
 }

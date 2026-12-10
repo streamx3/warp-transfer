@@ -31,6 +31,23 @@ import Testing
         #expect(throws: OutboxError.notFound(job.id)) { try outbox.hold(job.id) }
     }
 
+    /// The sheet keeps a share it could not send (2026-12-10): back to staging/, never to ready/,
+    /// and held again for the next attempt. Gone (taken over) says false.
+    @Test func unholdPutsTheJobBackInStaging() throws {
+        let temp = try TempDir()
+        let outbox = try Outbox(root: temp.url)
+        let job = try stageComplete(outbox)
+        try outbox.hold(job.id)
+        #expect(try outbox.unhold(job.id))
+        #expect(entries(outbox.url(of: .sheet)).isEmpty)
+        #expect(outbox.jobs(in: .ready).jobs.isEmpty)
+        #expect(try outbox.readJob(job.id, in: .staging) == job)
+        try outbox.hold(job.id)
+        #expect(outbox.jobs(in: .sheet).jobs == [job])
+        try outbox.handOff(job.id)
+        #expect(try outbox.unhold(job.id) == false)
+    }
+
     @Test func holdOfAnInterruptedJobSaysSo() throws {
         let temp = try TempDir()
         let outbox = try Outbox(root: temp.url)

@@ -49,7 +49,7 @@ public enum FileSendEnding {
     public static func notice(for result: FileSend.Result) -> Notice? {
         switch result.placement {
         case .handedOff, .committed: break
-        case .removed, .takenOver, .leftForTakeover, .interrupted, .failed, .abandoned: return nil
+        case .removed, .restaged, .takenOver, .leftForTakeover, .interrupted, .failed, .abandoned: return nil
         }
         switch result.outcome {
         case .sent, .declined, .discarded:
@@ -70,7 +70,7 @@ public enum FileSendEnding {
         switch result.placement {
         case .interrupted, .abandoned: return .interrupted
         case .failed: return .failed
-        case .removed, .handedOff, .committed, .takenOver, .leftForTakeover: break
+        case .removed, .restaged, .handedOff, .committed, .takenOver, .leftForTakeover: break
         }
         switch result.outcome {
         case .sent:
@@ -96,6 +96,77 @@ public enum FileSendEnding {
             if stopped { return .stopped }
             return allWritten ? .unconfirmed : .notCompleted
         }
+    }
+
+    /// What the sheet does next with a send's result, under the owner's rule (2026-12-10): while
+    /// the sheet is on screen a share goes from the sheet, never to the app.
+    public enum Next: Sendable, Equatable {
+        /// Settled as before: sent, declined, dropped, or the app's (`screen(for:notified:)`).
+        case ended
+        /// Kept, and the user left the sheet (`isLeave`): dropped, or saved for the app if
+        /// "Finish in Warp Transfer" is on.
+        case left
+        /// Never pulled, and the old offer is withdrawn or dead: offered again from the sheet by
+        /// itself, after `DirectFileLimits.retryEvery` (`.device`) or `waitForAppEvery` (`.app`).
+        case retry(Wait)
+        /// The pull reached the receiver (or the reason is not one to retry by itself): offered
+        /// again only on the user's Try Again.
+        case tryAgain
+        /// Kept, but the sheet cannot send it at all (no group code, no ports), or the app asked
+        /// for its ports while the sheet is still on screen (an iPad with the app in front): to the
+        /// app, as before.
+        case toApp
+    }
+
+    public enum Wait: Sendable, Equatable {
+        /// "Looking for <device>…"
+        case device
+        /// Another sheet holds the ports: "Waiting for Warp Transfer to finish…"
+        case app
+    }
+
+    /// `Next` for `result`. `left`: the sheet saw its host leave since the send began. Pure.
+    public static func next(for result: FileSend.Result, left: Bool) -> Next {
+        guard result.placement == .restaged else { return .ended }
+        if left || isLeave(result.reason) { return .left }
+        switch result.outcome {
+        case .sent, .declined, .discarded:
+            return .ended
+        case .reached:
+            return .tryAgain
+        case .new:
+            switch result.reason {
+            case .unreachable, .notOnline, .offerFailed, .bindFailed, .handOff(.addressChanged),
+                 .leaseFailed, .holdFailed:
+                return .retry(.device)
+            case .busy:
+                return .retry(.app)
+            case .noGroupCode, .noPorts, .handOff(.networkWanted):
+                return .toApp
+            default:
+                return .tryAgain
+            }
+        }
+    }
+
+    /// The reason says the sheet left the screen: Home, the lock, an app switch, a swipe-down, or
+    /// the sheet's time ran out. Not net.wanted: on an iPad the app can come to the front beside a
+    /// sheet still on screen; it counts as leaving only with the host's own event (`left`).
+    public static func isLeave(_ reason: FileSend.Reason) -> Bool {
+        switch reason {
+        case .expired, .frozen, .leaseLost: true
+        case .handOff(let why):
+            switch why {
+            case .hostLeft, .resignedActive, .dismissed: true
+            case .continueInApp, .addressChanged, .networkWanted: false
+            }
+        default: false
+        }
+    }
+
+    /// The notification for a share dropped because the sheet closed before it was sent.
+    public static func droppedText(device: String) -> (title: String, body: String) {
+        ("Not sent to \(device)", "The share sheet closed before it finished. Keep it open until it's sent.")
     }
 
     /// The offer was out and nothing was pulled when the sheet gave the share to the app: the

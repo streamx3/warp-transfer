@@ -2,6 +2,9 @@
 
 import SwiftUI
 import WarpCore
+#if os(iOS)
+import OutboxKit
+#endif
 #if os(macOS)
 import AppKit
 #else
@@ -62,6 +65,9 @@ struct SettingsForm: View {
             receivingSection
             deviceListSection
             networkSection
+            #if os(iOS)
+            shareSheetSection
+            #endif
             if hasChanges {
                 Section {
                     HStack {
@@ -210,6 +216,21 @@ struct SettingsForm: View {
             Text("When this is off, devices that left the network are hidden unless there is something new on their page.")
         }
     }
+
+    #if os(iOS)
+    /// Read by the share sheet when the user leaves it before a share is sent; off by default.
+    @AppStorage(SheetSettings.finishInAppKey, store: SheetSettings.defaults) private var finishInApp = false
+
+    private var shareSheetSection: some View {
+        Section {
+            Toggle("Finish in Warp Transfer", isOn: $finishInApp)
+        } header: {
+            Text("Share Sheet")
+        } footer: {
+            Text("If you leave the share sheet before a share is sent, Warp Transfer sends it the next time you open it.")
+        }
+    }
+    #endif
 
     private var networkSection: some View {
         Section {

@@ -30,8 +30,6 @@ public enum QueueReason: String, Sendable, Equatable {
     case noIdentity
     /// The app has not seen the Local Network permission granted.
     case localNetwork
-    /// The receiver would take longer than `DirectFileLimits.maxEstimate` to pull it.
-    case tooLarge
     /// The app is in front or in its grace period: it sends the share, and the sheet never binds.
     /// One in its grace period is asked to leave first (`asksAppToLeave`).
     case appReachable
@@ -61,14 +59,13 @@ public enum ShareRouting {
     ///
     /// From the sheet only if a device is chosen and has a `fileRoute`, the app has published its
     /// identity with Local Network seen allowed and its session's ports, the app is not
-    /// reachable, no other sheet holds a live lease, and the estimate fits. Checked in that order,
-    /// and the first failure is the reason.
+    /// reachable, and no other sheet holds a live lease. Checked in that order, and the first
+    /// failure is the reason. There is no size limit (owner, 2026-12-10): a large share goes from
+    /// the sheet too, which asks the user to keep it open.
     ///
     /// - Parameters:
-    ///   - files: the items staged so far.
-    ///   - totalBytes: the share's size, or nil while staging still runs. Then the items staged
-    ///     so far are checked, and the caller checks the total with `DirectFileLimits.fits` once
-    ///     staging ends, before anything is offered.
+    ///   - files: the items staged so far. Not used for the route since there is no size limit.
+    ///   - totalBytes: the share's size, or nil while staging still runs. Not used either.
     ///   - presence: presence.json; nil (missing, corrupt) means not reachable.
     ///   - lease: sheet-session.json; nil (missing, corrupt) means free.
     ///   - currentBoot: `currentBootID()`, for the lease.
@@ -82,11 +79,6 @@ public enum ShareRouting {
         guard identity.ports != nil else { return .queue(.noPorts) }
         if presence?.isReachable(now: now) == true { return .queue(.appReachable) }
         if lease?.isLive(now: now, boot: currentBoot) == true { return .queue(.busy) }
-        let bytes = totalBytes ?? files.reduce(UInt64(0)) { total, file in
-            let (sum, overflow) = total.addingReportingOverflow(file.bytes)
-            return overflow ? .max : sum
-        }
-        guard DirectFileLimits.fits(bytes: bytes) else { return .queue(.tooLarge) }
         return .directFiles(route)
     }
 
@@ -99,8 +91,8 @@ public enum ShareRouting {
     ///   - route: `routeFiles` with presence.json as read.
     ///   - presence: presence.json as read.
     ///   - routeWithoutApp: `routeFiles` with the same inputs but no presence, as once the app has
-    ///     left. Nothing is asked if the share would not go from the sheet then either (too large,
-    ///     another sheet's lease).
+    ///     left. Nothing is asked if the share would not go from the sheet then either (another
+    ///     sheet's lease).
     ///   - hostActive: the share sheet's host is active (`HostWatch.mayStartFileSend`). Nothing is
     ///     asked otherwise: a share of files then goes to the outbox anyway, and the app would leave
     ///     for nothing.

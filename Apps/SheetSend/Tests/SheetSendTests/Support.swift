@@ -248,6 +248,13 @@ final class Fixture: Sendable {
 
     func makeSend(_ job: OutboxJob, groupCode: String? = "SheetGroup", route: FileRoute? = nil,
                   _ adjust: (inout FileSend.Options) -> Void = { _ in }) throws -> FileSend {
+        try makeSend(job, groupCode: groupCode, route: route, keeping: { _ in false }, adjust)
+    }
+
+    /// `makeSend` with the sheet's keep rule (`FileSend.Request.keepsShare`).
+    func makeSend(_ job: OutboxJob, groupCode: String? = "SheetGroup", route: FileRoute? = nil,
+                  keeping keepsShare: @escaping @Sendable (FileSend.Reason) -> Bool,
+                  _ adjust: (inout FileSend.Options) -> Void = { _ in }) throws -> FileSend {
         var options = FileSend.Options()
         options.networkWanted = names.wanted
         options.networkReleased = names.released
@@ -255,7 +262,7 @@ final class Fixture: Sendable {
         options.addressOverride = [IPAddress("127.0.0.1")!]
         adjust(&options)
         let request = FileSend.Request(root: root, job: job, identity: identity, route: route ?? self.route,
-                                       groupCode: { groupCode })
+                                       groupCode: { groupCode }, keepsShare: keepsShare)
         let send = try FileSend(request: request, options: options)
         sends.withLock { $0.append(send) }
         return send

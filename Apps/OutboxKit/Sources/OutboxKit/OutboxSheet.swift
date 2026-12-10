@@ -74,6 +74,14 @@ extension Outbox {
         try move(jobURL(id, in: .sheet), to: jobURL(id, in: .ready))
     }
 
+    /// Sheet only: `sheet/<id>` back to `staging/<id>`, for a share the sheet keeps while it is on
+    /// screen (it tries again, or drops it) instead of handing it to the app. False if the folder
+    /// has gone: the app took the job over first, and its takeover settles it.
+    @discardableResult
+    public func unhold(_ id: UUID) throws -> Bool {
+        try move(jobURL(id, in: .sheet), to: jobURL(id, in: .staging))
+    }
+
     /// Sheet only: settles the held job as `SheetPolicy.settlement` says, in the one safe order,
     /// and never throws. Every failure ends in a state the app's takeover handles, and a declined
     /// or cancelled job is never sent by it:

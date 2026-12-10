@@ -55,6 +55,13 @@ public enum DirectFileLimits {
     public static let recentLease: Duration = .seconds(120)
     /// How often the app sweeps sheet/ while a job is there or a takeover was cut short.
     public static let sheetSweep: Duration = .seconds(10)
+    /// While the sheet is on screen, how often it tries again a device that did not answer, did not
+    /// come online, or refused the offer call (owner's rule, 2026-12-10: the share goes from the
+    /// sheet, never "tap the notification").
+    public static let retryEvery: Duration = .seconds(3)
+    /// While the sheet is on screen, how often it looks again at another sheet's lease or an app
+    /// that stays on the network.
+    public static let waitForAppEvery: Duration = .seconds(1)
     /// How long the sheet waits for the app, asked to leave the network, to say it has
     /// (`OutboxSignal.appLeftNetwork`) before it decides the route again.
     public static let appLeave: Duration = .milliseconds(2500)

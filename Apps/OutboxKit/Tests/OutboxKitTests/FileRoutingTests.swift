@@ -93,14 +93,20 @@ import Testing
         #expect(routeFiles(lease: otherBoot) == .directFiles(route))
     }
 
-    @Test func tooLarge() {
-        #expect(routeFiles(totalBytes: 2_000_000_000) == .queue(.tooLarge))
+    /// No size limit since 2026-12-10 (owner): a large share goes from the sheet too. Was
+    /// `tooLarge`, which expected `.queue(.tooLarge)` for 2 GB.
+    @Test func largeSharesGoFromTheSheet() {
+        #expect(routeFiles(totalBytes: 2_000_000_000) == .directFiles(route))
+        #expect(routeFiles(totalBytes: .max) == .directFiles(route))
     }
 
+    /// The estimate still drives the "Keep this open" line; it no longer routes. 200,000,001 bytes
+    /// was `.queue(.tooLarge)` before 2026-12-10.
     @Test func theEstimateEdges() {
         #expect(DirectFileLimits.maxBytes == 200_000_000)
         #expect(routeFiles(totalBytes: 200_000_000) == .directFiles(route))
-        #expect(routeFiles(totalBytes: 200_000_001) == .queue(.tooLarge))
+        #expect(routeFiles(totalBytes: 200_000_001) == .directFiles(route))
+        #expect(!DirectFileLimits.fits(bytes: 200_000_001))
         #expect(routeFiles(totalBytes: 0) == .directFiles(route))
         #expect(DirectFileLimits.estimate(forBytes: 200_000_000) == .seconds(20))
         #expect(DirectFileLimits.estimate(forBytes: 200_000_001) > .seconds(20))
@@ -109,15 +115,15 @@ import Testing
         #expect(DirectFileLimits.estimate(forBytes: .max) > .seconds(1_000_000_000))
     }
 
-    /// While staging runs the total is unknown: what is staged so far is checked, and the
-    /// caller checks the total once staging ends.
+    /// While staging runs the total is unknown; with no size limit it does not matter. The two
+    /// large cases expected `.queue(.tooLarge)` before 2026-12-10.
     @Test func whileStagingRuns() {
         let half = [OutboxJob.File(name: "a.mov", bytes: 150_000_000)]
         #expect(routeFiles(files: half, totalBytes: nil) == .directFiles(route))
         let over = half + [.init(name: "b.mov", bytes: 60_000_000)]
-        #expect(routeFiles(files: over, totalBytes: nil) == .queue(.tooLarge))
+        #expect(routeFiles(files: over, totalBytes: nil) == .directFiles(route))
         #expect(routeFiles(files: [.init(name: "a", bytes: .max), .init(name: "b", bytes: 1)], totalBytes: nil)
-            == .queue(.tooLarge))
+            == .directFiles(route))
         #expect(routeFiles(files: [], totalBytes: nil) == .directFiles(route))
     }
 

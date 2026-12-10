@@ -58,9 +58,10 @@ import Testing
         }
     }
 
-    /// The app would leave for nothing: the share still goes to the outbox once it has.
+    /// The app would leave for nothing: the share still would not go from the sheet once it has.
+    /// (`.tooLarge` was the other reason here until 2026-12-10; there is no size limit now.)
     @Test func sheetDoesNotAskWhenTheShareWouldStillQueue() {
-        for reason in [QueueReason.tooLarge, .busy] {
+        for reason in [QueueReason.busy, .noRoute] {
             #expect(!ShareRouting.asksAppToLeave(route: .queue(.appReachable), presence: grace,
                                                  routeWithoutApp: .queue(reason), hostActive: true))
         }
@@ -73,8 +74,8 @@ import Testing
                                              routeWithoutApp: .directFiles(route), hostActive: false))
     }
 
-    /// With the real router: an app in its grace period holding back a small share is asked; one
-    /// holding back a share too large for the sheet is not.
+    /// With the real router: an app in its grace period holding back a share is asked, whatever its
+    /// size (a 2 GB share was not asked before 2026-12-10: it went to the app).
     @Test func withTheRouter() {
         let peer = PeerEntry(id: "THINKBOOK-1", title: "Andrii", hostname: "thinkbook", address: "192.168.1.54",
                              acceptsText: true, lastState: .online, lastOnlineAt: t0, port: 42100, authPort: 42101,
@@ -91,7 +92,7 @@ import Testing
                                                routeWithoutApp: routed(nil), hostActive: true)
         }
         #expect(asks(bytes: 3_000_000, presence: grace))
-        #expect(!asks(bytes: 2_000_000_000, presence: grace))
+        #expect(asks(bytes: 2_000_000_000, presence: grace))
         #expect(!asks(bytes: 3_000_000, presence: .foreground(now: t0, pid: 1)))
         #expect(!asks(bytes: 3_000_000, presence: .suspended(now: t0, pid: 1)))
         // A grace that ran out: not reachable, so the share goes from the sheet without asking.

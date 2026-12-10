@@ -37,7 +37,36 @@ struct ShareView: View {
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .awaitingAccept(let device, let since):
-            WaitingCard(device: device, since: since) { model.continueInApp() }
+            WaitingCard(device: device, since: since)
+        case .retrying(_, let message):
+            // The sheet tries again by itself; Cancel drops the share.
+            VStack(spacing: 16) {
+                ProgressView()
+                    .controlSize(.large)
+                Text(message)
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                Text("Keep this open until it's sent.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .notSent(_, let message):
+            VStack(spacing: 16) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 44))
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text(message)
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                Button("Try Again") { model.tryAgain() }
+                    .buttonStyle(.borderedProminent)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .pulling(let device, let bytes, let total, let rate, let finishing):
             PullCard(device: device, bytes: bytes, total: total, bytesPerSecond: rate, finishing: finishing,
                      stopping: model.stoppingFiles)
@@ -87,6 +116,9 @@ struct ShareView: View {
                           message: "Not sent completely to \(device). Saved in \(app).")
             case .stopped:
                 EndScreen(symbol: "stop.circle.fill", tint: .orange, message: "Stopped. Saved in \(app).")
+            case .dropped(let device):
+                EndScreen(symbol: "xmark.circle.fill", tint: .orange,
+                          message: "Not sent to \(device). The share sheet closed before it finished.")
             }
         case .failed(let message):
             EndScreen(symbol: "exclamationmark.triangle.fill", tint: .orange, message: message)
@@ -116,11 +148,11 @@ struct ShareView: View {
             case .preparing, .choosing:
                 Button("Send") { model.send() }
                     .disabled(!model.canSend)
-            case .committing, .sending, .connecting, .settling:
+            case .committing, .sending, .connecting, .settling, .retrying:
                 ProgressView()
             case .awaitingAccept, .pulling:
                 EmptyView()
-            case .handedOff, .failed:
+            case .handedOff, .failed, .notSent:
                 Button("Done") { model.done() }
             }
         }
@@ -128,11 +160,10 @@ struct ShareView: View {
 }
 
 /// Files from the sheet: the device asks. It may take a while, so the time waited shows after
-/// 5 s, and the share can go to the app instead.
+/// 5 s. The sheet keeps the share until it is sent: no hand-off to the app from here.
 private struct WaitingCard: View {
     let device: String
     let since: Date
-    let continueInApp: () -> Void
 
     var body: some View {
         VStack(spacing: 16) {
@@ -156,8 +187,6 @@ private struct WaitingCard: View {
                     // Blank for the first 5 s: not a stop for VoiceOver.
                     .accessibilityHidden(waited < 5)
             }
-            Button("Continue in \(ShareModel.appName)", action: continueInApp)
-                .buttonStyle(.bordered)
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -266,8 +295,7 @@ private struct ChooserForm: View {
     private var footer: some View {
         let lines = [
             model.peers.isEmpty ? "Open \(ShareModel.appName) once so it can find your devices." : nil,
-            model.isOverDirectLimit
-                ? "Large shares are sent from \(ShareModel.appName), which keeps the screen on until it's done." : nil,
+            model.isOverDirectLimit ? "Keep this open until it's sent." : nil,
             model.pendingLine,
         ].compactMap { $0 }
         if !lines.isEmpty {

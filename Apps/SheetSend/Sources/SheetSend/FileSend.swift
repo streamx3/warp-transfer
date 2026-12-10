@@ -46,14 +46,21 @@ public final class FileSend: Sendable {
         /// The group code. It may block (the Keychain), so it is called once, off the main thread.
         /// nil when it cannot be read: nothing is sent, and the share goes to the app.
         public var groupCode: @Sendable () -> String?
+        /// Asked once, at the settlement, with the reason: true keeps a share that would go to the
+        /// app (ready/) for the sheet instead, back in staging/ (`Result.Placement.restaged`), so
+        /// that the sheet tries again, or drops it. The default hands it to the app, as before
+        /// 2026-12-10.
+        public var keepsShare: @Sendable (Reason) -> Bool
 
         public init(root: URL, job: OutboxJob, identity: AppIdentity, route: FileRoute,
-                    groupCode: @escaping @Sendable () -> String?) {
+                    groupCode: @escaping @Sendable () -> String?,
+                    keepsShare: @escaping @Sendable (Reason) -> Bool = { _ in false }) {
             self.root = root
             self.job = job
             self.identity = identity
             self.route = route
             self.groupCode = groupCode
+            self.keepsShare = keepsShare
         }
     }
 
@@ -192,6 +199,9 @@ public final class FileSend: Sendable {
             case handedOff
             /// Never held: committed from staging/ to ready/, today's path.
             case committed
+            /// Kept for the sheet (`Request.keepsShare`): back in staging/, nothing in the outbox.
+            /// The sheet tries again, drops it, or commits it itself.
+            case restaged
             /// The app took it over first; its sweep settles it.
             case takenOver
             /// A write failed: the job stays in sheet/ for the app's takeover.
@@ -216,7 +226,7 @@ public final class FileSend: Sendable {
         public var isForTheApp: Bool {
             switch placement {
             case .handedOff, .committed, .takenOver, .leftForTakeover: true
-            case .removed, .interrupted, .failed, .abandoned: false
+            case .removed, .restaged, .interrupted, .failed, .abandoned: false
             }
         }
     }
@@ -661,7 +671,8 @@ public final class FileSend: Sendable {
             case .frozen: noteReason(.frozen)
             case .leaseLost: noteReason(.leaseLost)
             }
-            let (placement, job) = settleJob(outcome, held: own.held)
+            let reason = finalReason(for: outcome)
+            let (placement, job) = settleJob(outcome, held: own.held, reason: reason)
             // Teardown, in this order: the ports are free before the app can see the lease go.
             own.session?.abortNow()
             if let lease = own.lease {
@@ -675,7 +686,7 @@ public final class FileSend: Sendable {
             own.observer?.cancel()
             own.observer = nil
             let offered = control.withLock { $0.offered }
-            let result = Result(outcome: outcome, placement: placement, reason: finalReason(for: outcome),
+            let result = Result(outcome: outcome, placement: placement, reason: reason,
                                 job: job, offered: offered)
             own.finished = result
             return result
@@ -691,12 +702,18 @@ public final class FileSend: Sendable {
     /// Flow step 9: the job where it is. Never held (still in staging/): committed for the app,
     /// or removed if cancelled. Held: `SheetPolicy`'s settlement through `settleSheetJob`, which
     /// never hands the app a job it might send twice.
-    private func settleJob(_ outcome: FileSendGate.Outcome, held: Bool) -> (Result.Placement, OutboxJob) {
+    private func settleJob(_ outcome: FileSendGate.Outcome, held: Bool,
+                           reason: Reason) -> (Result.Placement, OutboxJob) {
         let id = request.job.id
         guard held else {
             if outcome == .discarded {
                 _ = try? outbox.remove(id, from: .staging)
                 return (.removed, heldJob)
+            }
+            if request.keepsShare(reason) {
+                // Still in staging/: nothing to move. job.json as held, for the sheet's next step.
+                try? outbox.writeJob(heldJob, in: .staging)
+                return (.restaged, heldJob)
             }
             // Only new can come before the hold; anything else is kept the same way, as new.
             do {
@@ -710,6 +727,24 @@ public final class FileSend: Sendable {
             }
         }
         let settlement = SheetPolicy.settlement(of: gate.job ?? heldJob, after: outcome)
+        if case .handOff(let kept) = settlement, request.keepsShare(reason) {
+            // Back to staging/, never to ready/: the sheet tries again or drops it. job.json as
+            // `SheetPolicy` settles it first, so that a job the app takes over meanwhile (the sheet
+            // died here) is in the shape a hand-off would have left: one that may have arrived
+            // is never sent again without a tap.
+            do {
+                try outbox.writeJob(kept, in: .sheet)
+            } catch OutboxError.movedAway {
+                return (.takenOver, kept)
+            } catch {
+                return (.leftForTakeover, kept)
+            }
+            do {
+                return try outbox.unhold(id) ? (.restaged, kept) : (.takenOver, kept)
+            } catch {
+                return (.leftForTakeover, kept)
+            }
+        }
         let job: OutboxJob = switch settlement {
         case .sent(let job), .declined(let job), .discard(let job), .handOff(let job): job
         }

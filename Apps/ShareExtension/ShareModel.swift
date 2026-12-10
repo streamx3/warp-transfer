@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import Foundation
+import os
 import OutboxKit
 import SheetSend
 import SwiftUI
@@ -29,8 +30,14 @@ final class ShareModel {
         /// the share.
         case connecting(device: String)
         /// Files from the sheet: the device asks, and has not accepted within a second. Cancel
-        /// drops the share; "Continue in Warp Transfer" hands it to the app.
+        /// drops the share. Not swiped away: the sheet keeps the share until it is sent.
         case awaitingAccept(device: String, since: Date)
+        /// The sheet keeps the share and tries again by itself: "Looking for thinkbook…",
+        /// "Waiting for Wi-Fi…", "Waiting for Warp Transfer to finish…". Cancel drops the share.
+        case retrying(device: String, message: String)
+        /// Files: the pull reached the device but did not finish. "Try Again" offers it again from
+        /// the sheet; Done drops it.
+        case notSent(device: String, message: String)
         /// Files from the sheet: the device pulls. Stop keeps the share for a tap. `finishing`: every
         /// piece is out, and the device has yet to confirm it has them.
         case pulling(device: String, bytes: UInt64, total: UInt64, bytesPerSecond: Double, finishing: Bool)
@@ -67,6 +74,9 @@ final class ShareModel {
         case notCompleted(device: String)
         /// Files: Stop during the pull. Saved for a tap.
         case stopped(device: String)
+        /// The sheet was left before the share was sent, with "Finish in Warp Transfer" off: the
+        /// share is dropped, and a notification says so.
+        case dropped(device: String)
     }
 
     /// What the host app does, forwarded by the view controller.
@@ -177,6 +187,24 @@ final class ShareModel {
     /// finished before Send, and without time a sheet may be suspended with the share neither
     /// committed nor sent.
     @ObservationIgnored private let askActivity = StagingActivity()
+    /// Files: the share the sheet keeps between attempts, and who settles it (`FileAttempts`).
+    @ObservationIgnored private let attempts = FileAttempts()
+    /// The host went to the background (or the sheet's time ran out) since the send began.
+    @ObservationIgnored private let leaving = LeaveFlag()
+    /// The sheet settles the staged share from now on (`beginKeeping`).
+    @ObservationIgnored private var keeping = false
+    /// Cancel was tapped while the sheet waited to try again.
+    @ObservationIgnored private var retryCancelled = false
+    /// "Try Again" was tapped.
+    @ObservationIgnored private var tryAgainTapped = false
+    /// A pull reached the device in an earlier attempt: the job as `SheetPolicy` left it, which the
+    /// app sends again only on a tap if the share is saved for it.
+    private var reachedJob: OutboxJob? {
+        get { reached.withLock { $0 } }
+        set { reached.withLock { $0 = newValue } }
+    }
+    /// `reachedJob`, also for the expiry handler.
+    @ObservationIgnored private let reached = OSAllocatedUnfairLock<OutboxJob?>(initialState: nil)
 
     private static let relativeDates: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
@@ -422,35 +450,7 @@ final class ShareModel {
     private func deliver() async {
         guard let root, !committed, !closed, phase == .committing else { return }
         let identity = IdentityFile(root: root).read()
-        if !files.isEmpty {
-            // Read fresh at Send: the app may have come or gone, and another sheet may be sending.
-            var identity = identity
-            var presence = PresenceFile(root: root).read()
-            var route = fileRoute(root: root, identity: identity, presence: presence)
-            if ShareRouting.asksAppToLeave(route: route, presence: presence,
-                                           routeWithoutApp: fileRoute(root: root, identity: identity, presence: nil),
-                                           hostActive: host.mayStartFileSend),
-               let peer = chosenPeer {
-                let target = OutboxJob.Target(peer: peer.id, title: peer.title, address: peer.address)
-                guard await askAppToLeave(device: deviceName(target) ?? peer.title) else { return }
-                // Swiped away meanwhile: to the app, as a swipe while connecting does. The host
-                // resigned active or left: to the app, as `sendFiles` would.
-                if dismissedWhileSending || !host.mayStartFileSend { return await commit() }
-                identity = IdentityFile(root: root).read()
-                presence = PresenceFile(root: root).read()
-                route = fileRoute(root: root, identity: identity, presence: presence)
-            }
-            switch route {
-            case .queue(let reason):
-                Diagnostics.log.notice("route files: outbox (\(reason.rawValue, privacy: .public))")
-                await commit()
-            case .directFiles(let fileRoute):
-                guard let identity, let peer = chosenPeer else { return await commit() }
-                // Only while the host is active: `sendFiles` checks.
-                await sendFiles(fileRoute, as: identity, to: peer)
-            }
-            return
-        }
+        if !files.isEmpty { return await deliverFiles(root: root) }
         switch ShareRouting.route(textOnly: files.isEmpty, text: text, peer: chosenPeer, identity: identity) {
         case .queue(let reason):
             Diagnostics.log.notice("route: outbox (\(reason.rawValue, privacy: .public))")
@@ -459,6 +459,226 @@ final class ShareModel {
             guard let identity, let peer = chosenPeer else { return await commit() }
             await sendDirect(route, as: identity, to: peer)
         }
+    }
+
+    /// Files: the sheet keeps the share until it is sent, the user cancels, or the user leaves the
+    /// sheet (owner's rule, 2026-12-10). While it is on screen it never hands the share to the
+    /// app: it waits for another sheet or a busy app, and tries a device that does not answer again
+    /// by itself. Only what it cannot handle goes to the app, as before: "Choose in Warp
+    /// Transfer", the first-run cases (no identity, Local Network, no ports) and an app in front
+    /// (an iPad). Each pass reads every input fresh: the app may have come or gone, and another
+    /// sheet may be sending.
+    private func deliverFiles(root: URL) async {
+        while !closed, !committed, !attempts.isOver {
+            refreshPeers()
+            var identity = IdentityFile(root: root).read()
+            var presence = PresenceFile(root: root).read()
+            var route = fileRoute(root: root, identity: identity, presence: presence)
+            if ShareRouting.asksAppToLeave(route: route, presence: presence,
+                                           routeWithoutApp: fileRoute(root: root, identity: identity, presence: nil),
+                                           hostActive: host.mayStartFileSend),
+               chosenPeer != nil {
+                guard await askAppToLeave(device: chosenDevice) else { return }
+                // Swiped away or left meanwhile: rule A.
+                if dismissedWhileSending || host.inBackground {
+                    guard attempts.finish() else { return }
+                    return await leaveKept()
+                }
+                identity = IdentityFile(root: root).read()
+                presence = PresenceFile(root: root).read()
+                route = fileRoute(root: root, identity: identity, presence: presence)
+            }
+            switch route {
+            case .queue(let reason) where reason == .busy || (reason == .appReachable && presence?.phase == .grace):
+                // Another sheet holds the ports, or the app stays (busy) or did not answer in time.
+                Diagnostics.log.notice("route files: waiting in the sheet (\(String(describing: route), privacy: .public))")
+                guard await waitInSheet(message: "Waiting for \(Self.appName) to finish…",
+                                        every: DirectFileLimits.waitForAppEvery) else { return }
+            case .queue(let reason):
+                Diagnostics.log.notice("route files: outbox (\(reason.rawValue, privacy: .public))")
+                guard attempts.finish() else { return }
+                return await commit()
+            case .directFiles(let fileRoute):
+                guard let identity, let peer = chosenPeer else {
+                    guard attempts.finish() else { return }
+                    return await commit()
+                }
+                guard await sendFiles(fileRoute, as: identity, to: peer) else { return }
+            }
+        }
+    }
+
+    /// peers.json read again before each attempt: the app may have learnt the device's new
+    /// address since the sheet opened (in its grace period, or in front on an iPad). The sheet
+    /// cannot browse for it itself. Kept as it was if the chosen device is no longer listed.
+    private func refreshPeers() {
+        guard let root, let outbox, case .device(let id) = destination else { return }
+        let fresh = PeerDirectory(root: root).load(pendingUses: PeerDirectory.pendingUses(outbox: outbox))
+        guard fresh != peers, fresh.contains(where: { $0.id == id }) else { return }
+        peers = fresh
+    }
+
+    /// The chosen device's name, for the screens.
+    private var chosenDevice: String {
+        guard let peer = chosenPeer else { return "" }
+        return deviceName(OutboxJob.Target(peer: peer.id, title: peer.title, address: peer.address)) ?? peer.title
+    }
+
+    /// Once per share of files, before its first attempt or wait: from now on the sheet settles the
+    /// staged job, under its own expiring activity. The expiry (the user left, and the time ran
+    /// out) settles it at once by rule A: the running attempt's share kept for the app, as before,
+    /// with the setting on, otherwise dropped with a notification. False if staging was
+    /// interrupted first.
+    private func beginKeeping() -> Bool {
+        if keeping { return true }
+        guard let outbox, let peer = chosenPeer else { return false }
+        guard stagingOwner.claim() else {
+            fail(Self.interruptedMessage)
+            return false
+        }
+        keeping = true
+        let device = chosenDevice
+        let target = OutboxJob.Target(peer: peer.id, title: peer.title, address: peer.address)
+        let job = OutboxJob(id: jobID, target: target, payload: .files(files), compress: !Self.isMediaOnly(files))
+        let notice = FileNotice(job: jobID, summary: noticeSummary(for: job), items: files.count, device: device,
+                                appName: Self.appName)
+        fileNotice = notice
+        let attempts = self.attempts
+        let leaving = self.leaving
+        let earlier = self.reached
+        sendActivity.begin(reason: "Sending a share") { [self] in
+            // Out of time (the host left, the phone locked). Synchronous: the process may be
+            // suspended as soon as this returns, and must not hold the app's ports then. The
+            // notification goes now too, or it may never go.
+            leaving.set()
+            let (claimed, send) = attempts.expire()
+            guard claimed else { return }
+            if let send {
+                let result = Self.settleExpiredFiles(send)
+                if result.placement == .restaged {
+                    let reached: OutboxJob? = if case .reached = result.outcome { result.job } else {
+                        earlier.withLock { $0 }
+                    }
+                    let ending = Self.settleLeftNow(job: job, reached: reached, device: device, outbox: outbox,
+                                                    notice: notice)
+                    Task { @MainActor in sendExpired(ending) }
+                } else {
+                    Self.postNoticeNow(for: result, notice)
+                    Task { @MainActor in await filesEnded(result, device: device) }
+                }
+            } else {
+                let ending = Self.settleLeftNow(job: job, reached: earlier.withLock { $0 }, device: device,
+                                                outbox: outbox, notice: notice)
+                Task { @MainActor in sendExpired(ending) }
+            }
+        }
+        // The send's activity holds the time now; the staging one has nothing left to guard.
+        activity.end()
+        askActivity.end()
+        return true
+    }
+
+    /// The sheet waits `interval` with `message` on screen (Cancel drops the share), then the
+    /// caller tries again. False if the share ended meanwhile: cancelled, the user left (rule A:
+    /// `leaveKept`), or settled elsewhere (the expiry, a hand-off that could not wait).
+    private func waitInSheet(message: String, every interval: Duration) async -> Bool {
+        guard beginKeeping() else { return false }
+        let device = chosenDevice
+        let waiting = Phase.retrying(device: device, message: message)
+        if phase != waiting { setPhase(waiting) }
+        onBusy?(true)
+        let deadline = ContinuousClock.now + interval
+        while true {
+            if closed || attempts.isOver { return false }
+            if retryCancelled {
+                guard attempts.finish() else { return false }
+                dropCancelled()
+                return false
+            }
+            if host.inBackground || dismissedWhileSending {
+                guard attempts.finish() else { return false }
+                await leaveKept()
+                return false
+            }
+            if ContinuousClock.now >= deadline { return true }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// The pull reached the device and did not finish: "Try Again" offers it again from the sheet
+    /// (under a new key; the device may keep a partial or a "name (1)" copy, which the user
+    /// accepts by asking), Done drops it. Never again by itself. True on Try Again.
+    private func offerTryAgain(message: String) async -> Bool {
+        tryAgainTapped = false
+        setPhase(.notSent(device: chosenDevice, message: message))
+        onBusy?(false)
+        while true {
+            if closed || attempts.isOver { return false }
+            if tryAgainTapped { return true }
+            if host.inBackground {
+                guard attempts.finish() else { return false }
+                await leaveKept()
+                return false
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// "Try Again" on `notSent`.
+    func tryAgain() {
+        guard case .notSent = phase else { return }
+        tryAgainTapped = true
+    }
+
+    /// Cancel while the sheet waited to try again: the share is dropped.
+    private func dropCancelled() {
+        Diagnostics.log.notice("files: cancelled while waiting to try again")
+        if let outbox { _ = try? outbox.remove(jobID, from: .staging) }
+        closeDiscarded()
+    }
+
+    /// Rule A for a share the sheet keeps (the caller has claimed it): the user left the sheet
+    /// before it was sent. Saved for the app with "Finish in Warp Transfer" on, otherwise dropped
+    /// with a notification that says so.
+    private func leaveKept() async {
+        guard let outbox, let peer = chosenPeer else { return }
+        leaving.set()
+        // Nothing reached the device: exactly the hand-off of a share committed at Send.
+        if SheetSettings.finishesInApp(), reachedJob == nil { return await commit() }
+        let device = chosenDevice
+        let target = OutboxJob.Target(peer: peer.id, title: peer.title, address: peer.address)
+        let job = OutboxJob(id: jobID, target: target, payload: .files(files), compress: !Self.isMediaOnly(files))
+        let ending = Self.settleLeftNow(job: job, reached: reachedJob, device: device, outbox: outbox,
+                                        notice: fileNotice)
+        sendExpired(ending)
+    }
+
+    /// Rule A, synchronously (an expiry handler, a hand-off that cannot wait): the share kept in
+    /// staging/ is committed for the app if "Finish in Warp Transfer" is on (as before 2026-12-10:
+    /// new, or as `SheetPolicy` left it if a pull reached the device, which the app sends again
+    /// only on a tap), or removed, with an informational notification. Nil if it could not be
+    /// saved.
+    nonisolated private static func settleLeftNow(job: OutboxJob, reached: OutboxJob?, device: String,
+                                                  outbox: Outbox, notice: FileNotice?) -> Ending? {
+        if SheetSettings.finishesInApp() {
+            Diagnostics.log.notice("files: left the sheet, saved for the app (the setting is on)")
+            do {
+                try outbox.writeJob(reached ?? job, in: .staging)
+                try outbox.commit(job.id)
+            } catch {
+                Diagnostics.log.error("left: \(String(describing: error), privacy: .public)")
+                return nil
+            }
+            OutboxSignal.post()
+            let posted = notice?.postNow(reached == nil ? .ready : .notCompleted) ?? false
+            if reached != nil { return .notCompleted(device: device) }
+            return posted ? .notified(device: device) : .queued(device: device)
+        }
+        Diagnostics.log.notice("files: left the sheet before it was sent: dropped")
+        _ = try? outbox.remove(job.id, from: .staging)
+        let (title, body) = FileSendEnding.droppedText(device: device)
+        _ = ShareNotice.postNow(job: job.id, title: title, body: body, actionable: false)
+        return .dropped(device: device)
     }
 
     /// `ShareRouting.routeFiles` for this share, with the lease read now.
@@ -493,8 +713,9 @@ final class ShareModel {
         cancelledWhileAsking = false
         askingApp = true
         defer { askingApp = false }
-        let waiting = Phase.connecting(device: device)
-        setPhase(waiting)
+        // Asked again while the sheet waits for a busy app: the waiting screen stays.
+        let waiting = if case .retrying = phase { phase } else { Phase.connecting(device: device) }
+        if phase != waiting { setPhase(waiting) }
         let job = jobID
         let owner = stagingOwner
         let outbox = self.outbox
@@ -518,6 +739,7 @@ final class ShareModel {
         let milliseconds = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
         if cancelledWhileAsking {
             Diagnostics.log.notice("route files: cancelled while asking the app, after \(milliseconds) ms")
+            guard attempts.finish() else { return false }
             if let outbox { _ = try? outbox.remove(jobID, from: .staging) }
             closeDiscarded()
             return false
@@ -538,18 +760,21 @@ final class ShareModel {
         return true
     }
 
-    /// Sends the text from here. Success removes the staged job; a failure that proves nothing
-    /// arrived commits it as new, as if the sheet had never tried; anything else commits it as
-    /// failed, which the app sends again only on a tap.
+    /// Sends the text from here. Success removes the staged job. A failure that proves nothing
+    /// arrived is tried again from the sheet about every `DirectFileLimits.retryEvery` while it is
+    /// on screen ("Looking for <device>…"; Cancel drops it); leaving the sheet then follows rule A
+    /// (`textLeft`). Anything that may have arrived is committed as failed, which the app sends
+    /// again only on a tap: never two copies.
     private func sendDirect(_ route: DirectRoute, as identity: AppIdentity, to peer: PeerEntry) async {
         guard let outbox, let root else { return }
+        var route = route
         // From here the send settles the staged job; the staging activity must not mark it.
         guard stagingOwner.claim() else { return fail(Self.interruptedMessage) }
         let target = OutboxJob.Target(peer: peer.id, title: peer.title, address: peer.address)
         let device = deviceName(target) ?? peer.title
         let message = text
         let job = jobID
-        let gate = SendGate()
+        let gates = GateBox()
         let settlement = SendSettlement()
         setPhase(.sending(device: device))
         onBusy?(true)
@@ -558,28 +783,76 @@ final class ShareModel {
             // be suspended as soon as this returns. The gate first, so that a dial or a call that
             // has not started never starts; the share is then kept for what the send got to.
             guard settlement.claim() else { return }
-            let ending = Self.settleExpired(gate.expire(), job: job, message: message, target: target,
+            let ending = Self.settleExpired(gates.close(), job: job, message: message, target: target,
                                             device: device, outbox: outbox, root: root)
             Task { @MainActor in sendExpired(ending) }
         }
         // The send's activity holds the time now; the staging one has nothing left to guard.
         activity.end()
 
-        let outcome = await DirectSend.run(text: message, identity: identity, route: route, gate: gate)
-        guard settlement.claim() else { return }   // the expiry settled it
-        switch outcome {
-        case .sent:
-            committed = true
-            heartbeatTask?.cancel()
-            Self.recordSent(job: job, message: message, peer: peer.id, outbox: outbox, root: root)
-            end(.sent(device: device))
-        case .queue(_, let mayHaveArrived):
-            if mayHaveArrived {
-                await commit(state: .failed, lastError: Self.unconfirmedError)
-            } else {
-                await commit()
+        while true {
+            let gate = SendGate()
+            guard gates.open(gate) else { return }   // the expiry settled it
+            let outcome = await DirectSend.run(text: message, identity: identity, route: route, gate: gate)
+            if case .queue(_, false) = outcome, !closed {
+                // Nothing arrived: try again from the sheet while it is on screen.
+                setPhase(.retrying(device: device, message: "Looking for \(device)…"))
+                let deadline = ContinuousClock.now + DirectFileLimits.retryEvery
+                while ContinuousClock.now < deadline, !retryCancelled, !host.inBackground, !dismissedWhileSending,
+                      !closed, !gates.isClosed {
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                if gates.isClosed || closed { return }
+                if retryCancelled {
+                    guard settlement.claim() else { return }
+                    gates.close()
+                    _ = try? outbox.remove(job, from: .staging)
+                    return closeDiscarded()
+                }
+                if host.inBackground || dismissedWhileSending {
+                    guard settlement.claim() else { return }
+                    gates.close()
+                    return await textLeft(device: device)
+                }
+                // The device's address as the app knows it now (`refreshPeers`).
+                refreshPeers()
+                if let fresh = chosenPeer, fresh.id == peer.id,
+                   case .direct(let next) = ShareRouting.route(textOnly: true, text: message, peer: fresh,
+                                                               identity: identity) {
+                    route = next
+                }
+                setPhase(.sending(device: device))
+                continue
             }
+            guard settlement.claim() else { return }   // the expiry settled it
+            switch outcome {
+            case .sent:
+                committed = true
+                heartbeatTask?.cancel()
+                Self.recordSent(job: job, message: message, peer: peer.id, outbox: outbox, root: root)
+                end(.sent(device: device))
+            case .queue(_, let mayHaveArrived):
+                if mayHaveArrived {
+                    await commit(state: .failed, lastError: Self.unconfirmedError)
+                } else {
+                    await commit()
+                }
+            }
+            return
         }
+    }
+
+    /// Rule A for a text the sheet was trying again: saved for the app with "Finish in Warp
+    /// Transfer" on (as before), otherwise dropped with a notification that says so.
+    private func textLeft(device: String) async {
+        if SheetSettings.finishesInApp() { return await commit() }
+        Diagnostics.log.notice("text: left the sheet before it was sent: dropped")
+        if let outbox { _ = try? outbox.remove(jobID, from: .staging) }
+        committed = true
+        heartbeatTask?.cancel()
+        let (title, body) = FileSendEnding.droppedText(device: device)
+        _ = await ShareNotice.post(job: jobID, title: title, body: body, actionable: false)
+        end(.dropped(device: device))
     }
 
     /// A text the sheet sent: the staged job goes, and the note is recorded for the app.
@@ -617,6 +890,13 @@ final class ShareModel {
             Diagnostics.log.notice("expired send: \(reason, privacy: .public); may have arrived: \(arrived, privacy: .public)")
             mayHaveArrived = arrived
         }
+        if !mayHaveArrived, !SheetSettings.finishesInApp() {
+            // Rule A: nothing arrived and the user left: dropped, and a notification says so.
+            _ = try? outbox.remove(job, from: .staging)
+            let (title, body) = FileSendEnding.droppedText(device: device)
+            _ = ShareNotice.postNow(job: job, title: title, body: body, actionable: false)
+            return .dropped(device: device)
+        }
         let saved = OutboxJob(id: job, target: target, payload: .text(message), compress: true,
                               lastKnownState: mayHaveArrived ? .failed : .new,
                               lastError: mayHaveArrived ? unconfirmedError : nil)
@@ -633,59 +913,108 @@ final class ShareModel {
 
     // MARK: Files from the sheet
 
-    /// Sends the files from here, with a session of the sheet's own on the app's ports (vault
-    /// 18.10, step 2; `FileSend`). Whatever it does not deliver goes to the app in a shape the app
-    /// already handles: nothing pulled → new, which it sends by itself; anything pulled → saved for
-    /// a tap. Modelled on `sendDirect`: the same staging hand-over, one-shot settlement and
-    /// expiring activity, whose expiry settles the share synchronously (`settleExpiredFiles`).
-    private func sendFiles(_ route: FileRoute, as identity: AppIdentity, to peer: PeerEntry) async {
-        guard let root else { return }
+    /// One attempt to send the files from here, with a session of the sheet's own on the app's
+    /// ports (vault 18.10, step 2; `FileSend`). The sheet keeps whatever it does not deliver while
+    /// it is on screen (`FileSend.Request.keepsShare`, `FileSendEnding.next`): a share never pulled
+    /// is offered again by itself after a wait, one whose pull reached the device only on Try
+    /// Again. Only once the user left, with "Finish in Warp Transfer" on, does the share go to the
+    /// app in a shape it already handles, as before. True if the caller should try again.
+    private func sendFiles(_ route: FileRoute, as identity: AppIdentity, to peer: PeerEntry) async -> Bool {
+        guard let root else { return false }
         // Checked here, with no suspension point between this and the send being set and shown
         // below: every host event from then on finds the send and acts on it (`hostEvent`).
         guard host.mayStartFileSend else {
             // Send was tapped while staging ran, and the host resigned active or left before it
-            // ended: no later host event would hand the share off, and if the send's own activity
-            // were refused, nothing would hold the time (failure row 17). So it goes to the app.
-            Diagnostics.log.notice("route files: outbox (the host is not active)")
-            return await commit()
+            // ended. Left: rule A. Only resigned (Control Center, a call): wait for it to return.
+            Diagnostics.log.notice("route files: the host is not active")
+            if host.inBackground || dismissedWhileSending {
+                guard beginKeeping(), attempts.finish() else { return false }
+                await leaveKept()
+                return false
+            }
+            return await waitInSheet(message: "Sending to \(chosenDevice)…", every: DirectFileLimits.waitForAppEvery)
         }
-        // From here the send settles the staged job; the staging activity must not mark it.
-        guard stagingOwner.claim() else { return fail(Self.interruptedMessage) }
+        guard beginKeeping() else { return false }
         let target = OutboxJob.Target(peer: peer.id, title: peer.title, address: peer.address)
         let device = deviceName(target) ?? peer.title
         let job = OutboxJob(id: jobID, target: target, payload: .files(files), compress: !Self.isMediaOnly(files))
+        let leaving = self.leaving
         let send: FileSend
         do {
-            send = try FileSend(request: FileSend.Request(root: root, job: job, identity: identity, route: route,
-                                                          groupCode: Self.readGroupCode))
+            send = try FileSend(request: FileSend.Request(
+                root: root, job: job, identity: identity, route: route, groupCode: Self.readGroupCode,
+                keepsShare: { reason in
+                    // Kept for the sheet unless the user left and wants the app to finish it.
+                    !((leaving.isSet || FileSendEnding.isLeave(reason)) && SheetSettings.finishesInApp())
+                }))
         } catch {
             Diagnostics.log.error("files: \(String(describing: error), privacy: .public)")
-            return await commit()
+            guard attempts.finish() else { return false }
+            await commit()
+            return false
         }
+        guard attempts.begin(send) else { return false }
         fileSend = send
-        let notice = FileNotice(job: jobID, summary: noticeSummary(for: job), items: files.count, device: device,
-                                appName: Self.appName)
-        fileNotice = notice
-        let settlement = SendSettlement()
         setPhase(.connecting(device: device))
-        sendActivity.begin(reason: "Sending a share") { [self] in
-            // Out of time (the host left, the phone locked). Synchronous: the process may be
-            // suspended as soon as this returns, and must not hold the app's ports then. The
-            // notification goes now too, or it may never go.
-            let result = Self.settleExpiredFiles(send)
-            Self.postNoticeNow(for: result, notice)
-            guard settlement.claim() else { return }
-            Task { @MainActor in await filesEnded(result, device: device) }
-        }
-        // The send's activity holds the time now; the staging one has nothing left to guard.
-        activity.end()
-        askActivity.end()
+        // Not swiped away from here on: the sheet keeps the share until it is sent.
+        onBusy?(true)
 
         let result = await send.run { [weak self] update in
             Task { @MainActor in self?.apply(update, device: device) }
         }
-        guard settlement.claim() else { return }   // the expiry settled it
-        await filesEnded(result, device: device)
+        let next = FileSendEnding.next(for: result, left: leaving.isSet)
+        let ends = switch next {
+        case .retry, .tryAgain: false
+        case .ended, .left, .toApp: true
+        }
+        guard attempts.endAttempt(finishing: ends) else { return false }   // settled elsewhere
+        fileSend = nil
+        stoppingFiles = false
+        Diagnostics.log.notice("""
+            files: \(String(describing: result.outcome), privacy: .public), \
+            \(String(describing: result.placement), privacy: .public), \(result.reason.description, privacy: .public) \
+            → \(String(describing: next), privacy: .public)
+            """)
+        if case .reached = result.outcome, result.placement == .restaged { reachedJob = result.job }
+        switch next {
+        case .ended:
+            await filesEnded(result, device: device)
+            return false
+        case .left:
+            await leaveKept()
+            return false
+        case .toApp:
+            // No group code or ports, or the app in front asked for its ports (an iPad): it sends it.
+            await commit()
+            return false
+        case .retry(.app):
+            return await waitInSheet(message: "Waiting for \(Self.appName) to finish…",
+                                     every: DirectFileLimits.waitForAppEvery)
+        case .retry(.device):
+            if retryCancelled {
+                guard attempts.finish() else { return false }
+                dropCancelled()
+                return false
+            }
+            return await waitInSheet(message: Self.lookingMessage(for: result.reason, device: device),
+                                     every: DirectFileLimits.retryEvery)
+        case .tryAgain:
+            let message: String = switch result.outcome {
+            case .reached(true, false): "Not confirmed by \(device). It may have arrived."
+            default: "Not sent completely to \(device)."
+            }
+            return await offerTryAgain(message: message)
+        }
+    }
+
+    /// "Waiting for Wi-Fi…" when this device has no network to the device; otherwise "Looking
+    /// for <device>…".
+    nonisolated static func lookingMessage(for reason: FileSend.Reason, device: String) -> String {
+        let text = reason.description.lowercased()
+        if text.contains("network is unreachable") || text.contains("network is down") {
+            return "Waiting for Wi-Fi…"
+        }
+        return "Looking for \(device)…"
     }
 
     /// The send's expiry handler, synchronously (flow step 11): the gate settles for the stage
@@ -732,8 +1061,6 @@ final class ShareModel {
         case .awaitingAccept:
             guard !pulling else { return }
             setPhase(.awaitingAccept(device: device, since: .now))
-            // Swiping the sheet away now means "Continue in Warp Transfer".
-            onBusy?(false)
         case .pulling(let bytes, let total, let rate):
             showPull(device: device, bytes: bytes, total: total, rate: rate, finishing: false, first: !pulling)
         case .finishing:
@@ -823,9 +1150,11 @@ final class ShareModel {
     }
 
     /// Cancel while connecting or waiting for Accept: the share is dropped (once pulling, as Stop).
-    /// Also while the sheet waits for the app to leave the network (`askAppToLeave`).
+    /// Also while the sheet waits for the app to leave the network (`askAppToLeave`), or waits to
+    /// try again (`retrying`).
     func cancelSending() {
         if askingApp { cancelledWhileAsking = true }
+        if case .pulling = phase {} else { retryCancelled = true }
         fileSend?.cancel()
     }
 
@@ -836,12 +1165,6 @@ final class ShareModel {
         fileSend.stop()
     }
 
-    /// "Continue in Warp Transfer" while the device asks: the app offers it, and keeps the screen
-    /// on while the device decides.
-    func continueInApp() {
-        fileSend?.handOff(.continueInApp)
-    }
-
     /// The host's lifecycle (`HostWatch`). While files are sent from here, leaving the host (Home,
     /// the lock, an app switch) hands the share to the app before the pull, and during it lets it
     /// finish only if little is left. Without an expiring activity, leaving or resigning active
@@ -850,17 +1173,41 @@ final class ShareModel {
     func hostEvent(_ event: HostEvent) {
         Diagnostics.hostEvent(event.rawValue)
         let action = host.record(event.watched, activityHeld: sendActivity.isHeld)
-        guard let fileSend, isSendingFiles else { return }
+        if event == .didBecomeActive { leaving.clear() }
+        guard isSendingFiles else { return }
         switch action {
         case .none:
             if event == .willResignActive { Diagnostics.log.notice("resign active: the activity holds the time") }
         case .handOff(let why):
-            fileSend.handOff(why)
+            leaving.set()
+            // Between attempts the waiting loop sees the host in the background (rule A).
+            fileSend?.handOff(why)
         case .handOffNow(let why):
+            leaving.set()
             Diagnostics.log.notice("\(event.rawValue, privacy: .public) with no activity: settling at once")
-            let result = fileSend.handOffNow(why)
-            if let fileNotice { Self.postNoticeNow(for: result, fileNotice) }
+            if let fileSend {
+                let result = fileSend.handOffNow(why)
+                if result.placement == .restaged {
+                    // Dropped (or saved) now: the sheet may be suspended as soon as this returns.
+                    guard attempts.finish() else { return }
+                    let reached: OutboxJob? = if case .reached = result.outcome { result.job } else { reachedJob }
+                    settleLeftAtOnce(reached: reached)
+                } else if let fileNotice {
+                    Self.postNoticeNow(for: result, fileNotice)
+                }
+            } else if keeping, attempts.finish() {
+                settleLeftAtOnce(reached: reachedJob)
+            }
         }
+    }
+
+    /// Rule A at once, from a host event with no activity held: the share kept in staging/.
+    private func settleLeftAtOnce(reached: OutboxJob?) {
+        guard let outbox, let peer = chosenPeer else { return }
+        let target = OutboxJob.Target(peer: peer.id, title: peer.title, address: peer.address)
+        let job = OutboxJob(id: jobID, target: target, payload: .files(files), compress: !Self.isMediaOnly(files))
+        sendExpired(Self.settleLeftNow(job: job, reached: reached, device: chosenDevice, outbox: outbox,
+                                       notice: fileNotice))
     }
 
     /// The send's activity ran out and its handler settled the share.
@@ -1073,7 +1420,8 @@ final class ShareModel {
                 try? await Task.sleep(for: .seconds(1.2))
                 done()
             }
-        case .notified, .queued, .unconfirmed, .declined, .notAccepted, .continuedInApp, .notCompleted, .stopped:
+        case .notified, .queued, .unconfirmed, .declined, .notAccepted, .continuedInApp, .notCompleted, .stopped,
+             .dropped:
             break   // waits for Done
         }
     }
@@ -1105,6 +1453,7 @@ final class ShareModel {
     /// "Continue in Warp Transfer"; a pull finishes first.
     func sheetDismissed() {
         guard !closed else { return }
+        if case .notSent = phase { return done() }
         if isSending {
             dismissedWhileSending = true
             if let fileSend, !isPullingFiles { fileSend.handOff(.dismissed) }
@@ -1113,9 +1462,15 @@ final class ShareModel {
         if committed { done() } else { cancel() }
     }
 
-    /// Done on an end screen.
+    /// Done on an end screen. On "Not sent completely" it drops the share the sheet kept.
     func done() {
         guard !closed else { return }
+        if case .notSent = phase {
+            guard attempts.finish() else { return }
+            Diagnostics.log.notice("files: not sent; dropped on Done")
+            if let outbox { _ = try? outbox.remove(jobID, from: .staging) }
+            committed = true
+        }
         closed = true
         stopTasks()
         // Logged (and, in Debug, saved) while the activities still hold the time.
@@ -1159,7 +1514,7 @@ final class ShareModel {
     /// Files are being sent from the sheet, or the send is being settled.
     private var isSendingFiles: Bool {
         switch phase {
-        case .connecting, .awaitingAccept, .pulling, .settling: true
+        case .connecting, .awaitingAccept, .pulling, .settling, .retrying, .notSent: true
         default: false
         }
     }
@@ -1174,7 +1529,7 @@ final class ShareModel {
     /// Cancel in the toolbar while files are being offered: it drops the share.
     var canCancelSending: Bool {
         switch phase {
-        case .connecting, .awaitingAccept: !closed
+        case .connecting, .awaitingAccept, .retrying: !closed
         default: false
         }
     }
@@ -1220,15 +1575,16 @@ final class ShareModel {
     }
 
     /// "about 15 s": how long a device would take to pull the files at the rate the sheet assumes
-    /// (`DirectFileLimits`), once staging is done. Nil for text, or for a share too large to go
-    /// from the sheet (`isOverDirectLimit`).
+    /// (`DirectFileLimits`), once staging is done. Nil for text, or for a share whose estimate is
+    /// over `DirectFileLimits.maxEstimate` (`isOverDirectLimit`).
     var estimateText: String? {
         guard stagingDone, !files.isEmpty, DirectFileLimits.fits(bytes: totalBytes) else { return nil }
         let seconds = max(1, Int((Double(totalBytes) / Double(DirectFileLimits.rate)).rounded(.up)))
         return "about \(seconds) s"
     }
 
-    /// Too large to send from the sheet: it always goes to the app.
+    /// The estimate is over `DirectFileLimits.maxEstimate`: still sent from the sheet (no size
+    /// limit since 2026-12-10), which says "Keep this open until it's sent."
     var isOverDirectLimit: Bool {
         stagingDone && !files.isEmpty && !DirectFileLimits.fits(bytes: totalBytes)
     }
@@ -1343,6 +1699,8 @@ final class ShareModel {
         case .awaitingAccept: "files: waiting for Accept"
         case .pulling: "files: pulling"
         case .settling: "files: settling"
+        case .retrying(_, let message): "retrying: \(message)"
+        case .notSent: "files: not sent, Try Again or Done"
         case .handedOff(.claimed): "handed off: claimed"
         case .handedOff(.sent): "handed off: sent"
         case .handedOff(.waitingInApp): "handed off: waiting in the app"
@@ -1354,6 +1712,7 @@ final class ShareModel {
         case .handedOff(.continuedInApp): "handed off: continued in the app"
         case .handedOff(.notCompleted): "handed off: not completed"
         case .handedOff(.stopped): "handed off: stopped"
+        case .handedOff(.dropped): "dropped: the sheet was left"
         case .failed: "failed"
         }
         Diagnostics.phase(name)
@@ -1372,4 +1731,101 @@ final class ShareModel {
 struct ShareFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
+}
+
+/// Files: who settles a share the sheet keeps between attempts. One attempt's `FileSend` at a
+/// time; the share is settled once, by the main loop (`finish`, `endAttempt(finishing: true)`),
+/// the expiry handler (`expire`), or a host event that cannot wait (`finish`).
+final class FileAttempts: Sendable {
+    private struct State: Sendable {
+        var over = false
+        var send: FileSend?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var isOver: Bool { state.withLock { $0.over } }
+
+    /// A new attempt; false once the share is settled (nothing may be offered then).
+    func begin(_ send: FileSend) -> Bool {
+        state.withLock { state in
+            guard !state.over else { return false }
+            state.send = send
+            return true
+        }
+    }
+
+    /// The attempt has returned. `finishing`: its result ends the share. False if the share was
+    /// settled elsewhere meanwhile.
+    func endAttempt(finishing: Bool) -> Bool {
+        state.withLock { state in
+            guard !state.over else { return false }
+            state.send = nil
+            if finishing { state.over = true }
+            return true
+        }
+    }
+
+    /// Claims the settlement; false if it was claimed already.
+    func finish() -> Bool {
+        state.withLock { state in
+            guard !state.over else { return false }
+            state.over = true
+            return true
+        }
+    }
+
+    /// The expiry handler's claim, with the attempt running now, if any, for it to expire.
+    func expire() -> (claimed: Bool, send: FileSend?) {
+        state.withLock { state in
+            guard !state.over else { return (false, nil) }
+            state.over = true
+            defer { state.send = nil }
+            return (true, state.send)
+        }
+    }
+}
+
+/// The host went to the background (or the time ran out) since the send began; read at a
+/// settlement on any thread.
+final class LeaveFlag: Sendable {
+    private let flag = OSAllocatedUnfairLock(initialState: false)
+    var isSet: Bool { flag.withLock { $0 } }
+    func set() { flag.withLock { $0 = true } }
+    func clear() { flag.withLock { $0 = false } }
+}
+
+/// Text: the attempt's `SendGate`, so that the expiry handler expires the one running now, and no
+/// attempt starts after it.
+final class GateBox: Sendable {
+    private struct State: Sendable {
+        var closed = false
+        var gate: SendGate?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var isClosed: Bool { state.withLock { $0.closed } }
+
+    /// False once closed.
+    func open(_ gate: SendGate) -> Bool {
+        state.withLock { state in
+            guard !state.closed else { return false }
+            state.gate = gate
+            return true
+        }
+    }
+
+    /// Closes the box and expires the attempt running now (a fresh gate's outcome if none ran).
+    @discardableResult
+    func close() -> SendGate.Outcome {
+        let gate = state.withLock { state -> SendGate in
+            state.closed = true
+            if let gate = state.gate { return gate }
+            let fresh = SendGate()
+            state.gate = fresh
+            return fresh
+        }
+        return gate.expire()
+    }
 }
