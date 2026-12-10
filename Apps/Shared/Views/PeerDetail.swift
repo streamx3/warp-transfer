@@ -45,6 +45,13 @@ struct PeerDetail: View {
                 }
                 #endif
 
+                Section {
+                    Toggle("Accept automatically", isOn: autoAcceptBinding)
+                        .disabled(autoAcceptFixed != nil)
+                } footer: {
+                    Text(autoAcceptFooter)
+                }
+
                 Section("Transfers") {
                     let transfers = model.transfers(with: peer.id)
                     if transfers.isEmpty {
@@ -153,6 +160,29 @@ struct PeerDetail: View {
         guard let newest = notes.last?.id else { return }
         DispatchQueue.main.async {
             withAnimation { proxy.scrollTo(newest, anchor: .bottom) }
+        }
+    }
+
+    /// What "Accept automatically" is held at, whatever is stored for this device: on while the
+    /// global setting covers every device, off while the default group code is in use (the
+    /// session then accepts nothing by itself). Nil when the toggle is the user's.
+    private var autoAcceptFixed: Bool? {
+        if model.settings.autoAccept { return true }
+        if model.groupCodeStatus == .ready, model.settings.usesDefaultGroupCode { return false }
+        return nil
+    }
+
+    private var autoAcceptBinding: Binding<Bool> {
+        let model = model, id = peer.id
+        return Binding(get: { autoAcceptFixed ?? model.autoAcceptDevices.contains(id) },
+                       set: { model.setAutoAccept($0, for: id) })
+    }
+
+    private var autoAcceptFooter: String {
+        switch autoAcceptFixed {
+        case true?: "“Accept transfers from all devices automatically” is on in Settings, so it covers every device."
+        case false?: "Auto-accept stays off while the default group code is in use."
+        case nil: "Files from this device are saved without asking."
         }
     }
 

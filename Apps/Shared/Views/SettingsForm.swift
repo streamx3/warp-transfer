@@ -194,7 +194,7 @@ struct SettingsForm: View {
                 Button("Change…", action: chooseFolder)
             }
             #endif
-            Toggle("Accept transfers automatically", isOn: autoAcceptBinding)
+            Toggle("Accept transfers from all devices automatically", isOn: autoAcceptBinding)
                 .disabled(autoAcceptBlocked)
             Toggle("Replace files with the same name", isOn: toggleBinding(\.overwriteExisting))
         } header: {

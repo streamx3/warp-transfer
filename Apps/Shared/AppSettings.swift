@@ -77,7 +77,10 @@ struct AppSettings: Equatable, Sendable {
         #endif
     }
 
-    func configuration(hostname: String, downloadDirectory: URL) -> WarpConfiguration {
+    /// `autoAcceptDevices`: the devices whose page has "Accept automatically" on, which the app
+    /// keeps apart from these settings (`SettingsStore.loadAutoAcceptDevices`).
+    func configuration(hostname: String, downloadDirectory: URL,
+                       autoAcceptDevices: Set<ConnectID> = []) -> WarpConfiguration {
         WarpConfiguration(groupCode: groupCode,
                           displayName: displayName,
                           hostname: hostname,
@@ -85,6 +88,7 @@ struct AppSettings: Equatable, Sendable {
                           authPort: authPort,
                           downloadDirectory: downloadDirectory,
                           autoAccept: autoAccept,
+                          autoAcceptPeers: autoAcceptDevices,
                           overwriteExisting: overwriteExisting,
                           preferCompression: preferCompression,
                           networkScope: networkScope)
@@ -146,6 +150,7 @@ struct SettingsStore {
         static let allowsVPN = "allowSharingOverVPN"
         static let allowsCarrier = "allowSharingOverCarrier"
         #endif
+        static let autoAcceptDevices = "app.autoAcceptDevices"
     }
 
     init(defaults: UserDefaults) {
@@ -184,6 +189,17 @@ struct SettingsStore {
         defaults.set(new.showOfflineDevices, forKey: Key.showOfflineDevices)
         scopeDefaults.set(new.allowsVPN, forKey: Key.allowsVPN)
         scopeDefaults.set(new.allowsCarrier, forKey: Key.allowsCarrier)
+    }
+
+    /// The devices whose offers are accepted without asking ("Accept automatically" on a
+    /// device's page), by device id. Kept apart from `AppSettings`, whose settings form and
+    /// patches have nothing to do with them.
+    func loadAutoAcceptDevices() -> Set<ConnectID> {
+        Set((defaults.stringArray(forKey: Key.autoAcceptDevices) ?? []).map(ConnectID.init(rawValue:)))
+    }
+
+    func saveAutoAcceptDevices(_ devices: Set<ConnectID>) {
+        defaults.set(devices.map(\.rawValue).sorted(), forKey: Key.autoAcceptDevices)
     }
 
     private func port(_ key: String) -> UInt16? {

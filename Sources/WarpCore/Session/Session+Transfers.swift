@@ -745,7 +745,8 @@ extension WarpSession {
     }
 
     private func maybeAutoAccept(_ t: TransferRecord) {
-        guard configuration.autoAccept, !groupKey.isInsecureDefault, !t.snapshot.insufficientSpace,
+        guard configuration.autoAccept || configuration.autoAcceptPeers.contains(t.snapshot.id.peer),
+              !groupKey.isInsecureDefault, !t.snapshot.insufficientSpace,
               !t.snapshot.wouldOverwrite || !configuration.overwriteExisting else { return }
         let id = t.snapshot.id, revision = t.offerRevision
         Task { await self.accept(id, automaticallyFor: revision) }

@@ -310,6 +310,13 @@ public actor WarpSession {
 
     public func currentConfiguration() -> WarpConfiguration { configuration }
 
+    /// Replaces the devices whose offers are accepted without asking
+    /// (`WarpConfiguration.autoAcceptPeers`), without a restart. It applies to offers judged
+    /// from now on, a retried one included; an offer already waiting keeps waiting for the user.
+    public func setAutoAcceptPeers(_ peers: Set<ConnectID>) {
+        configuration.autoAcceptPeers = peers
+    }
+
     public func peers() -> [PeerSnapshot] { peerTable.values.map(\.snapshot).sorted { $0.title < $1.title } }
 
     public func transfers() -> [TransferSnapshot] { transferTable.values.map(\.snapshot).sorted { $0.startedAt < $1.startedAt } }

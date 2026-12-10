@@ -23,6 +23,10 @@ public struct WarpConfiguration: Sendable {
     public var downloadDirectory: URL
     /// Accept offers without asking. Ignored with the default group code.
     public var autoAccept: Bool
+    /// Accept offers from these devices without asking, as `autoAccept` does for every device.
+    /// Ignored with the default group code too. A device is known by the id it registers with,
+    /// which only the group code protects. Changed at runtime by `WarpSession.setAutoAcceptPeers`.
+    public var autoAcceptPeers: Set<ConnectID>
     /// When incoming names exist already: replace them (true) or save under a new name (false).
     public var overwriteExisting: Bool
     /// Ask peers for per-chunk zlib. Both sides must want it.
@@ -69,6 +73,7 @@ public struct WarpConfiguration: Sendable {
                 authPort: UInt16 = 42001,
                 downloadDirectory: URL,
                 autoAccept: Bool = false,
+                autoAcceptPeers: Set<ConnectID> = [],
                 overwriteExisting: Bool = false,
                 preferCompression: Bool = true,
                 blockSize: Int = 1 << 20,
@@ -89,6 +94,7 @@ public struct WarpConfiguration: Sendable {
         self.authPort = authPort == port ? port &+ 1 : authPort
         self.downloadDirectory = downloadDirectory
         self.autoAccept = autoAccept
+        self.autoAcceptPeers = autoAcceptPeers
         self.overwriteExisting = overwriteExisting
         self.preferCompression = preferCompression
         self.blockSize = min(max(blockSize, 4096), 4094 * 1024)

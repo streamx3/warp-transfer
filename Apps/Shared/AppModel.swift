@@ -162,6 +162,9 @@ final class AppModel {
     private(set) var revealRequest = 0
     private(set) var logLines: [String] = []
     private(set) var settings: AppSettings
+    /// Devices whose offers are accepted without asking, on top of the global setting: "Accept
+    /// automatically" on their page. Kept in app defaults by device id; Forget Device clears it.
+    private(set) var autoAcceptDevices: Set<ConnectID>
     private(set) var groupCodeStatus: GroupCodeStatus = .loading
     /// `settings` with every change still waiting in the command chain applied: what they will be
     /// once those are saved. Settings forms show and edit this, so changes landing one by one in
@@ -256,14 +259,17 @@ final class AppModel {
         // The session is created with the default code but not started until `start()` has read
         // the real one; see `loadGroupCode()`.
         let settings = store.loadWithoutGroupCode()
+        let autoAcceptDevices = store.loadAutoAcceptDevices()
         let hostname = DeviceHostName.current()
         self.store = store
         self.downloads = downloads
         self.settings = settings
+        self.autoAcceptDevices = autoAcceptDevices
         pendingSettings = settings
         self.hostname = hostname
         downloadDirectory = downloads.url
-        let configuration = settings.configuration(hostname: hostname, downloadDirectory: downloads.url)
+        let configuration = settings.configuration(hostname: hostname, downloadDirectory: downloads.url,
+                                                   autoAcceptDevices: autoAcceptDevices)
         #if os(iOS)
         // The share sheet sends files under this ConnectID and on these ports (vault §18.10 step 2).
         let root = try? AppGroup.root()
@@ -334,7 +340,8 @@ final class AppModel {
             pendingSettings = settings
             groupCodeStatus = .ready
             appendLog(code == nil ? "No group code stored; using the default" : "Group code read")
-            return settings.configuration(hostname: hostname, downloadDirectory: downloadDirectory)
+            return settings.configuration(hostname: hostname, downloadDirectory: downloadDirectory,
+                                          autoAcceptDevices: autoAcceptDevices)
         case .failure(let error):
             groupCodeStatus = .unreadable(error.localizedDescription)
             appendLog("Group code unavailable, not starting: \(error.localizedDescription)")
@@ -1063,8 +1070,8 @@ final class AppModel {
     }
 
     /// What the app keeps of a device the user forgot: its transfers (the session has removed
-    /// them already), its messages, its counts and notifications; on iOS also its entry in the
-    /// share sheet's list and the shares the user agreed to delete.
+    /// them already), its messages, its counts and notifications, its "Accept automatically"; on
+    /// iOS also its entry in the share sheet's list and the shares the user agreed to delete.
     private func purge(_ peer: ConnectID, shares: [UUID]) {
         for id in transfers.keys where id.peer == peer {
             transfers[id] = nil
@@ -1078,6 +1085,7 @@ final class AppModel {
         rechecking[peer] = nil
         strugglingSince[peer] = nil
         notifier.withdrawAll(from: peer)
+        setAutoAccept(false, for: peer)
         if selectedPeer == peer { select(nil) }
         #if os(iOS)
         outbox?.forgetDevice(peer, shares: shares)
@@ -1452,6 +1460,20 @@ final class AppModel {
         enqueue { [weak self] in await self?.commit(patch) }
     }
 
+    /// "Accept automatically" on a device's page: saved at once, and given to the session in the
+    /// command chain, so it lands after any configuration queued before it. The session applies
+    /// it to offers that arrive from then on (`WarpSession.setAutoAcceptPeers`).
+    func setAutoAccept(_ on: Bool, for peer: ConnectID) {
+        guard autoAcceptDevices.contains(peer) != on else { return }
+        if on { autoAcceptDevices.insert(peer) } else { autoAcceptDevices.remove(peer) }
+        store.saveAutoAcceptDevices(autoAcceptDevices)
+        let session = session
+        enqueue { [weak self] in
+            guard let devices = await self?.autoAcceptDevices else { return }
+            await session.setAutoAcceptPeers(devices)
+        }
+    }
+
     /// Sets "Show offline devices" from outside the settings form (the device list), as a patch
     /// like the form's toggle. The session does not use it, so it is not restarted.
     func setShowsOfflineDevices(_ show: Bool) {
@@ -1571,7 +1593,8 @@ final class AppModel {
     private func updateSessionConfiguration() async {
         guard groupCodeStatus == .ready else { return }
         await session.update(configuration: settings.configuration(hostname: hostname,
-                                                                    downloadDirectory: downloadDirectory))
+                                                                    downloadDirectory: downloadDirectory,
+                                                                    autoAcceptDevices: autoAcceptDevices))
     }
 
     // MARK: Errors

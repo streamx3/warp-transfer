@@ -500,6 +500,45 @@ final class Gate: Sendable {
         await b.stop()
     }
 
+    /// Per-device auto-accept: with the global flag off, an offer from a listed device is taken
+    /// without asking and one from any other device waits. A new list applies at once, without a
+    /// restart, to the offers that arrive from then on; one already waiting keeps waiting.
+    @Test func autoAcceptPerDevice() async throws {
+        let (a, _, _) = try Self.makeSession("Quebec7")
+        let (c, _, _) = try Self.makeSession("Romeo7")
+        let (b, bDownloads, bPort) = try Self.makeSession("Sierra7")
+        await b.setAutoAcceptPeers([a.connectID])
+        try await Self.connectPair(a, b, bPort: bPort)
+        try await Self.connectPair(c, b, bPort: bPort)
+        let src = try Scratch()
+        for name in ["a1.txt", "a2.txt", "c1.txt", "c2.txt"] { try src.write(name, Data(name.utf8)) }
+        func state(_ id: TransferID) async -> TransferState? { await b.transfers().first { $0.id == id }?.state }
+        func send(_ name: String, from s: WarpSession) async throws -> TransferID {
+            let id = try await s.send([src.url(name)], to: b.connectID)
+            return TransferID(peer: s.connectID, key: id.key)
+        }
+
+        let a1 = try await send("a1.txt", from: a)
+        try await Self.until("a1 taken") { await state(a1) == .finished }
+        let c1 = try await send("c1.txt", from: c)
+        try await Self.until("c1 offered") { await state(c1) == .waitingForPermission }
+
+        await b.setAutoAcceptPeers([c.connectID])
+        let c2 = try await send("c2.txt", from: c)
+        try await Self.until("c2 taken") { await state(c2) == .finished }
+        let a2 = try await send("a2.txt", from: a)
+        try await Self.until("a2 offered") { await state(a2) == .waitingForPermission }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(await state(a2) == .waitingForPermission)
+        #expect(await state(c1) == .waitingForPermission)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: bDownloads.path).sorted() == ["a1.txt", "c2.txt"])
+        #expect(await b.currentConfiguration().autoAccept == false)
+
+        await a.stop()
+        await c.stop()
+        await b.stop()
+    }
+
     /// Auto-accept with overwrite on runs only when no offered name is taken, so it never agreed
     /// to replace anything. A file that takes the name before the accept runs is the user's.
     @Test func autoAcceptNeverReplacesAFile() async throws {
