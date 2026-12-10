@@ -124,14 +124,15 @@ extension SheetSendSuites.FileSendTests {
             try await Task.sleep(for: .seconds(2))
             #expect(await f.incoming().count == 1)
 
-            // Try Again: a new attempt, under a new key: a second offer reaches the receiver.
-            let again = try f.makeSend(job, keeping: Self.keeps(settingOn: false)) { $0.stall = .seconds(2) }
-            let running = Task { await again.run() }
-            try await until("a second offer") { await f.incoming().count == 2 }
+            // Try Again: a new attempt, under a new key: a second offer reaches the receiver, and
+            // the receiver pulls it although its channel to the first session is dead
+            // (`WarpSession.peerAskedForDuplex` replaces it).
+            let again = try f.makeSend(job, keeping: Self.keeps(settingOn: false)) { $0.stall = .seconds(5) }
+            let second = await again.run()
             let rows = await f.incoming()
+            #expect(rows.count == 2)
             #expect(Set(rows.map(\.id)).count == 2)
-            again.cancel()
-            _ = await running.value
+            #expect(second.outcome == .sent)
             expectLetGo(f)
         }
     }

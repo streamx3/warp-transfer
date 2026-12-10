@@ -471,12 +471,26 @@ extension WarpSession {
 
     /// The peer is asking whether we have a channel to it. If we have never heard of it, it
     /// found us first: look for it in discovery so we start connecting while it waits.
-    func peerAskedForDuplex(_ ident: String, remote: String) {
+    ///
+    /// A peer we hold as online that asks again is connecting to us anew: it may have restarted
+    /// on the same address and ports (an iOS share sheet's next session does), and our channel
+    /// to its old server is then dead until `monitor` notices, up to half a minute, while it
+    /// already sends offers we would pull over that channel and fail at once. So the channel is
+    /// checked before the answer, and a dead one replaced: the peer waits for the new one.
+    func peerAskedForDuplex(_ ident: String, remote: String) async {
         let id = ConnectID(rawValue: ident)
         if peerTable[id] == nil, let service = discovery?.current(id), service.isUsable {
             discovered(service)
         } else if let r = peerTable[id], case .unreachable = r.snapshot.state {
             restartConnection(id)
+        } else if let r = peerTable[id], r.snapshot.state == .online, let link = r.link {
+            let generation = r.generation
+            let me = caller()
+            if (try? await link.warp.ping(me, options: .timeout(.seconds(2)))) == nil,
+               let now = peerTable[id], now.generation == generation {
+                log("\(now.snapshot.title) is connecting again and our channel to it no longer answers; reconnecting.")
+                restartConnection(id)
+            }
         }
     }
 
