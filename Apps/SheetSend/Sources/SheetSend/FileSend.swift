@@ -231,6 +231,10 @@ public final class FileSend: Sendable {
         public var job: OutboxJob
         /// An offer went out, or may have.
         public var offered: Bool
+        /// The payload bytes the receiver pulled before the share settled, in offer order (the
+        /// last count the core reported, before compression). Bytes handed to gRPC, not yet
+        /// known to have arrived: `FileSendEnding.remainingFiles` allows for those in flight.
+        public var pulledBytes: UInt64 = 0
 
         /// The share is the app's to send now: in ready/, or left for its takeover.
         public var isForTheApp: Bool {
@@ -289,6 +293,9 @@ public final class FileSend: Sendable {
         var registrationError: String?
         var networkWantedSeen = false
         var leaseStage = SheetLease.Stage.connecting
+        /// This device's address on the way to the receiver, once online: the one the pull runs
+        /// over. An address change that keeps it cuts nothing (`watch`).
+        var boundAddress: IPAddress?
         var tasks: [Task<Void, Never>] = []
         var tasksClosed = false
     }
@@ -563,6 +570,9 @@ public final class FileSend: Sendable {
             try? await Task.sleep(for: .milliseconds(25))
         }
         note("online")
+        let bound = Self.localAddress(toward: route.address, port: route.authPort)
+        control.withLock { $0.boundAddress = bound }
+        note("bound to \(bound.map { "\($0)" } ?? "an unknown address")")
         await step(.online)
         guard !isOver else { return }
         if let text { return await sendText(text, on: session) }
@@ -747,9 +757,9 @@ public final class FileSend: Sendable {
             }
             own.observer?.cancel()
             own.observer = nil
-            let offered = control.withLock { $0.offered }
+            let (offered, pulled) = control.withLock { ($0.offered, $0.progress.bytes) }
             let result = Result(outcome: outcome, placement: placement, reason: reason,
-                                job: job, offered: offered)
+                                job: job, offered: offered, pulledBytes: pulled)
             own.finished = result
             return result
         }
@@ -961,6 +971,13 @@ public final class FileSend: Sendable {
             for await change in session.addressChanges {
                 guard let self, !Task.isCancelled else { return }
                 self.note("addresses changed: \(change.joined(separator: ", "))")
+                // Only the address the session talks to the receiver on matters: cellular and
+                // IPv6 temporary addresses come and go without touching it (2026-12-11).
+                if let mine = self.control.withLock({ $0.boundAddress }),
+                   change.contains(where: { IPAddress($0) == mine }) {
+                    self.note("ours (\(mine)) is still there: nothing to do")
+                    continue
+                }
                 self.handOff(.addressChanged)
             }
         }
@@ -1023,7 +1040,7 @@ public final class FileSend: Sendable {
         case .cancelledByReceiver:
             settle(.declined, .declined)
         case .stoppedByReceiver:
-            settle(.new, isPulling ? .pullFailed("stopped by the receiver") : .offerFailed("stopped by the receiver"))
+            settle(.new, isPulling ? .pullFailed(Self.receiverStopped) : .offerFailed(Self.receiverStopped))
         case .failed(let why):
             settle(.new, isPulling ? .pullFailed(why) : .offerFailed(why))
         case .calculating, .waitingForPermission, .transferring, .cancelledBySender, .stoppedBySender:
@@ -1153,6 +1170,7 @@ public final class FileSend: Sendable {
             // piece handed to gRPC before the cut makes it "Not confirmed; it may have arrived."
             // rather than "Not sent completely.", and a pull that finished first is settled so.
             if let snapshot = await session.transfers().first(where: { $0.id == id }) {
+                control.withLock { $0.progress.bytes = max($0.progress.bytes, snapshot.bytesTransferred) }
                 if snapshot.allWritten { gate.markAllWritten() }
                 if state == .finished { observe(snapshot) }
             }
@@ -1235,6 +1253,47 @@ public final class FileSend: Sendable {
 
     static func describe(_ error: any Error) -> String {
         (error as? any LocalizedError)?.errorDescription ?? String(describing: error)
+    }
+
+    /// `Reason.pullFailed`'s text when the receiver stopped the pull: never resent by itself.
+    static let receiverStopped = "stopped by the receiver"
+
+    /// The local address the system would use to reach `address`: a UDP socket's connect sends
+    /// nothing, and `getsockname` then names the source address of the route. nil if there is
+    /// no route (no network) or `address` is not an IP address.
+    static func localAddress(toward address: String, port: UInt16) -> IPAddress? {
+        let host = address.hasPrefix("[") && address.hasSuffix("]") ? String(address.dropFirst().dropLast()) : address
+        var hints = addrinfo()
+        hints.ai_flags = AI_NUMERICHOST
+        hints.ai_socktype = SOCK_DGRAM
+        var info: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, String(port), &hints, &info) == 0, let first = info else { return nil }
+        defer { freeaddrinfo(info) }
+        let fd = socket(first.pointee.ai_family, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        guard connect(fd, first.pointee.ai_addr, first.pointee.ai_addrlen) == 0 else { return nil }
+        var storage = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let named = withUnsafeMutablePointer(to: &storage) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+        }
+        guard named == 0 else { return nil }
+        let family = Int32(storage.ss_family)
+        return withUnsafePointer(to: &storage) { pointer -> IPAddress? in
+            switch family {
+            case AF_INET:
+                return pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                    withUnsafeBytes(of: sin.pointee.sin_addr) { IPAddress(bytes: Array($0)) }
+                }
+            case AF_INET6:
+                return pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
+                    withUnsafeBytes(of: sin6.pointee.sin6_addr) { IPAddress(bytes: Array($0)) }
+                }
+            default:
+                return nil
+            }
+        }
     }
 
     // MARK: Tests

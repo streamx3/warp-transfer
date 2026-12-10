@@ -197,6 +197,11 @@ final class ShareModel {
     @ObservationIgnored private var retryCancelled = false
     /// "Try Again" was tapped.
     @ObservationIgnored private var tryAgainTapped = false
+    /// Wi-Fi or wired Ethernet (owner, 2026-12-11): the sheet does not dial while it is down.
+    @ObservationIgnored private let localNetwork = LocalNetworkWatch()
+    /// Automatic resends of this share after a pull cut by the network
+    /// (`FileSendEnding.maxAutoResends`).
+    @ObservationIgnored private var autoResends = 0
     /// "Send from Warp Transfer" was tapped and the app is being opened.
     private(set) var openingApp = false
     /// The app opened for this share: the share is the app's from now on (`appOpened`).
@@ -525,11 +530,21 @@ final class ShareModel {
     /// (an iPad). Each pass reads every input fresh: the app may have come or gone, and another
     /// sheet may be sending.
     private func deliverFiles(root: URL) async {
+        localNetwork.start()
         while !closed, !committed, !attempts.isOver {
             if appRequested {
                 // "Send from Warp Transfer": the app has opened.
                 guard attempts.finish() else { return }
                 return await commitToApp()
+            }
+            if !localNetwork.isUp {
+                // No Wi-Fi or wired network: nothing is dialled (not over cellular or a VPN), and
+                // the next attempt starts the moment it is back.
+                Diagnostics.log.notice("route files: no local network, waiting for it")
+                let network = localNetwork
+                guard await waitInSheet(message: Self.waitingForWiFi, every: .seconds(86_400),
+                                        until: { network.isUp }) else { return }
+                continue
             }
             refreshPeers()
             var identity = IdentityFile(root: root).read()
@@ -653,7 +668,10 @@ final class ShareModel {
     /// The sheet waits `interval` with `message` on screen (Cancel drops the share), then the
     /// caller tries again. False if the share ended meanwhile: cancelled, the user left (rule A:
     /// `leaveKept`), or settled elsewhere (the expiry, a hand-off that could not wait).
-    private func waitInSheet(message: String, every interval: Duration) async -> Bool {
+    /// `until`: the wait also ends (true) as soon as it holds. Without it, the wait also ends
+    /// when the local network goes down, so that the caller waits for it instead.
+    private func waitInSheet(message: String, every interval: Duration,
+                             until ready: (() -> Bool)? = nil) async -> Bool {
         guard beginKeeping() else { return false }
         let device = chosenDevice
         let waiting = Phase.retrying(device: device, message: message)
@@ -678,8 +696,39 @@ final class ShareModel {
                 return false
             }
             if ContinuousClock.now >= deadline { return true }
+            if let ready {
+                if ready() { return true }
+            } else if !localNetwork.isUp {
+                return true
+            }
             try? await Task.sleep(for: .milliseconds(100))
         }
+    }
+
+    static let waitingForWiFi = "Waiting for Wi-Fi…"
+
+    /// Before a share whose pull reached the device is offered again (automatically or on Try
+    /// Again): only the top-level items the device did not have complete when it was cut
+    /// (`FileSendEnding.remainingFiles`), as upstream keeps the ones it finished. True if
+    /// something is left to send; false once every item is complete, which ends the share as
+    /// sent.
+    private func keepUnfinished(after result: FileSend.Result, peer: PeerEntry, device: String) -> Bool {
+        guard case .reached = result.outcome else { return true }
+        let keeps = FileSendEnding.receiverKeepsCompletedItems(kind: peer.kind)
+        let remaining = FileSendEnding.remainingFiles(files, pulledBytes: result.pulledBytes, keepsCompleted: keeps)
+        Diagnostics.log.notice("""
+            files: \(result.pulledBytes) bytes pulled before the cut; \(remaining.count) of \(self.files.count) \
+            item(s) to send again (receiver keeps finished items: \(keeps))
+            """)
+        guard !remaining.isEmpty else {
+            guard attempts.finish() else { return false }
+            if let outbox { _ = try? outbox.remove(jobID, from: .staging) }
+            settled(device: device)
+            end(.sent(device: device))
+            return false
+        }
+        files = remaining
+        return true
     }
 
     /// The pull reached the device and did not finish: "Try Again" offers it again from the sheet
@@ -1198,9 +1247,12 @@ final class ShareModel {
         let result = await send.run { [weak self] update in
             Task { @MainActor in self?.apply(update, device: device) }
         }
-        let next = FileSendEnding.next(for: result, left: leaving.isSet)
+        let networkCut = FileSendEnding.isNetworkCut(
+            result, networkWasDown: localNetwork.wasDown(within: FileSendEnding.networkCutWindow))
+        let next = FileSendEnding.next(for: result, left: leaving.isSet, networkCut: networkCut,
+                                       resends: autoResends)
         let ends = switch next {
-        case .retry, .tryAgain: false
+        case .retry, .tryAgain, .resend: false
         case .ended, .left, .toApp: true
         }
         guard attempts.endAttempt(finishing: ends) else { return false }   // settled elsewhere
@@ -1238,12 +1290,19 @@ final class ShareModel {
             }
             return await waitInSheet(message: Self.lookingMessage(for: result.reason, device: device),
                                      every: DirectFileLimits.retryEvery)
+        case .resend:
+            // Cut by the network (owner, 2026-12-11): offered again by itself once the local
+            // network is up (the loop waits for it), under a new key, with only what is missing.
+            autoResends += 1
+            Diagnostics.log.notice("files: cut by the network; automatic resend \(self.autoResends)")
+            return keepUnfinished(after: result, peer: peer, device: device)
         case .tryAgain:
             let message: String = switch result.outcome {
             case .reached(true, false): "Not confirmed by \(device). It may have arrived."
             default: "Not sent completely to \(device)."
             }
-            return await offerTryAgain(message: message)
+            guard await offerTryAgain(message: message) else { return false }
+            return keepUnfinished(after: result, peer: peer, device: device)
         }
     }
 
@@ -1753,6 +1812,7 @@ final class ShareModel {
     private func stopTasks() {
         heartbeatTask?.cancel()
         stopProgressUpdates()
+        localNetwork.cancel()
     }
 
     private var isSending: Bool {

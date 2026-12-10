@@ -458,7 +458,8 @@ extension SheetSendSuites {
             }
         }
 
-        /// An address change while waiting (`addressChanges`) hands the share off.
+        /// An address change while waiting (`addressChanges`) that takes the session's own address
+        /// to the receiver hands the share off.
         @Test func anAddressChangeHandsOff() async throws {
             try await withFixture(autoAccept: false) { f in
                 let job = try f.stage()
@@ -467,7 +468,8 @@ extension SheetSendSuites {
                 let running = Task { await send.run { updates.add($0) } }
                 try await until("waiting for Accept") { updates.sawWaiting }
                 let session = try #require(send.sessionForTest)
-                await session.setCurrentAddressesForSheetTest { [IPAddress("127.0.0.1")!, IPAddress("10.9.8.7")!] }
+                // 127.0.0.1, the address the session reaches the receiver from, is gone.
+                await session.setCurrentAddressesForSheetTest { [IPAddress("10.9.8.7")!] }
                 await session.restartIfAddressesChanged()
                 let result = await running.value
                 #expect(result.outcome == .new)

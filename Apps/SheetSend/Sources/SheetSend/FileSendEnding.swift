@@ -3,6 +3,10 @@
 // Part of Warp Transfer, a third-party, Warpinator-compatible app.
 // Not affiliated with Linux Mint or the Warpinator developers.
 
+import Foundation
+import OutboxKit
+import WarpCore
+
 /// How a send of files from the sheet ends: the sheet's last screen, and the notification it
 /// leaves for a share the app now has (vault 18.10, step 2, flow step 9). Pure, so that what the
 /// user reads follows the job: the notification never says less or more than job.json does, and
@@ -112,6 +116,11 @@ public enum FileSendEnding {
         /// The pull reached the receiver (or the reason is not one to retry by itself): offered
         /// again only on the user's Try Again.
         case tryAgain
+        /// The pull was cut by the network (`isNetworkCut`): offered again from the sheet by
+        /// itself once the local network is up, under a new key, with only the items the receiver
+        /// did not have complete (`remainingFiles`). At most `maxAutoResends` times per share;
+        /// then Try Again (owner, 2026-12-11).
+        case resend
         /// Kept, but the sheet cannot send it at all (no group code, no ports), or the app asked
         /// for its ports while the sheet is still on screen (an iPad with the app in front): to the
         /// app, as before.
@@ -125,15 +134,18 @@ public enum FileSendEnding {
         case app
     }
 
-    /// `Next` for `result`. `left`: the sheet saw its host leave since the send began. Pure.
-    public static func next(for result: FileSend.Result, left: Bool) -> Next {
+    /// `Next` for `result`. `left`: the sheet saw its host leave since the send began.
+    /// `networkCut`: `isNetworkCut` for the result; `resends`: the automatic resends this share
+    /// has had. Pure.
+    public static func next(for result: FileSend.Result, left: Bool, networkCut: Bool = false,
+                            resends: Int = 0) -> Next {
         guard result.placement == .restaged else { return .ended }
         if left || isLeave(result.reason) { return .left }
         switch result.outcome {
         case .sent, .declined, .discarded:
             return .ended
         case .reached:
-            return .tryAgain
+            return networkCut && resends < maxAutoResends ? .resend : .tryAgain
         case .new:
             switch result.reason {
             case .unreachable, .notOnline, .offerFailed, .bindFailed, .handOff(.addressChanged),
@@ -162,6 +174,68 @@ public enum FileSendEnding {
             }
         default: false
         }
+    }
+
+    // MARK: Resending after a network cut (owner, 2026-12-11)
+
+    /// Automatic resends per share; after that, Try Again.
+    public static let maxAutoResends = 3
+
+    /// A stall or a pull failure this long after the local network came back still counts as
+    /// the network's.
+    public static let networkCutWindow: Duration = .seconds(10)
+
+    /// Bytes that may have been handed to gRPC but not written by the receiver when a pull is
+    /// cut: its HTTP/2 stream window plus both TCP buffers. An item counts as complete only once
+    /// this much more has gone out after its last byte, so that an item cut short is never
+    /// skipped: at worst one completed item is sent again.
+    public static let inFlightAllowance: UInt64 = 32 << 20
+
+    /// Whether a pull was cut by the network rather than by a person or the receiver: the
+    /// session's address on the way to the receiver went (`HandOff.addressChanged`), or it
+    /// stalled or failed while the local network was down or within `networkCutWindow` after
+    /// (`networkWasDown`). Never a stop by the user or the receiver, a decline, the host leaving,
+    /// a pull every piece of which went out (it may have arrived), or a receiver's own error.
+    public static func isNetworkCut(_ result: FileSend.Result, networkWasDown: Bool) -> Bool {
+        guard case .reached(allWritten: false, stopped: false) = result.outcome else { return false }
+        switch result.reason {
+        case .handOff(.addressChanged): return true
+        case .stalled: return networkWasDown
+        case .pullFailed(let why): return networkWasDown && why != FileSend.receiverStopped
+        default: return false
+        }
+    }
+
+    /// The top-level items to offer again after a cut: those not complete when it came, in order.
+    /// Upstream Warpinator removes only the top-level item it was writing when a transfer is cut
+    /// and keeps those finished before it (remote.py report_receive_error, transfers.py
+    /// clean_current_top_dir_file), so those are not sent again. An item is complete when every
+    /// byte of it (of everything in it, for a folder), plus `inFlight`, plus at least one more byte
+    /// was pulled: upstream removes the item its last piece named, which is still the finished
+    /// one until a piece of the next arrives. So the last item never counts as complete. A receiver
+    /// that keeps nothing of a cut transfer (`keepsCompleted` false: our own apps) gets every item
+    /// again. Empty when every item is complete (not reached while the receiver may still be
+    /// writing the last one): the share is sent.
+    public static func remainingFiles(_ files: [OutboxJob.File], pulledBytes: UInt64, keepsCompleted: Bool,
+                                      inFlight: UInt64 = inFlightAllowance) -> [OutboxJob.File] {
+        guard keepsCompleted else { return files }
+        var end: UInt64 = 0
+        for (index, file) in files.enumerated() {
+            end += file.bytes
+            let (needed, overflow) = end.addingReportingOverflow(inFlight)
+            if overflow || needed >= pulledBytes { return Array(files[index...]) }
+        }
+        return []
+    }
+
+    /// Whether the receiver keeps the top-level items it finished when a transfer is cut. Our own
+    /// apps do not: `IncomingWriter` writes into a hidden staging folder and removes all of it on
+    /// a cut (`abort()`). They are the ones that state an Apple device type (`DeviceKind`; `kind`
+    /// is `PeerEntry.kind`, its label); every other receiver is taken to behave as upstream.
+    public static func receiverKeepsCompletedItems(kind: String?) -> Bool {
+        guard let kind, !kind.isEmpty else { return true }
+        let ours = DeviceKind.allCases.filter { ![.linux, .windows, .android].contains($0) }.map(\.label)
+        return !ours.contains(kind)
     }
 
     /// The notification for a share dropped because the sheet closed before it was sent.
