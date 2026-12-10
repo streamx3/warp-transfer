@@ -797,7 +797,9 @@ final class ShareModel {
             lookupTask = nil
             let shown = found ?? "nothing"
             Diagnostics.log.notice("lookup \(hostname, privacy: .public).local: \(shown, privacy: .public) (stored \(stored, privacy: .public))")
-            if let found, found != stored {
+            // A loopback or link-local answer is never the device (the Simulator resolves its own
+            // Mac's name to 127.0.0.1).
+            if let found, found != stored, !Self.isLocalOnly(found) {
                 resolvedAddress = (peer: id, address: found)
             } else {
                 resolvedAddress = nil
@@ -805,15 +807,25 @@ final class ShareModel {
         }
     }
 
-    /// `route` with the looked-up address, if it differs for this device.
+    /// `route` with the looked-up address, if it differs for this device. Used for one attempt
+    /// only: the next one goes back to the stored address (and a failure looks the name up
+    /// again), so a wrong answer never hides the address the app knows.
     private func withResolved(_ route: DirectRoute, peer: String) -> DirectRoute {
         guard let resolved = resolvedAddress, resolved.peer == peer, resolved.address != route.address else {
             return route
         }
+        resolvedAddress = nil
         Diagnostics.log.notice("trying the looked-up address \(resolved.address, privacy: .public)")
         var route = route
         route.address = resolved.address
         return route
+    }
+
+    /// Loopback, unspecified or link-local: an address no other device answers on.
+    static func isLocalOnly(_ address: String) -> Bool {
+        let a = address.lowercased()
+        return a.hasPrefix("127.") || a == "0.0.0.0" || a.hasPrefix("169.254.")
+            || a == "::1" || a == "::" || a.hasPrefix("fe80:")
     }
 
     /// `ShareRouting.routeFiles` for this share, with the lease read now.
@@ -1970,7 +1982,8 @@ final class ShareModel {
                     self.lookedLong = true
                 }
             }
-        case .retrying, .connecting, .sending, .committing:
+        case .retrying, .connecting, .sending, .committing, .settling:
+            // Each attempt ends settling: still looking.
             break
         default:
             lookingSince = nil
