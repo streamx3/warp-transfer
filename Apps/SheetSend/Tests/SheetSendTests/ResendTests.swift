@@ -13,7 +13,10 @@ import Testing
 extension SheetSendSuites.FileSendTests {
     /// Three items, the pull cut by the network after the first two went out: the share is kept,
     /// `next` resends it, and the resend offers only the third item, under a new key, once.
-    @Test func aCutMultiItemShareResendsOnlyTheUnfinishedItemsOnce() async throws {
+    /// Sent whole again instead (`resendAll`: a compressed share, a sender that does not know the
+    /// receiver keeps them, a Retry), our receiver replaces the copies the cut kept: no "a (1).bin".
+    @Test(arguments: [false, true])
+    func aCutMultiItemShareResendsOnlyTheUnfinishedItemsOnce(resendAll: Bool) async throws {
         try await withFixture(autoAccept: true) { f in
             // During the first pull the receiver takes a piece every 300 ms, so that the sender's
             // window opens now and then and it reports progress; once it has reported a.bin and
@@ -64,9 +67,9 @@ extension SheetSendSuites.FileSendTests {
 
             // What upstream keeps (a.bin and b.bin) is not offered again. No allowance for bytes
             // in flight here, to check the arithmetic; the sheet uses `inFlightAllowance`.
-            let remaining = FileSendEnding.remainingFiles(files, pulledBytes: cut.pulledBytes, keepsCompleted: true,
-                                                          inFlight: 0)
-            #expect(remaining.map(\.name) == ["c.bin"])
+            let remaining = resendAll ? files
+                : FileSendEnding.remainingFiles(files, pulledBytes: cut.pulledBytes, keepsCompleted: true, inFlight: 0)
+            #expect(remaining.map(\.name) == (resendAll ? ["a.bin", "b.bin", "c.bin"] : ["c.bin"]))
             var again = job
             again.payload = .files(remaining)
             let second = await (try f.makeSend(again, keeping: Self.keeps(settingOn: false))).run()
@@ -83,7 +86,7 @@ extension SheetSendSuites.FileSendTests {
             let rows = await f.incoming()
             #expect(rows.count == 2)
             #expect(Set(rows.map(\.id)).count == 2)
-            #expect(rows.first { $0.state == .finished }?.topLevelNames == ["c.bin"])
+            #expect(rows.first { $0.state == .finished }?.topLevelNames == remaining.map(\.name))
             #expect(f.outbox.place(of: job.id) == nil)
             expectLetGo(f)
         }

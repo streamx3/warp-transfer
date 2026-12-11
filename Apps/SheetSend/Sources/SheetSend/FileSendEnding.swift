@@ -213,11 +213,12 @@ public enum FileSendEnding {
     /// byte of it (of everything in it, for a folder), plus `inFlight`, plus at least one more byte
     /// was pulled: upstream removes the item its last piece named, which is still the finished
     /// one until a piece of the next arrives. So the last item never counts as complete. A receiver
-    /// that may keep nothing of a cut transfer (`keepsCompleted` false: our own apps, or one of
+    /// that may keep nothing of a cut transfer (`keepsCompleted` false: older builds of our own apps, or one of
     /// unknown kind) gets every item again. So does a pull that offered zlib (`compressed`): `pulledBytes` counts bytes before
     /// compression, while what is in flight is bounded in bytes on the wire, so no allowance
     /// covers it; upstream removes an existing item before receiving it again
-    /// (transfers.py clean_existing_files), so this makes no second copy. Empty when every item
+    /// (transfers.py clean_existing_files), and our own receiver replaces the copy a cut of the
+    /// same sender kept (`IncomingWriter.replaceable`), so this makes no second copy. Empty when every item
     /// is complete (not reached while the receiver may still be writing the last one): the share
     /// is sent.
     public static func remainingFiles(_ files: [OutboxJob.File], pulledBytes: UInt64, keepsCompleted: Bool,

@@ -793,7 +793,7 @@ extension WarpSession {
         let job = ReceiveJob(id: id, link: link, ref: ref, destination: configuration.downloadDirectory,
                              names: offer.topLevelNames, count: offer.itemTotal, bytes: offer.byteTotal,
                              decompress: agreed, overwrite: revision == nil && configuration.overwriteExisting,
-                             stop: t.stop)
+                             replaceable: keptFromCuts[id.peer] ?? [], stop: t.stop)
         t.transferStarted = Date()
         setTransferState(t, .transferring)
         t.task = Task { [weak self] in await self?.runReceive(job) }
@@ -825,6 +825,7 @@ extension WarpSession {
         let bytes: UInt64
         let decompress: Bool
         let overwrite: Bool
+        let replaceable: [IncomingWriter.KeptItem]
         let stop: StopFlag
     }
 
@@ -839,7 +840,7 @@ extension WarpSession {
                 let writer = try IncomingWriter(destination: job.destination, opKey: job.id.key,
                                                 topLevelNames: job.names, expectedCount: job.count,
                                                 offeredBytes: job.bytes, decompress: job.decompress,
-                                                overwrite: job.overwrite)
+                                                overwrite: job.overwrite, replaceable: job.replaceable)
                 do {
                     var lastReport = ContinuousClock.now
                     for try await piece in response.messages {
@@ -861,6 +862,7 @@ extension WarpSession {
                     return try writer.finish(isStopped: { job.stop.isSet })
                 } catch {
                     kept.urls.withLock { $0 = writer.abort() }
+                    kept.placed.withLock { $0 = writer.placed }
                     throw error
                 }
             })
@@ -868,10 +870,19 @@ extension WarpSession {
             result = .failure(error)
         }
         await receiveEnded(job, result, kept: kept.urls.withLock { $0 })
+        await rememberKept(job.id.peer, kept.placed.withLock { $0 })
     }
 
     final class KeptItems: Sendable {
         let urls = Mutex<[URL]>([])
+        let placed = Mutex<[IncomingWriter.KeptItem]>([])
+    }
+
+    /// After a receive from `peer`: forgets the kept items replaced or changed since, and adds
+    /// `placed`, the items a cut of it left in place.
+    func rememberKept(_ peer: ConnectID, _ placed: [IncomingWriter.KeptItem]) {
+        let kept = (keptFromCuts[peer] ?? []).filter(\.isStillThere) + placed
+        keptFromCuts[peer] = kept.isEmpty ? nil : Array(kept.suffix(1000))
     }
 
     /// Whether `job` is the one `t` runs now. A record gets a new stop flag, and so a new job,

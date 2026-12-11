@@ -9,7 +9,9 @@ import WarpWire
 /// into place only when the stream ends cleanly, or, for the top-level items finished before
 /// it, when it is cut (`abort()`). Existing files are never deleted because of
 /// an offer: if a name is taken, the new item is saved under a unique name, or (when the user
-/// chose overwrite) the old item is moved to the Trash where the platform has one.
+/// chose overwrite) the old item is moved to the Trash where the platform has one. The one
+/// exception is an item an earlier cut of the same sender kept (`replaceable`), still untouched:
+/// the complete item that arrives again replaces it.
 ///
 /// Checks applied (see the spec's receiver-hardening list):
 /// - paths: relative, `/`-separated, no empty / `.` / `..` components, each component a legal
@@ -181,9 +183,47 @@ final class IncomingWriter {
     private var stoppedInFinish = false
     /// Items are being moved into place; whatever happens next, nothing more is moved.
     private var moving = false
+    /// Items an earlier cut transfer of the same sender kept here, by offered top-level name:
+    /// an item that arrives again replaces its kept copy instead of being saved beside it.
+    private let replaceable: [String: KeptItem]
+    /// Every item moved into place so far, as `replaceable` takes it.
+    private(set) var placed: [KeptItem] = []
+
+    /// A top-level item moved into place, under `savedName` in `folder`; `inode` and `mtime`
+    /// say whether the entry under that name is still that item, untouched since.
+    struct KeptItem: Sendable, Equatable {
+        let offeredName: String
+        let folder: String
+        let savedName: String
+        let inode: Inode
+        let mtime: Int
+
+        /// Whether the entry `savedName` in the folder `dirFD` is still this item.
+        func matches(in dirFD: Int32) -> Bool {
+            guard let path = try? IncomingWriter.fsPath(savedName) else { return false }
+            var st = stat()
+            return fstatat(dirFD, path, &st, AT_SYMLINK_NOFOLLOW) == 0 && Self(offeredName, folder, savedName, st) == self
+        }
+
+        init(_ offeredName: String, _ folder: String, _ savedName: String, _ st: stat) {
+            self.offeredName = offeredName
+            self.folder = folder
+            self.savedName = savedName
+            inode = Inode(st)
+            mtime = Int(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int(st.st_mtimespec.tv_nsec)
+        }
+
+        /// Whether it is still there, untouched (`matches`), looked up by path.
+        var isStillThere: Bool {
+            let dfd = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard dfd >= 0 else { return false }
+            defer { close(dfd) }
+            return matches(in: dfd)
+        }
+    }
 
     init(destination: URL, opKey: UInt64, topLevelNames: [String], expectedCount: UInt64,
-         offeredBytes: UInt64, decompress: Bool, overwrite: Bool,
+         offeredBytes: UInt64, decompress: Bool, overwrite: Bool, replaceable: [KeptItem] = [],
          linkBudget: Int = ReceivedTree.resolutionBudget,
          trackingBudget: Int = IncomingWriter.maxTrackedBytes) throws(Rejection) {
         for name in topLevelNames where !PathRules.isValidComponent(name) {
@@ -200,6 +240,8 @@ final class IncomingWriter {
         self.byteBudget = offeredBytes + Self.byteSlack
         self.decompress = decompress
         self.overwrite = overwrite
+        self.replaceable = Dictionary(replaceable.filter { $0.folder == destination.path }.map { ($0.offeredName, $0) },
+                                      uniquingKeysWith: { _, last in last })
         self.linkBudget = linkBudget
         self.trackingBudget = trackingBudget
         let tag = String(UInt64.random(in: 0...UInt64.max), radix: 36)
@@ -502,6 +544,11 @@ final class IncomingWriter {
             guard let spelling = arrivedAs[name], let source = try? Self.fsPath(spelling) else { continue }
             var st = stat()
             guard fstatat(stagingFD, source, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+            if let kept = replaceable[name], kept.matches(in: destinationFD), let path = try? Self.fsPath(kept.savedName) {
+                // The copy an earlier cut of this sender kept, untouched since: this one replaces
+                // it, as upstream removes a resent item before receiving it (src/transfers.py:189-193).
+                _ = Self.removeEntry(path, in: destinationFD)
+            }
             if overwrite, let existing = Self.existingSpelling(of: name, in: destinationFD, among: before) {
                 let target = existing.withUnsafeBufferPointer {
                     URL(fileURLWithFileSystemRepresentation: $0.baseAddress!, isDirectory: false, relativeTo: folder)
@@ -521,6 +568,9 @@ final class IncomingWriter {
             }
             let savedName = try moveIntoPlace(source, as: name)
             saved.append(destination.appendingPathComponent(savedName))
+            if let path = try? Self.fsPath(savedName), fstatat(destinationFD, path, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+                placed.append(KeptItem(name, destination.path, savedName, st))
+            }
         }
     }
 

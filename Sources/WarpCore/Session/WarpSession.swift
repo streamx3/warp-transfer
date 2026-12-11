@@ -66,6 +66,9 @@ public actor WarpSession {
     // Peers and transfers
     var peerTable: [ConnectID: PeerRecord] = [:]
     var transferTable: [TransferID: TransferRecord] = [:]
+    /// The items cut receives from each peer kept in place (`IncomingWriter.abort()`), still
+    /// untouched: the same items arriving again from that peer replace them (`IncomingWriter.replaceable`).
+    var keptFromCuts: [ConnectID: [IncomingWriter.KeptItem]] = [:]
     var notes: [TextNote] = []
     var lastOpKey: UInt64 = 0
     /// The last generation handed to a peer's connection attempt (`nextGeneration`).

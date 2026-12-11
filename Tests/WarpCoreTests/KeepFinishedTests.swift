@@ -124,6 +124,63 @@ import WarpWire
         #expect(try FileManager.default.destinationOfSymbolicLink(atPath: s.url("dest/a/ok").path) == "f")
     }
 
+    func cutAfterB(_ s: Scratch) throws -> [IncomingWriter.KeptItem] {
+        let w = try writer(s, names: ["a", "b", "c"])
+        try w.receive(piece("a", data: Data("A".utf8)))
+        try w.receive(piece("b", 2))
+        try w.receive(piece("b/one.txt", data: Data("one".utf8)))
+        try w.receive(piece("c", data: Data("C-half".utf8)))
+        w.abort()
+        return w.placed
+    }
+
+    func resend(_ s: Scratch, _ kept: [IncomingWriter.KeptItem]) throws {
+        let w = try IncomingWriter(destination: s.url("dest"), opKey: 12, topLevelNames: ["a", "b", "c"],
+                                   expectedCount: 4, offeredBytes: 1 << 20, decompress: false,
+                                   overwrite: false, replaceable: kept)
+        try w.receive(piece("a", data: Data("A".utf8)))
+        try w.receive(piece("b", 2))
+        try w.receive(piece("b/one.txt", data: Data("one".utf8)))
+        try w.receive(piece("c", data: Data("C-whole".utf8)))
+        _ = try w.finish()
+    }
+
+    /// A resend of a cut transfer (the whole share again, a retry) replaces the copies the cut
+    /// kept instead of saving "a (1)" beside them, as upstream removes them before receiving.
+    @Test func resendReplacesTheKeptCopies() throws {
+        let s = try Scratch()
+        let kept = try cutAfterB(s)
+        #expect(kept.map(\.savedName) == ["a", "b"])
+        #expect(try ls(s) == ["a", "b"])
+        try resend(s, kept)
+        #expect(try ls(s) == ["a", "b", "c"])
+        #expect(try ls(s, "dest/b") == ["one.txt"])
+        #expect(try String(contentsOf: s.url("dest/c"), encoding: .utf8) == "C-whole")
+        #expect(kept.allSatisfy { !$0.isStillThere })
+    }
+
+    /// Kept under "a (1)" beside the user's own "a": the resend replaces "a (1)", never "a".
+    @Test func resendReplacesOnlyTheKeptCopy() throws {
+        let s = try Scratch()
+        try s.write("dest/a", Data("users own".utf8))
+        let kept = try cutAfterB(s)
+        #expect(kept.map(\.savedName) == ["a (1)", "b"])
+        try resend(s, kept)
+        #expect(try ls(s) == ["a", "a (1)", "b", "c"])
+        #expect(try String(contentsOf: s.url("dest/a"), encoding: .utf8) == "users own")
+    }
+
+    /// A kept copy changed since is the user's now: the resend is saved beside it.
+    @Test func changedKeptCopyIsNotReplaced() throws {
+        let s = try Scratch()
+        let kept = try cutAfterB(s)
+        try Data("edited".utf8).write(to: s.url("dest/a"))
+        #expect(!kept[0].isStillThere && kept[1].isStillThere)
+        try resend(s, kept)
+        #expect(try ls(s) == ["a", "a (1)", "b", "c"])
+        #expect(try String(contentsOf: s.url("dest/a"), encoding: .utf8) == "edited")
+    }
+
     // MARK: The TXT key
 
     @Test func announcedAndRead() {
