@@ -491,7 +491,10 @@ struct AboutView: View {
             }
         }
         .formStyle(.grouped)
+        #if os(iOS)
+        // macOS: the Settings window's tab names the window; a title of its own fights the tab bar.
         .navigationTitle("About")
+        #endif
     }
 }
 
@@ -500,6 +503,27 @@ struct LogView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
+        #if os(macOS)
+        // In the Settings window the tabs are the toolbar: an item of the Log tab's own there
+        // (and a title of its own) put the tab bar's selection out of step with the pane shown.
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                copyButton
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            Divider()
+            lines
+        }
+        #else
+        lines
+            .toolbar { copyButton }
+            .navigationTitle("Log")
+        #endif
+    }
+
+    private var lines: some View {
         ScrollView {
             Text(model.logLines.joined(separator: "\n"))
                 .font(.caption.monospaced())
@@ -512,12 +536,12 @@ struct LogView: View {
                 ContentUnavailableView("Nothing Logged Yet", systemImage: "text.alignleft")
             }
         }
-        .toolbar {
-            Button("Copy Log", systemImage: "doc.on.doc") {
-                Platform.copyToPasteboard(model.logLines.joined(separator: "\n"))
-            }
-            .disabled(model.logLines.isEmpty)
+    }
+
+    private var copyButton: some View {
+        Button("Copy Log", systemImage: "doc.on.doc") {
+            Platform.copyToPasteboard(model.logLines.joined(separator: "\n"))
         }
-        .navigationTitle("Log")
+        .disabled(model.logLines.isEmpty)
     }
 }

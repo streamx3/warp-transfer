@@ -112,7 +112,7 @@ struct MacSettingsView: View {
                 SettingsScreen()
             }
             Tab("Log", systemImage: "text.alignleft") {
-                NavigationStack { LogView() }
+                LogView()
             }
             Tab("About", systemImage: "info.circle") {
                 AboutView()
