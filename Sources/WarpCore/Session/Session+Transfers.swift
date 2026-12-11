@@ -830,6 +830,8 @@ extension WarpSession {
 
     nonisolated func runReceive(_ job: ReceiveJob) async {
         let result: Result<IncomingWriter.Outcome, any Error>
+        // The items a cut kept (`IncomingWriter.abort()`).
+        let kept = KeptItems()
         let afterPiece = await self.afterPiece
         let metadata: Metadata = await self.startTransferUserAgent.map { ["user-agent": .string($0)] } ?? [:]
         do {
@@ -858,14 +860,18 @@ extension WarpSession {
                     await self.beforeFinish()
                     return try writer.finish(isStopped: { job.stop.isSet })
                 } catch {
-                    writer.abort()
+                    kept.urls.withLock { $0 = writer.abort() }
                     throw error
                 }
             })
         } catch {
             result = .failure(error)
         }
-        await receiveEnded(job, result)
+        await receiveEnded(job, result, kept: kept.urls.withLock { $0 })
+    }
+
+    final class KeptItems: Sendable {
+        let urls = Mutex<[URL]>([])
     }
 
     /// Whether `job` is the one `t` runs now. A record gets a new stop flag, and so a new job,
@@ -880,9 +886,19 @@ extension WarpSession {
     }
 
     /// Every receive job ends here, once, however it ended; only then is its record free again.
-    func receiveEnded(_ job: ReceiveJob, _ result: Result<IncomingWriter.Outcome, any Error>) async {
+    ///
+    /// `kept`: the items a cut saved (`IncomingWriter.abort()`); the state stays what the cut made
+    /// it, and the record lists them in `savedItems`, its failure reason saying how many.
+    func receiveEnded(_ job: ReceiveJob, _ result: Result<IncomingWriter.Outcome, any Error>,
+                      kept: [URL] = []) async {
         guard let t = transferTable[job.id], isCurrentJob(job, of: t) else { return }
         t.task = nil
+        defer { if !kept.isEmpty { emitTransfer(t) } }
+        if !kept.isEmpty {
+            t.snapshot.savedItems = kept
+            log("Kept \(kept.count) of \(job.names.count) items of \(t.snapshot.title) from a cut transfer")
+        }
+        let keptNote = kept.isEmpty ? "" : " (\(kept.count) of \(job.names.count) items saved)"
         switch result {
         case .success(let outcome):
             // Even if a stop arrived while the items were being moved into place: they are
@@ -893,9 +909,9 @@ extension WarpSession {
             // rejection then is only the stop showing (`IncomingWriter.Rejection.stopped`).
             return
         case .failure(let rejection as IncomingWriter.Rejection):
-            await receiveFailed(t, "Rejected incoming data: \(rejection)", tellPeer: true)
+            await receiveFailed(t, "Rejected incoming data: \(rejection)" + keptNote, tellPeer: true)
         case .failure(let error):
-            await receiveFailed(t, describe(error), tellPeer: !Self.isCancellation(error))
+            await receiveFailed(t, describe(error) + keptNote, tellPeer: !Self.isCancellation(error))
         }
     }
 

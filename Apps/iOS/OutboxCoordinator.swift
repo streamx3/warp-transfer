@@ -1292,6 +1292,8 @@ final class OutboxCoordinator {
                    isOnline: peer.state == .online)
         entry.machine = DeviceNames.machineLine(title: entry.title, host: entry.shownHost,
                                                 type: entry.kind.flatMap { $0.isEmpty ? nil : $0 })
+        // Only DNS-SD says it, so a snapshot of a device known only by address keeps what it said.
+        if !peer.isManual { entry.keepsFinishedItems = peer.keepsFinishedItems }
         // The raw host name: DirectRoute checks the certificate's CN against it.
         entry.hostname = TerminalText.sanitized(peer.hostname)
         if let address = peer.address {

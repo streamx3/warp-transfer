@@ -6,7 +6,8 @@ import WarpWire
 /// Writes an incoming StartTransfer stream to disk, treating every frame as hostile.
 ///
 /// Everything lands in a fresh hidden staging directory next to the destination and is moved
-/// into place only when the stream ends cleanly. Existing files are never deleted because of
+/// into place only when the stream ends cleanly, or, for the top-level items finished before
+/// it, when it is cut (`abort()`). Existing files are never deleted because of
 /// an offer: if a name is taken, the new item is saved under a unique name, or (when the user
 /// chose overwrite) the old item is moved to the Trash where the platform has one.
 ///
@@ -174,6 +175,12 @@ final class IncomingWriter {
     private var skippedLinks = 0
     private var droppedLinkRecords = 0
     private var lastTopLevel: String?
+    /// `finish()` has begun; `abort()` then keeps nothing unless the stop is what ended it.
+    private var finishing = false
+    /// `finish()` was ended by a stop (`Rejection.stopped`), with every link made and checked.
+    private var stoppedInFinish = false
+    /// Items are being moved into place; whatever happens next, nothing more is moved.
+    private var moving = false
 
     init(destination: URL, opKey: UInt64, topLevelNames: [String], expectedCount: UInt64,
          offeredBytes: UInt64, decompress: Bool, overwrite: Bool,
@@ -427,18 +434,14 @@ final class IncomingWriter {
     /// peer chooses how many there are), and just before anything is moved: a stop that
     /// arrived meanwhile is honoured, and the caller aborts.
     func finish(isStopped: () -> Bool = { false }) throws(Rejection) -> Outcome {
+        finishing = true
         try closeCurrent()
         try makeLinks()
-        // Children before parents, so a read-only folder does not block fixing its contents.
-        for entry in deferredDirAttrs.reversed() {
-            guard let relative = try? Self.fsPath(entry.path) else { continue }
-            let fd = openat(stagingFD, relative, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
-            guard fd >= 0 else { continue }
-            Self.applyAttributes(fd, mode: (entry.mode & 0o777) | 0o700, mtime: entry.mtime)
-            close(fd)
+        applyFolderAttributes()
+        if isStopped() {
+            stoppedInFinish = true
+            throw .stopped
         }
-        if isStopped() { throw .stopped }
-        let fm = FileManager.default
         var discarded = false
         if itemsReceived < expectedCount, let last = lastTopLevel, let spelling = arrivedAs[last] {
             // The stream stopped early. The item in progress may be cut off, and the protocol
@@ -455,6 +458,38 @@ final class IncomingWriter {
             discarded = true
         }
         var saved: [URL] = []
+        try moveStagedItems(into: &saved)
+        removeStaging()
+        closeDescriptors()
+        if itemsReceived < expectedCount {
+            warnings.append("Received \(itemsReceived) of \(expectedCount) items; the sender stopped early"
+                            + (discarded ? " and the incomplete item was discarded." : "."))
+        }
+        if skippedLinks > 0 {
+            warnings.append("Skipped \(skippedLinks) link(s) pointing outside the transfer.")
+        }
+        if droppedLinkRecords > 0 {
+            warnings.append("Skipped \(droppedLinkRecords) file(s) holding a link record that FAT, exFAT and SMB disks would follow.")
+        }
+        return Outcome(savedItems: saved, warnings: warnings, itemsReceived: itemsReceived)
+    }
+
+    /// Children before parents, so a read-only folder does not block fixing its contents.
+    private func applyFolderAttributes() {
+        for entry in deferredDirAttrs.reversed() {
+            guard let relative = try? Self.fsPath(entry.path) else { continue }
+            let fd = openat(stagingFD, relative, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            Self.applyAttributes(fd, mode: (entry.mode & 0o777) | 0o700, mtime: entry.mtime)
+            close(fd)
+        }
+    }
+
+    /// Moves every staged top-level item into place, in offered order, by the naming and
+    /// overwrite rules below, adding each to `saved` as it lands.
+    private func moveStagedItems(into saved: inout [URL]) throws(Rejection) {
+        moving = true
+        let fm = FileManager.default
         // What the destination held before anything was moved in, for replacing an item only by
         // its own spelling (`existingSpelling`). Read only when something would be replaced.
         let before = overwrite && topLevelOrder.contains { arrivedAs[$0] != nil && Self.entryExists(destinationFD, $0) }
@@ -487,19 +522,6 @@ final class IncomingWriter {
             let savedName = try moveIntoPlace(source, as: name)
             saved.append(destination.appendingPathComponent(savedName))
         }
-        removeStaging()
-        closeDescriptors()
-        if itemsReceived < expectedCount {
-            warnings.append("Received \(itemsReceived) of \(expectedCount) items; the sender stopped early"
-                            + (discarded ? " and the incomplete item was discarded." : "."))
-        }
-        if skippedLinks > 0 {
-            warnings.append("Skipped \(skippedLinks) link(s) pointing outside the transfer.")
-        }
-        if droppedLinkRecords > 0 {
-            warnings.append("Skipped \(droppedLinkRecords) file(s) holding a link record that FAT, exFAT and SMB disks would follow.")
-        }
-        return Outcome(savedItems: saved, warnings: warnings, itemsReceived: itemsReceived)
     }
 
     /// Creates the links that stay inside their item, now that the whole tree is known.
@@ -728,8 +750,17 @@ final class IncomingWriter {
         return names.contains { entryExists(dfd, $0) }
     }
 
-    /// Something went wrong: discard everything received. The destination is untouched.
-    func abort() {
+    /// The transfer was cut: an error, a lost connection, or a stop or cancel by either side.
+    ///
+    /// As upstream does (src/remote.py:483-488, src/transfers.py:195-216), only the top-level
+    /// item in progress is discarded: the item the last piece belonged to, even if all its bytes
+    /// arrived. The items finished before it (a piece of a later item came after them) are saved
+    /// as `finish()` saves them: links made and checked the same way, then the same names and
+    /// overwrite rule. Nothing is saved when `finish()` itself failed (other than by a stop), or
+    /// was already moving items, or when saving them fails a check: everything still staged is
+    /// discarded then. Returns the items saved.
+    @discardableResult
+    func abort() -> [URL] {
         if let file = current {
             current = nil
             try? file.handle.close()
@@ -742,8 +773,32 @@ final class IncomingWriter {
                 close(parentFD)
             }
         }
+        var saved: [URL] = []
+        if !moving, !finishing || stoppedInFinish {
+            // A check that fails here fails as in finish(): what is still staged goes.
+            try? keepFinished(into: &saved)
+        }
         removeStaging()
         closeDescriptors()
+        return saved
+    }
+
+    /// `abort()`'s saving: drops the item in progress, then saves the rest as `finish()` does.
+    private func keepFinished(into saved: inout [URL]) throws(Rejection) {
+        guard let last = lastTopLevel else { return }
+        if let spelling = arrivedAs[last] {
+            // Never moved, even if it cannot be removed here: removeStaging() tries again.
+            arrivedAs[last] = nil
+            if let path = try? Self.fsPath(spelling) { _ = Self.removeEntry(path, in: stagingFD) }
+        }
+        guard topLevelOrder.contains(where: { arrivedAs[$0] != nil }) else { return }
+        if !stoppedInFinish {
+            // The links of the dropped item are not made: their folders are gone.
+            pendingLinks.removeAll { (try? PathRules.components(of: $0.path))?.first == last }
+            try makeLinks()
+            applyFolderAttributes()
+        }
+        try moveStagedItems(into: &saved)
     }
 
     /// Removes the staging folder and everything left in it, through the descriptors

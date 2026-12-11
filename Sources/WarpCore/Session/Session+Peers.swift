@@ -120,6 +120,7 @@ extension WarpSession {
         record.snapshot.apiVersion = service.apiVersion
         record.snapshot.isManual = false
         record.snapshot.statedKind = service.deviceKind
+        record.snapshot.keepsFinishedItems = service.keepsFinishedItems
         record.snapshot.srvTarget = service.target
     }
 

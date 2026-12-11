@@ -716,7 +716,8 @@ final class ShareModel {
     /// sent.
     private func keepUnfinished(after result: FileSend.Result, peer: PeerEntry, device: String) -> Bool {
         guard case .reached = result.outcome else { return true }
-        let keeps = FileSendEnding.receiverKeepsCompletedItems(kind: peer.kind)
+        let keeps = FileSendEnding.receiverKeepsCompletedItems(kind: peer.kind,
+                                                               keepsFinished: peer.keepsFinishedItems == true)
         let remaining = FileSendEnding.remainingFiles(files, pulledBytes: result.pulledBytes, keepsCompleted: keeps,
                                                       compressed: result.job.compress)
         Diagnostics.log.notice("""

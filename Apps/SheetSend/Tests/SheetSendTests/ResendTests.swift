@@ -73,9 +73,11 @@ extension SheetSendSuites.FileSendTests {
             #expect(second.outcome == .sent)
             #expect(second.placement == .removed)
             try await until("the receiver finished") { await f.incoming().contains { $0.state == .finished } }
-            // Our own receiver kept nothing of the cut pull (`IncomingWriter.abort`), so only c.bin.
-            #expect(f.received() == ["c.bin"])
-            #expect(f.receivedIntact("c.bin"))
+            // Our own receiver keeps the items of the cut pull it finished (`IncomingWriter.abort`),
+            // as upstream does: a.bin and b.bin from the first pull, c.bin from the second.
+            try await until("the cut's items kept") { f.received().count == 3 }
+            #expect(f.received() == ["a.bin", "b.bin", "c.bin"])
+            #expect(f.receivedIntact("a.bin") && f.receivedIntact("b.bin") && f.receivedIntact("c.bin"))
             // Offered twice in all, under two keys; the second with only the unfinished item.
             try await Task.sleep(for: .seconds(1))
             let rows = await f.incoming()
@@ -172,6 +174,27 @@ extension SheetSendSuites.EndingTests {
         for other in ["Linux", "Windows", "Android"] {
             #expect(FileSendEnding.receiverKeepsCompletedItems(kind: other), "\(other)")
         }
+    }
+
+    /// A receiver that says it keeps finished items (TXT `keeps-finished`: our apps since they
+    /// do) gets only the unfinished items again, whatever its kind; one that says nothing keeps
+    /// the rule above.
+    @Test func receiversThatSayTheyKeepGetOnlyTheRest() {
+        for kind in ["iPhone", "iPad", "MacBook", "", nil] as [String?] {
+            #expect(FileSendEnding.receiverKeepsCompletedItems(kind: kind, keepsFinished: true))
+            #expect(!FileSendEnding.receiverKeepsCompletedItems(kind: kind, keepsFinished: false))
+        }
+        let peer = PeerEntry(id: "phone", title: "phone", hostname: "iOS-device", kind: "iPhone",
+                             keepsFinishedItems: true)
+        let keeps = FileSendEnding.receiverKeepsCompletedItems(kind: peer.kind,
+                                                               keepsFinished: peer.keepsFinishedItems == true)
+        #expect(FileSendEnding.remainingFiles(Self.three, pulledBytes: 401, keepsCompleted: keeps, inFlight: 0)
+                .map(\.name) == ["c.mov"])
+        let older = PeerEntry(id: "phone", title: "phone", hostname: "iOS-device", kind: "iPhone")
+        let olderKeeps = FileSendEnding.receiverKeepsCompletedItems(kind: older.kind,
+                                                                    keepsFinished: older.keepsFinishedItems == true)
+        #expect(FileSendEnding.remainingFiles(Self.three, pulledBytes: 401, keepsCompleted: olderKeeps, inFlight: 0)
+                .map(\.name) == ["a.jpg", "folder", "c.mov"])
     }
 
     /// A cut by the network is resent by itself three times; the fourth asks for Try Again.

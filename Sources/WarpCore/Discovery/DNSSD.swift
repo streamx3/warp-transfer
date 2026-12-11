@@ -15,6 +15,10 @@ public struct DiscoveredService: Sendable, Equatable {
     public var addresses: [IPAddress]
     /// TXT `device-type`, when it names a kind we know. This port's addition; upstream sends none.
     public var deviceKind: DeviceKind? = nil
+    /// TXT `keeps-finished=1`: on a cut transfer it keeps the top-level items it finished, as
+    /// upstream does, so a resend need carry only the rest. This port's addition; upstream
+    /// keeps them too but sends no such key.
+    public var keepsFinishedItems: Bool = false
     /// The SRV target as resolved ("Andrews-iPhone.local.", or for upstream the instance name
     /// itself), at most 255 bytes. Shown in place of a placeholder host name, never dialled by name.
     public var target: String? = nil
@@ -159,26 +163,33 @@ public final class DNSSDDiscovery: @unchecked Sendable {
         /// identical bytes would let some peers keep seeing the stale "flush" record instead.
         public var alternateKeyOrder: Bool
         public var flushDelay: Double
-        /// Sent as `device-type`, last in the real record; nothing is sent when nil.
+        /// Sent as `device-type`, after upstream's keys; nothing is sent when nil.
         public var deviceKind: DeviceKind?
+        /// Sent as `keeps-finished=1`, last in the real record (`DiscoveredService.keepsFinishedItems`).
+        public var keepsFinishedItems: Bool
 
         public init(ident: ConnectID, hostname: String, port: UInt16, authPort: UInt16,
-                    alternateKeyOrder: Bool, flushDelay: Double = 3, deviceKind: DeviceKind? = nil) {
+                    alternateKeyOrder: Bool, flushDelay: Double = 3, deviceKind: DeviceKind? = nil,
+                    keepsFinishedItems: Bool = true) {
             self.ident = ident; self.hostname = hostname; self.port = port; self.authPort = authPort
             self.alternateKeyOrder = alternateKeyOrder; self.flushDelay = flushDelay
             self.deviceKind = deviceKind
+            self.keepsFinishedItems = keepsFinishedItems
         }
     }
 
     /// The real record's entries. Upstream's four keys, in one of two orders that alternate
-    /// between launches, then our `device-type`, always last, so the two orders still differ.
-    static func realTXT(hostname: String, authPort: UInt16, deviceKind: DeviceKind?, alternate: Bool) -> [(String, String)] {
+    /// between launches, then our `device-type` and `keeps-finished`, always last, so the two
+    /// orders still differ.
+    static func realTXT(hostname: String, authPort: UInt16, deviceKind: DeviceKind?, alternate: Bool,
+                        keepsFinished: Bool = false) -> [(String, String)] {
         var keys: [(String, String)] = [
             ("hostname", hostname), ("api-version", "2"),
             ("auth-port", String(authPort)), ("type", "real"),
         ]
         if alternate { keys = [keys[0], keys[3], keys[1], keys[2]] }
         if let deviceKind { keys.append(("device-type", deviceKind.token)) }
+        if keepsFinished { keys.append(("keeps-finished", "1")) }
         return keys
     }
 
@@ -211,7 +222,8 @@ public final class DNSSDDiscovery: @unchecked Sendable {
                 queue.asyncAfter(deadline: .now() + ad.flushDelay) { [self] in
                     guard generation == danceGeneration else { return }
                     let keys = Self.realTXT(hostname: ad.hostname, authPort: ad.authPort,
-                                            deviceKind: ad.deviceKind, alternate: ad.alternateKeyOrder)
+                                            deviceKind: ad.deviceKind, alternate: ad.alternateKeyOrder,
+                                            keepsFinished: ad.keepsFinishedItems)
                     if register(ad, txt: keys) {
                         continuation.yield(.advertised(ad.ident))
                     }
@@ -544,6 +556,7 @@ public final class DNSSDDiscovery: @unchecked Sendable {
         }
         s.port = port
         s.deviceKind = fields["device-type"].flatMap(DeviceKind.init(token:))
+        s.keepsFinishedItems = fields["keeps-finished"] == "1"
         s.target = host.flatMap { $0.utf8.count <= 255 ? $0 : nil }
     }
 

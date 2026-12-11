@@ -45,17 +45,22 @@ public struct PeerSnapshot: Sendable, Hashable, Identifiable {
     public var statedKind: DeviceKind?
     /// The SRV target its DNS-SD record resolved to; nil when not found by discovery.
     public var srvTarget: String?
+    /// Its TXT says it keeps the items it finished when a transfer is cut (`keeps-finished`,
+    /// this port's addition); false when it says nothing, or was not found by discovery.
+    public var keepsFinishedItems: Bool
 
     public init(id: ConnectID, hostname: String, displayName: String = "", userName: String = "",
                 address: String? = nil, apiVersion: String = "2", state: PeerState = .online,
                 acceptsText: Bool = true, isManual: Bool = false, port: UInt16 = 42000, authPort: UInt16 = 42001,
-                statedKind: DeviceKind? = nil, srvTarget: String? = nil, isUserAdded: Bool = false) {
+                statedKind: DeviceKind? = nil, srvTarget: String? = nil, isUserAdded: Bool = false,
+                keepsFinishedItems: Bool = false) {
         self.id = id; self.hostname = hostname; self.displayName = displayName; self.userName = userName
         self.address = address; self.apiVersion = apiVersion; self.state = state
         self.acceptsText = acceptsText; self.isManual = isManual
         self.port = port; self.authPort = authPort
         self.statedKind = statedKind; self.srvTarget = srvTarget
         self.isUserAdded = isUserAdded
+        self.keepsFinishedItems = keepsFinishedItems
     }
 }
 

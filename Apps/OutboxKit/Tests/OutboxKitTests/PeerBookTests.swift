@@ -103,6 +103,30 @@ import Testing
         #expect(!directory.load(now: t0 + 31 * 86_400).map(\.id).contains("laptop"))
     }
 
+    /// Whether the device keeps the items of a cut transfer it finished (TXT `keeps-finished`)
+    /// is written to peers.json; a file from an older build has no such key and reads as false.
+    @Test func keepsFinishedItemsIsSavedAndOldFilesReadFalse() throws {
+        let temp = try TempDir()
+        let directory = PeerDirectory(root: temp.url)
+        var book = PeerBook()
+        var entry = book.entry(for: "phone", title: "phone", acceptsText: true, now: t0)
+        entry.sighted(.online, isManual: false, isUserAdded: false, at: t0)
+        entry.keepsFinishedItems = true
+        book.store(entry)
+        Self.record(&book, "laptop", .online)
+        try Self.save(&book, to: directory)
+        #expect(try Self.saved(directory).contains(#""keepsFinishedItems":true"#))
+        let loaded = directory.load(now: t0)
+        #expect(loaded.first { $0.id == "phone" }?.keepsFinishedItems == true)
+        #expect(loaded.first { $0.id == "laptop" }?.keepsFinishedItems != true)
+
+        let json = #"{"v":1,"peers":[{"id":"old","title":"old","hostname":"old","isManual":false,"#
+            + #""acceptsText":true,"lastState":"other","lastOnlineAt":"2027-01-14T08:00:00Z","kind":"iPhone"}]}"#
+        try Data(json.utf8).write(to: directory.url)
+        let old = try #require(directory.load(now: t0).first)
+        #expect(old.keepsFinishedItems == nil && old.keepsFinishedItems != true)
+    }
+
     /// The finding of 2026-12-09 on migration: a file from an older build has no `isUserAdded`,
     /// and `isManual` stands in. The first snapshot used to undo that: DNS-SD finds the device
     /// (`isManual` false, and the core says it was added by the user only in the run it was), and

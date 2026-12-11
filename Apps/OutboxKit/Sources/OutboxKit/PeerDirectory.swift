@@ -49,12 +49,16 @@ public struct PeerEntry: Codable, Sendable, Equatable, Identifiable {
     /// registering itself, which anyone can do (`isManual` covers both). Nil in older files,
     /// where `isManual` stands in.
     public var isUserAdded: Bool?
+    /// The device announces that it keeps the items it finished when a transfer is cut (TXT
+    /// `keeps-finished`, `PeerSnapshot.keepsFinishedItems`), so a resend need carry only the
+    /// rest. Taken from what discovery found; nil in older files, read as false.
+    public var keepsFinishedItems: Bool?
 
     public init(id: String, title: String, hostname: String, address: String? = nil, isManual: Bool = false,
                 acceptsText: Bool = true, lastState: LastState = .other, lastOnlineAt: Date? = nil,
                 lastUsedAt: Date? = nil, port: UInt16? = nil, authPort: UInt16? = nil, apiVersion: String? = nil,
                 host: String? = nil, machine: String? = nil, symbol: String? = nil, kind: String? = nil,
-                addedAt: Date? = nil, isUserAdded: Bool? = nil) {
+                addedAt: Date? = nil, isUserAdded: Bool? = nil, keepsFinishedItems: Bool? = nil) {
         self.id = id
         self.title = title
         self.hostname = hostname
@@ -73,6 +77,7 @@ public struct PeerEntry: Codable, Sendable, Equatable, Identifiable {
         self.kind = kind
         self.addedAt = addedAt
         self.isUserAdded = isUserAdded
+        self.keepsFinishedItems = keepsFinishedItems
     }
 }
 

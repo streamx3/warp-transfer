@@ -233,12 +233,15 @@ public enum FileSendEnding {
         return []
     }
 
-    /// Whether the receiver keeps the top-level items it finished when a transfer is cut. Our own
-    /// apps do not: `IncomingWriter` writes into a hidden staging folder and removes all of it on
-    /// a cut (`abort()`). Only a receiver that states a non-Apple device type (`DeviceKind`; `kind`
-    /// is `PeerEntry.kind`, its label) is taken to behave as upstream; an unknown one (no kind:
-    /// known only by its address, or from an older file) may be ours, so it gets every item again.
-    public static func receiverKeepsCompletedItems(kind: String?) -> Bool {
+    /// Whether the receiver keeps the top-level items it finished when a transfer is cut. One that
+    /// says so (`keepsFinished`: TXT `keeps-finished`, `PeerEntry.keepsFinishedItems`) does: our
+    /// own apps since they keep them as upstream does. Older builds of our apps did not:
+    /// `IncomingWriter` removed all of a cut transfer. Otherwise only a receiver that states a
+    /// non-Apple device type (`DeviceKind`; `kind` is `PeerEntry.kind`, its label) is taken to
+    /// behave as upstream; an unknown one (no kind: known only by its address, or from an older
+    /// file) may be ours, so it gets every item again.
+    public static func receiverKeepsCompletedItems(kind: String?, keepsFinished: Bool = false) -> Bool {
+        if keepsFinished { return true }
         guard let kind, !kind.isEmpty else { return false }
         let others = [DeviceKind.linux, .windows, .android].map(\.label)
         return others.contains(kind)
