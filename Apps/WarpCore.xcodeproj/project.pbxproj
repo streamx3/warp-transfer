@@ -24,6 +24,7 @@
 		4820298A08D5614AA38C4CCE /* StatusBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 955F16F4E358C675F7944157 /* StatusBanner.swift */; };
 		4BE18B3136289FD5B0FF9A7C /* WarpCoreiOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B57FACFA551C9C66532826DE /* WarpCoreiOSApp.swift */; };
 		4DF5A15C2D414084F5E0E2E6 /* WarpCoreShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = DC6ED9FD08B5FA965115F3AE /* WarpCoreShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		4E9CAFEFB6CFD6C704780570 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = CC719A9E352D74F6B9BA9855 /* PrivacyInfo.xcprivacy */; };
 		642D9DBFD47AF234B753572A /* OutboxKit in Frameworks */ = {isa = PBXBuildFile; productRef = 0D3B75CDB99881D2529431A2 /* OutboxKit */; };
 		6E2D4DF1D053E7F765796D3F /* ItemCollector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 183CD8B83A2737940CA672CD /* ItemCollector.swift */; };
 		7973BD9CCED10FD193BC2557 /* WarpCore in Frameworks */ = {isa = PBXBuildFile; productRef = A39D4A5098FAA61900ED8233 /* WarpCore */; };
@@ -47,6 +48,8 @@
 		D511F24B497FA95BB7E1BAD7 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 4081B67E82A64A0A38B505DE /* AppIcon.icon */; };
 		D78C1FF51218BEFF1A23295B /* WarpCoreMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B21544F52E8B177F480DC31 /* WarpCoreMacApp.swift */; };
 		E0BB8C2E818DF30A97B90A06 /* OutgoingFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA9E7D519160A0C040062D81 /* OutgoingFiles.swift */; };
+		E540CFDAEA879C18B28718C1 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A0026F6445F3C52AC720850B /* PrivacyInfo.xcprivacy */; };
+		EBBF117A9422551EB77A0822 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 0383F84646EEF2E4C0506153 /* PrivacyInfo.xcprivacy */; };
 		EC2FD3E62A12DC9A39C2A2F4 /* ShareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6FC0C46CFE8D2104DC55080 /* ShareView.swift */; };
 		EEDC93EF6AA8ECB40950DA3B /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B30ABB9E9C8F3B1279BDD15 /* RootView.swift */; };
 		F0A36791A7F61EE186DBE90F /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1296BA7F9C162E8219B3EB1 /* AppSettings.swift */; };
@@ -83,6 +86,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		0383F84646EEF2E4C0506153 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		04776A1C7EC56337686E36DE /* DirectSend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectSend.swift; sourceTree = "<group>"; };
 		0D223C3A0642F7D795BE5B62 /* StagingActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StagingActivity.swift; sourceTree = "<group>"; };
 		11DE8039F8C923ABB984D5C0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -103,6 +107,7 @@
 		955F16F4E358C675F7944157 /* StatusBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBanner.swift; sourceTree = "<group>"; };
 		9B7FDA690C80D9C70BB2EBAA /* OutboxCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutboxCoordinator.swift; sourceTree = "<group>"; };
 		9DF0421AEFCF545DE965C17C /* Notifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Notifier.swift; sourceTree = "<group>"; };
+		A0026F6445F3C52AC720850B /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		A069D838334690968532E67D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		A8CFD4B27297A7252A259086 /* SheetSend */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SheetSend; path = SheetSend; sourceTree = SOURCE_ROOT; };
 		B410751E3EC983E1B46AD28B /* ShareModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareModel.swift; sourceTree = "<group>"; };
@@ -113,6 +118,7 @@
 		C20806DFCB8074F87E1EFAD1 /* warpinator-cpp */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "warpinator-cpp"; path = ..; sourceTree = SOURCE_ROOT; };
 		C7B34B26D8207E4564F85A95 /* SettingsForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsForm.swift; sourceTree = "<group>"; };
 		CBC045E29B23FF9D1A8743CF /* WarpCoreiOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = WarpCoreiOS.entitlements; sourceTree = "<group>"; };
+		CC719A9E352D74F6B9BA9855 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		DBBBAE098ED93C918DB92D85 /* ManualConnectSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualConnectSheet.swift; sourceTree = "<group>"; };
 		DC6ED9FD08B5FA965115F3AE /* WarpCoreShare.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = WarpCoreShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		DD8E7E1346654A31E1994A25 /* PeerList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerList.swift; sourceTree = "<group>"; };
@@ -181,6 +187,7 @@
 				04776A1C7EC56337686E36DE /* DirectSend.swift */,
 				89944A128BC42A039929B4AC /* Info.plist */,
 				183CD8B83A2737940CA672CD /* ItemCollector.swift */,
+				CC719A9E352D74F6B9BA9855 /* PrivacyInfo.xcprivacy */,
 				B410751E3EC983E1B46AD28B /* ShareModel.swift */,
 				E6CCBE602A0919291D50CD9B /* ShareNotice.swift */,
 				B6FC0C46CFE8D2104DC55080 /* ShareView.swift */,
@@ -206,6 +213,7 @@
 			isa = PBXGroup;
 			children = (
 				A069D838334690968532E67D /* Info.plist */,
+				0383F84646EEF2E4C0506153 /* PrivacyInfo.xcprivacy */,
 				823C5D58607BB27B1712B7E5 /* WarpCoreMac.entitlements */,
 				8B21544F52E8B177F480DC31 /* WarpCoreMacApp.swift */,
 			);
@@ -260,6 +268,7 @@
 			children = (
 				11DE8039F8C923ABB984D5C0 /* Info.plist */,
 				9B7FDA690C80D9C70BB2EBAA /* OutboxCoordinator.swift */,
+				A0026F6445F3C52AC720850B /* PrivacyInfo.xcprivacy */,
 				CBC045E29B23FF9D1A8743CF /* WarpCoreiOS.entitlements */,
 				B57FACFA551C9C66532826DE /* WarpCoreiOSApp.swift */,
 			);
@@ -284,6 +293,7 @@
 			buildConfigurationList = E7102BB5E9047723E7369FF8 /* Build configuration list for PBXNativeTarget "WarpCoreShare" */;
 			buildPhases = (
 				BB2B9A23C3FBA6CDD39F2F97 /* Sources */,
+				3A99EB2153E8C22D37F55F09 /* Resources */,
 				7381AD10940E151AC802C641 /* Frameworks */,
 			);
 			buildRules = (
@@ -395,6 +405,15 @@
 			buildActionMask = 2147483647;
 			files = (
 				D511F24B497FA95BB7E1BAD7 /* AppIcon.icon in Resources */,
+				EBBF117A9422551EB77A0822 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		3A99EB2153E8C22D37F55F09 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4E9CAFEFB6CFD6C704780570 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -403,6 +422,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				F49F6C20E6F52416E1CA20BE /* AppIcon.icon in Resources */,
+				E540CFDAEA879C18B28718C1 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
