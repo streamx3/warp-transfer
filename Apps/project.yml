@@ -94,7 +94,10 @@ targets:
         com.apple.security.files.bookmarks.app-scope: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warptransfer.mac
+        # The same bundle ID as the iOS app, on purpose (owner, 2026-12-13): one App Store Connect record
+        # "Warp Transfer" for iPhone, iPad and Mac (universal purchase), because App Store Connect will
+        # not give a second record of the same account the same name. Different platforms, so no clash.
+        PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warptransfer.ios
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # CODE_SIGN_IDENTITY comes from Config/SigningMac.xcconfig (ad hoc unless opted in).
         ENABLE_HARDENED_RUNTIME: YES

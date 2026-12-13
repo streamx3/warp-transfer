@@ -8,7 +8,7 @@ Native SwiftUI apps on top of the `WarpCore` package in the repository root.
 
 | Target | Platform | Bundle ID |
 |---|---|---|
-| `WarpCoreMac` | macOS 15.0+ | `com.streamx3.warptransfer.mac` |
+| `WarpCoreMac` | macOS 15.0+ | `com.streamx3.warptransfer.ios` (shared with the iOS app: one App Store record, universal purchase) |
 | `WarpCoreiOS` | iOS / iPadOS 18.0+ (iPhone and iPad) | `com.streamx3.warptransfer.ios` |
 | `WarpCoreShare` | share extension, embedded in `WarpCoreiOS` | `com.streamx3.warptransfer.ios.share` |
 
