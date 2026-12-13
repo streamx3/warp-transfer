@@ -9,7 +9,7 @@
 name: WarpCore
 
 options:
-  bundleIdPrefix: com.streamx3.warpcore
+  bundleIdPrefix: com.streamx3.warptransfer
   deploymentTarget:
     macOS: "15.0"
     iOS: "18.0"
@@ -94,7 +94,7 @@ targets:
         com.apple.security.files.bookmarks.app-scope: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warpcore.mac
+        PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warptransfer.mac
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # CODE_SIGN_IDENTITY comes from Config/SigningMac.xcconfig (ad hoc unless opted in).
         ENABLE_HARDENED_RUNTIME: YES
@@ -148,7 +148,7 @@ targets:
           - _warpinator._tcp
         # "Send from Warp Transfer" in the share sheet opens the app with warptransfer://share?job=<id>.
         CFBundleURLTypes:
-          - CFBundleURLName: com.streamx3.warpcore.ios
+          - CFBundleURLName: com.streamx3.warptransfer.ios
             CFBundleURLSchemes:
               - warptransfer
         # Export compliance (owner, 2026-12-13): standard algorithms only (TLS via BoringSSL in swift-nio-ssl,
@@ -164,10 +164,10 @@ targets:
       path: iOS/WarpCoreiOS.entitlements
       properties:
         com.apple.security.application-groups:
-          - group.com.streamx3.warpcore
+          - group.com.streamx3.warptransfer
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warpcore.ios
+        PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warptransfer.ios
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_IDENTITY: "Apple Development"
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -232,18 +232,18 @@ targets:
       path: ShareExtension/WarpCoreShare.entitlements
       properties:
         com.apple.security.application-groups:
-          - group.com.streamx3.warpcore
+          - group.com.streamx3.warptransfer
         # Read-only access to the group code where the app keeps it: the app's default access group,
         # its application identifier. Only the extension lists it; on the app it would change the
         # app's default group (see the warning on WarpCoreiOS).
         keychain-access-groups:
-          - $(AppIdentifierPrefix)com.streamx3.warpcore.ios
+          - $(AppIdentifierPrefix)com.streamx3.warptransfer.ios
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warpcore.ios.share
+        PRODUCT_BUNDLE_IDENTIFIER: com.streamx3.warptransfer.ios.share
         # Both are set project-wide for the apps; the extension needs its own.
-        PRODUCT_NAME: WarpCoreShare
-        PRODUCT_MODULE_NAME: WarpCoreShare
+        PRODUCT_NAME: WarpTransferShare
+        PRODUCT_MODULE_NAME: WarpTransferShare
         # XcodeGen does not set this for app extensions.
         APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGN_IDENTITY: "Apple Development"

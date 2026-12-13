@@ -6,7 +6,7 @@ import Testing
 @testable import OutboxKit
 
 @Suite struct AppGroupCodeTests {
-    let appGroup = "ABCDE12345.com.streamx3.warpcore.ios"
+    let appGroup = "ABCDE12345.com.streamx3.warptransfer.ios"
     let code = Data("MyHomeGroup".utf8)
 
     @Test func theAppsItemGivesItsCode() {
@@ -26,8 +26,8 @@ import Testing
     }
 
     @Test func onlyTheAppsGroupCounts() {
-        for group in ["ABCDE12345.com.streamx3.warpcore.ios.share", "group.com.streamx3.warpcore",
-                      ".com.streamx3.warpcore.ios", "ABCDE12345.com.streamx3.warpcore.iosx", "com.streamx3.warpcore.ios"] {
+        for group in ["ABCDE12345.com.streamx3.warptransfer.ios.share", "group.com.streamx3.warptransfer",
+                      ".com.streamx3.warptransfer.ios", "ABCDE12345.com.streamx3.warptransfer.iosx", "com.streamx3.warptransfer.ios"] {
             guard case .unavailable = AppGroupCode.interpret(status: errSecSuccess, accessGroup: group, data: code) else {
                 Issue.record("\(group) was accepted")
                 continue

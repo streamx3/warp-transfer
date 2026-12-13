@@ -11,7 +11,7 @@ struct Scratch {
     let root: URL
     init() throws {
         root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("warpcore-tests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("warptransfer-tests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     }
     func url(_ rel: String) -> URL { root.appendingPathComponent(rel) }
@@ -136,7 +136,7 @@ func sendDeepItem(_ top: String, to w: IncomingWriter, data: Data) throws {
         #expect(try Data(contentsOf: dest.appendingPathComponent("tree/deep/er/big.bin")) == big)
         #expect(try Data(contentsOf: dest.appendingPathComponent("tree/deep/ok-link")) == Data("hello".utf8))
         #expect(try String(contentsOf: dest.appendingPathComponent("solo.txt"), encoding: .utf8) == "solo")
-        let leftovers = try FileManager.default.contentsOfDirectory(atPath: dest.path).filter { $0.hasPrefix(".warpcore") }
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: dest.path).filter { $0.hasPrefix(".warptransfer") }
         #expect(leftovers.isEmpty)
     }
 

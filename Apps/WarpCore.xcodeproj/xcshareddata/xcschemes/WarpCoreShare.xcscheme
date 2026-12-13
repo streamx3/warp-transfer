@@ -18,7 +18,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "7162BB247B1811876B17EB44"
-               BuildableName = "WarpCoreShare.appex"
+               BuildableName = "WarpTransferShare.appex"
                BlueprintName = "WarpCoreShare"
                ReferencedContainer = "container:WarpCore.xcodeproj">
             </BuildableReference>
@@ -35,7 +35,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "7162BB247B1811876B17EB44"
-            BuildableName = "WarpCoreShare.appex"
+            BuildableName = "WarpTransferShare.appex"
             BlueprintName = "WarpCoreShare"
             ReferencedContainer = "container:WarpCore.xcodeproj">
          </BuildableReference>
@@ -61,7 +61,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "7162BB247B1811876B17EB44"
-            BuildableName = "WarpCoreShare.appex"
+            BuildableName = "WarpTransferShare.appex"
             BlueprintName = "WarpCoreShare"
             ReferencedContainer = "container:WarpCore.xcodeproj">
          </BuildableReference>
@@ -80,7 +80,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "7162BB247B1811876B17EB44"
-            BuildableName = "WarpCoreShare.appex"
+            BuildableName = "WarpTransferShare.appex"
             BlueprintName = "WarpCoreShare"
             ReferencedContainer = "container:WarpCore.xcodeproj">
          </BuildableReference>

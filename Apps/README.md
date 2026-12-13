@@ -8,11 +8,11 @@ Native SwiftUI apps on top of the `WarpCore` package in the repository root.
 
 | Target | Platform | Bundle ID |
 |---|---|---|
-| `WarpCoreMac` | macOS 15.0+ | `com.streamx3.warpcore.mac` |
-| `WarpCoreiOS` | iOS / iPadOS 18.0+ (iPhone and iPad) | `com.streamx3.warpcore.ios` |
-| `WarpCoreShare` | share extension, embedded in `WarpCoreiOS` | `com.streamx3.warpcore.ios.share` |
+| `WarpCoreMac` | macOS 15.0+ | `com.streamx3.warptransfer.mac` |
+| `WarpCoreiOS` | iOS / iPadOS 18.0+ (iPhone and iPad) | `com.streamx3.warptransfer.ios` |
+| `WarpCoreShare` | share extension, embedded in `WarpCoreiOS` | `com.streamx3.warptransfer.ios.share` |
 
-The iOS app and its share extension share the App Group `group.com.streamx3.warpcore` (the
+The iOS app and its share extension share the App Group `group.com.streamx3.warptransfer` (the
 outbox, see `OutboxKit/`). The extension also reads the app's group code in place: its
 `keychain-access-groups` lists the app's own application-identifier group, and it never writes
 the item. The app lists no keychain group, so its default group stays its application identifier.
@@ -101,7 +101,7 @@ switch.
   `WarpSession.events`. Every view reads `AppModel`; nothing else talks to the session.
 - **Settings** apply through `WarpSession.update(configuration:)`. Toggles apply at once; text
   fields apply on Return, on *Apply*, or when Settings closes. The group code is kept in the
-  Keychain (generic password, service `com.streamx3.warpcore.group-code`) and is never logged.
+  Keychain (generic password, service `com.streamx3.warptransfer.group-code`) and is never logged.
   With the default code "Warpinator", the app shows a warning and keeps auto-accept off.
 - **Download folder.** On macOS the default is `~/Downloads`
   (`files.downloads.read-write`). A folder chosen in Settings is kept as a security-scoped bookmark

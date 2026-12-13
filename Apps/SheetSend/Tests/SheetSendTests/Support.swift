@@ -182,8 +182,8 @@ final class Fixture: Sendable {
         receiverPort = TestPorts.takePair()
         receiverHost = "laptop\(receiverPort)"
         let tag = UUID().uuidString
-        names = ("com.streamx3.warpcore.test.\(tag).net.wanted", "com.streamx3.warpcore.test.\(tag).net.released",
-                 "com.streamx3.warpcore.test.\(tag).outbox")
+        names = ("com.streamx3.warptransfer.test.\(tag).net.wanted", "com.streamx3.warptransfer.test.\(tag).net.released",
+                 "com.streamx3.warptransfer.test.\(tag).outbox")
         let configuration = WarpConfiguration(groupCode: code, displayName: "Laptop", userName: "laptop",
                                               hostname: receiverHost, port: receiverPort, authPort: receiverPort + 1,
                                               downloadDirectory: receiverDownloads, autoAccept: autoAccept,

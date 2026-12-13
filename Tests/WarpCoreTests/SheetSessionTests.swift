@@ -25,7 +25,7 @@ import WarpWire
     static func makeSheetStyle(_ name: String, id: ConnectID, port: UInt16, bindAddress: String? = nil,
                                acceptsIncoming: Bool = false, restartsOnNetworkChange: Bool = false,
                                onEvent: (@Sendable (WarpEvent) -> Void)? = nil) throws -> (WarpSession, URL) {
-        let downloads = FileManager.default.temporaryDirectory.appendingPathComponent("warpcore-\(name)-\(UUID().uuidString)")
+        let downloads = FileManager.default.temporaryDirectory.appendingPathComponent("warptransfer-\(name)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
         let config = WarpConfiguration(groupCode: "LoopbackGroup", displayName: "Test \(name)", userName: name.lowercased(),
                                        hostname: name.lowercased(), port: port, authPort: port + 1,

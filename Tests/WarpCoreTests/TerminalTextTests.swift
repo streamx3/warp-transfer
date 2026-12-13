@@ -60,7 +60,7 @@ private struct RogueRegistration: WireWarpRegistration.SimpleServiceProtocol {
 
 /// Runs its jobs on a queue of its own, not on the pool every test shares.
 private final class OwnQueueExecutor: TaskExecutor {
-    private let queue = DispatchQueue(label: "warpcore.tests.own-queue", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "warptransfer.tests.own-queue", qos: .userInitiated)
 
     func enqueue(_ job: consuming ExecutorJob) {
         let job = UnownedJob(job)

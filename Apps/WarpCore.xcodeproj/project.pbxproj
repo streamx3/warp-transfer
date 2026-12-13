@@ -515,7 +515,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warpcore.mac;
+				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warptransfer.mac;
 				SDKROOT = macosx;
 			};
 			name = Release;
@@ -534,9 +534,9 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warpcore.ios.share;
-				PRODUCT_MODULE_NAME = WarpCoreShare;
-				PRODUCT_NAME = WarpCoreShare;
+				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warptransfer.ios.share;
+				PRODUCT_MODULE_NAME = WarpTransferShare;
+				PRODUCT_NAME = WarpTransferShare;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -557,7 +557,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warpcore.mac;
+				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warptransfer.mac;
 				SDKROOT = macosx;
 			};
 			name = Debug;
@@ -575,7 +575,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warpcore.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warptransfer.ios;
 				SDKROOT = iphoneos;
 				SUPPORTS_MACCATALYST = NO;
 				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
@@ -597,9 +597,9 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warpcore.ios.share;
-				PRODUCT_MODULE_NAME = WarpCoreShare;
-				PRODUCT_NAME = WarpCoreShare;
+				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warptransfer.ios.share;
+				PRODUCT_MODULE_NAME = WarpTransferShare;
+				PRODUCT_NAME = WarpTransferShare;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -688,7 +688,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warpcore.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = com.streamx3.warptransfer.ios;
 				SDKROOT = iphoneos;
 				SUPPORTS_MACCATALYST = NO;
 				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;

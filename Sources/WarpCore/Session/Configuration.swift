@@ -128,7 +128,7 @@ public final class DefaultsStateStore: WarpStateStore, @unchecked Sendable {
     private let defaults: UserDefaults
     private let prefix: String
 
-    public init(defaults: UserDefaults = .standard, prefix: String = "warpcore.") {
+    public init(defaults: UserDefaults = .standard, prefix: String = "warptransfer.") {
         self.defaults = defaults
         self.prefix = prefix
     }

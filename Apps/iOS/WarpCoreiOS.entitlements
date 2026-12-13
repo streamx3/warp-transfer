@@ -4,7 +4,7 @@
 <dict>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.com.streamx3.warpcore</string>
+		<string>group.com.streamx3.warptransfer</string>
 	</array>
 </dict>
 </plist>

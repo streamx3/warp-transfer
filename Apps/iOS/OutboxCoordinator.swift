@@ -115,7 +115,7 @@ final class OutboxCoordinator {
     /// How long withdrawing an offer waits for its device to hear of it: as long as the share
     /// sheet's (287 ms seen live against upstream, vault §18.10).
     nonisolated static let withdrawRPC = DirectFileLimits.cancelRPC
-    private static let log = Logger(subsystem: "com.streamx3.warpcore.ios", category: "outbox")
+    private static let log = Logger(subsystem: "com.streamx3.warptransfer.ios", category: "outbox")
 
     /// Opens the outbox and sweeps what the last run left. Runs before launch finishes, so
     /// before anything can claim a job.
@@ -1531,7 +1531,7 @@ final class SheetLink {
     private var wantsObserver: OutboxSignalObserver?
     /// The pause under way, which net.released cuts short.
     private var pausing: Task<Void, Never>?
-    private static let log = Logger(subsystem: "com.streamx3.warpcore.ios", category: "outbox")
+    private static let log = Logger(subsystem: "com.streamx3.warptransfer.ios", category: "outbox")
 
     init(root: URL) {
         leaseFile = SheetLeaseFile(root: root)
@@ -1594,7 +1594,7 @@ final class SheetAwareStateStore: WarpStateStore {
     private let base: any WarpStateStore
     private let leaseFile: SheetLeaseFile
     private let boot = currentBootID()
-    private static let log = Logger(subsystem: "com.streamx3.warpcore.ios", category: "identity")
+    private static let log = Logger(subsystem: "com.streamx3.warptransfer.ios", category: "identity")
 
     init(base: any WarpStateStore, root: URL) {
         self.base = base

@@ -507,7 +507,7 @@ public actor WarpSession {
             guard let self else { return }
             Task { await self.networkChanged() }
         }
-        monitor.start(queue: DispatchQueue(label: "warpcore.path"))
+        monitor.start(queue: DispatchQueue(label: "warptransfer.path"))
     }
 
     /// Addresses changed: the certificate must name the new ones, so restart (debounced), or

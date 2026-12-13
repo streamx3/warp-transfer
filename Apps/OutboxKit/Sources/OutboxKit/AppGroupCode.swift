@@ -12,11 +12,11 @@ import Security
 /// default code". Nothing here ever writes. The code is a secret: never log it.
 public enum AppGroupCode {
     /// The app's item. Must match `SettingsStore.groupCodeItem` (Apps/Shared/AppSettings.swift).
-    public static let service = "com.streamx3.warpcore.group-code"
+    public static let service = "com.streamx3.warptransfer.group-code"
     public static let account = "group-code"
     /// The app keeps the item in its default access group, its application identifier
-    /// "<team>.com.streamx3.warpcore.ios". Matched by suffix, so the team never appears here.
-    public static let appGroupSuffix = ".com.streamx3.warpcore.ios"
+    /// "<team>.com.streamx3.warptransfer.ios". Matched by suffix, so the team never appears here.
+    public static let appGroupSuffix = ".com.streamx3.warptransfer.ios"
 
     public enum Outcome: Sendable, Equatable, CustomStringConvertible {
         case code(String)

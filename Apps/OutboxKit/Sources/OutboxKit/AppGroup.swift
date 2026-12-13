@@ -7,9 +7,9 @@ import Foundation
 /// Only this type knows the real location. Everything else takes its root directory as a
 /// parameter, so tests can use a temporary directory.
 public enum AppGroup {
-    public static let identifier = "group.com.streamx3.warpcore"
+    public static let identifier = "group.com.streamx3.warptransfer"
 
-    /// `<container>/Library/Application Support/WarpCore`, created if missing.
+    /// `<container>/Library/Application Support/WarpTransfer`, created if missing.
     ///
     /// Only Library/Caches exists in a new container, so the rest is created here. Throws
     /// `.notProvisioned` when the group is missing from the signed entitlements, which is how the
@@ -18,7 +18,7 @@ public enum AppGroup {
         guard let container = FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: identifier)
         else { throw .notProvisioned(identifier) }
-        let root = container.appending(path: "Library/Application Support/WarpCore", directoryHint: .isDirectory)
+        let root = container.appending(path: "Library/Application Support/WarpTransfer", directoryHint: .isDirectory)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         } catch {

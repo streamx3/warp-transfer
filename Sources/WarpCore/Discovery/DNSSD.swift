@@ -45,7 +45,7 @@ public enum DiscoveryEvent: Sendable {
 /// Thin, queue-confined wrapper over `<dns_sd.h>`. All C callbacks land on `queue`, and all
 /// mutable state is touched only there.
 public final class DNSSDDiscovery: @unchecked Sendable {
-    let queue = DispatchQueue(label: "warpcore.dnssd")
+    let queue = DispatchQueue(label: "warptransfer.dnssd")
     private let continuation: AsyncStream<DiscoveryEvent>.Continuation
     public let events: AsyncStream<DiscoveryEvent>
 

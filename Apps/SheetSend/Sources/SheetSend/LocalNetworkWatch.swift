@@ -28,7 +28,7 @@ public final class LocalNetworkWatch: Sendable {
 
     private let state = Mutex(State())
     private let monitors: [NWPathMonitor]
-    private let queue = DispatchQueue(label: "com.streamx3.warpcore.share.localnetwork")
+    private let queue = DispatchQueue(label: "com.streamx3.warptransfer.share.localnetwork")
 
     public init() {
         monitors = [NWPathMonitor(requiredInterfaceType: .wifi), NWPathMonitor(requiredInterfaceType: .wiredEthernet)]

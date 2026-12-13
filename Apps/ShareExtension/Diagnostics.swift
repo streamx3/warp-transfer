@@ -10,9 +10,9 @@ import OutboxKit
 
 /// Logging for the device spikes (vault §18.10, S1 and S3): phases, memory, host lifecycle and
 /// MetricKit reports. The extension's memory limit is unpublished, so its footprint is logged at
-/// every phase. Read with Console or `log stream --predicate 'subsystem == "com.streamx3.warpcore.ios.share"'`.
+/// every phase. Read with Console or `log stream --predicate 'subsystem == "com.streamx3.warptransfer.ios.share"'`.
 enum Diagnostics {
-    static let log = Logger(subsystem: "com.streamx3.warpcore.ios.share", category: "share")
+    static let log = Logger(subsystem: "com.streamx3.warptransfer.ios.share", category: "share")
 
     /// A phase change, with the process's footprint at that moment.
     static func phase(_ name: String) {
@@ -29,7 +29,7 @@ enum Diagnostics {
     /// ends, when the host leaves, and when the sheet goes away mid-send. A device run can then be
     /// read without Console, which needs a person at the Mac:
     /// `xcrun devicectl device copy from --domain-type appGroupDataContainer
-    ///  --domain-identifier group.com.streamx3.warpcore --source Library/Caches/Logs …`.
+    ///  --domain-identifier group.com.streamx3.warptransfer --source Library/Caches/Logs …`.
     /// Synchronous, on the caller's thread: a detached save was lost when the extension was
     /// suspended right after its last phase. Each save rewrites the process's file with the last
     /// 20,000 entries (a 50-file share overflowed 4,000); the newest 20 files are kept.

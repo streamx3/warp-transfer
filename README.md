@@ -12,7 +12,7 @@ apps.
 
 ## Status
 
-Early development. The apps are called **Warp Transfer** (renamed from the placeholder "Warp Core (dev)" on 2026-12-02; bundle identifiers keep `com.streamx3.warpcore.*`).
+Early development. The apps are called **Warp Transfer** (renamed from the placeholder "Warp Core (dev)" on 2026-12-02; bundle identifiers moved from `com.streamx3.warpcore.*` to `com.streamx3.warptransfer.*` on 2026-12-13, before any App Store Connect record).
 
 | Piece | State |
 |---|---|

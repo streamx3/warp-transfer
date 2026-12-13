@@ -245,7 +245,7 @@ final class IncomingWriter {
         self.linkBudget = linkBudget
         self.trackingBudget = trackingBudget
         let tag = String(UInt64.random(in: 0...UInt64.max), radix: 36)
-        let stagingName = ".warpcore-\(opKey)-\(tag).partial"
+        let stagingName = ".warptransfer-\(opKey)-\(tag).partial"
         self.stagingName = stagingName
         staging = destination.appendingPathComponent(stagingName, isDirectory: true)
         do {
@@ -915,7 +915,7 @@ final class IncomingWriter {
     private static func hoist(_ name: [CChar], from fd: Int32, into rootFD: Int32, counter: inout Int) -> Bool {
         while true {
             counter += 1
-            let fresh = Array(".warpcore-rm-\(counter)".utf8CString)
+            let fresh = Array(".warptransfer-rm-\(counter)".utf8CString)
             if renameatx_np(fd, name, rootFD, fresh, UInt32(RENAME_EXCL)) == 0 { return true }
             switch errno {
             case EEXIST:

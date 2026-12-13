@@ -186,7 +186,7 @@ final class Gate: Sendable {
                             minimumFreeSpace: UInt64 = 64 << 20,
                             onEvent: (@Sendable (WarpEvent) -> Void)? = nil) throws -> (WarpSession, URL, UInt16) {
         let port = takePortPair()
-        let downloads = FileManager.default.temporaryDirectory.appendingPathComponent("warpcore-\(name)-\(UUID().uuidString)")
+        let downloads = FileManager.default.temporaryDirectory.appendingPathComponent("warptransfer-\(name)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
         let config = WarpConfiguration(groupCode: code, displayName: "Test \(name)", userName: name.lowercased(),
                                        hostname: name.lowercased(), port: port, authPort: port + 1,

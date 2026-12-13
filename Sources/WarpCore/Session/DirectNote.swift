@@ -10,12 +10,12 @@ import WarpWire
 import os
 #endif
 
-/// Step timings of a `DirectNote` send, in the unified log (subsystem `com.streamx3.warpcore`,
+/// Step timings of a `DirectNote` send, in the unified log (subsystem `com.streamx3.warptransfer`,
 /// category `direct`), for diagnosing a send on a device. Never the text, an identity, an
 /// address or the group code.
 enum DirectTrace {
     #if canImport(os)
-    private static let log = Logger(subsystem: "com.streamx3.warpcore", category: "direct")
+    private static let log = Logger(subsystem: "com.streamx3.warptransfer", category: "direct")
     #endif
 
     static func note(_ step: String) {

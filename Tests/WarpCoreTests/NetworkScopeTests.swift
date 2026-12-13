@@ -108,7 +108,7 @@ struct NetworkScopeTests {
     /// loopback, and not on every address. (Without a local network here it listens nowhere.)
     @Test func sessionListensOnLocalAddressesOnly() async throws {
         let port = LoopbackTests.takePortPair()
-        let downloads = FileManager.default.temporaryDirectory.appendingPathComponent("warpcore-scope-\(UUID().uuidString)")
+        let downloads = FileManager.default.temporaryDirectory.appendingPathComponent("warptransfer-scope-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: downloads) }
         let config = WarpConfiguration(groupCode: "ScopeGroup", displayName: "Scope", userName: "scope", hostname: "scope",
@@ -161,7 +161,7 @@ struct NetworkScopeTests {
     /// restarts nothing while it still cannot be bound.
     @Test func anAddressThatCannotBeBoundDoesNotFailTheStart() async throws {
         let port = LoopbackTests.takePortPair()
-        let downloads = FileManager.default.temporaryDirectory.appendingPathComponent("warpcore-unbound-\(UUID().uuidString)")
+        let downloads = FileManager.default.temporaryDirectory.appendingPathComponent("warptransfer-unbound-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: downloads) }
         let config = WarpConfiguration(groupCode: "ScopeGroup", displayName: "Scope", userName: "scope", hostname: "scope",

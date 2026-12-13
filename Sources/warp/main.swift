@@ -93,7 +93,7 @@ struct Common: ParsableArguments {
 
     func makeSession(autoAccept: Bool = false, overwrite: Bool = false) -> WarpSession {
         WarpSession(configuration: makeConfiguration(autoAccept: autoAccept, overwrite: overwrite),
-                    store: DefaultsStateStore(defaults: UserDefaults(suiteName: "com.streamx3.warpcore.cli") ?? .standard))
+                    store: DefaultsStateStore(defaults: UserDefaults(suiteName: "com.streamx3.warptransfer.cli") ?? .standard))
     }
 }
 
@@ -349,7 +349,7 @@ extension Warp {
 
         func run() async throws {
             // Read only: an identity is never made here, since the receiver would not know it.
-            let store = DefaultsStateStore(defaults: UserDefaults(suiteName: "com.streamx3.warpcore.cli") ?? .standard)
+            let store = DefaultsStateStore(defaults: UserDefaults(suiteName: "com.streamx3.warptransfer.cli") ?? .standard)
             guard let id = ident.map(ConnectID.init(rawValue:)) ?? store.loadConnectID() else {
                 say("No stored identifier. Run `warp run` once, or pass --as.")
                 throw ExitCode(2)
@@ -424,7 +424,7 @@ extension Warp {
         static let configuration = CommandConfiguration(abstract: "Show this machine's identifier and addresses.")
 
         func run() async throws {
-            let store = DefaultsStateStore(defaults: UserDefaults(suiteName: "com.streamx3.warpcore.cli") ?? .standard)
+            let store = DefaultsStateStore(defaults: UserDefaults(suiteName: "com.streamx3.warptransfer.cli") ?? .standard)
             let id = store.loadConnectID() ?? {
                 let fresh = ConnectID.generate(hostname: HostName.current())
                 store.saveConnectID(fresh)

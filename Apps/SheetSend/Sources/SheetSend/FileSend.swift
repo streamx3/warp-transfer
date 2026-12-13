@@ -313,8 +313,8 @@ public final class FileSend: Sendable {
 
     private enum Trigger { case normal, expired, frozen, leaseLost }
 
-    static let log = Logger(subsystem: "com.streamx3.warpcore.ios.share", category: "files")
-    private static let signalQueue = DispatchQueue(label: "com.streamx3.warpcore.share.signals")
+    static let log = Logger(subsystem: "com.streamx3.warptransfer.ios.share", category: "files")
+    private static let signalQueue = DispatchQueue(label: "com.streamx3.warptransfer.share.signals")
 
     public let request: Request
     public let options: Options
