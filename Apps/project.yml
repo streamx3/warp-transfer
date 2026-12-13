@@ -76,6 +76,12 @@ targets:
         NSLocalNetworkUsageDescription: "Warp Transfer uses the local network to find nearby computers and exchange files with them."
         NSBonjourServices:
           - _warpinator._tcp
+        # Export compliance (owner, 2026-12-13): standard algorithms only (TLS via BoringSSL in swift-nio-ssl,
+        # libsodium secretbox, RSA/SHA-256), and no intent to distribute on the French App Store. That is
+        # "exempt" in Apple's sense, so App Store Connect skips the questions. Before France is ever added:
+        # file the French encryption declaration (ANSSI), upload it in App Store Connect, then set this to
+        # YES with ITSEncryptionExportComplianceCode. EAR: 5D992.c mass market, 740.17(b)(1), no annual report.
+        ITSAppUsesNonExemptEncryption: false
     entitlements:
       path: macOS/WarpCoreMac.entitlements
       properties:
@@ -145,6 +151,12 @@ targets:
           - CFBundleURLName: com.streamx3.warpcore.ios
             CFBundleURLSchemes:
               - warptransfer
+        # Export compliance (owner, 2026-12-13): standard algorithms only (TLS via BoringSSL in swift-nio-ssl,
+        # libsodium secretbox, RSA/SHA-256), and no intent to distribute on the French App Store. That is
+        # "exempt" in Apple's sense, so App Store Connect skips the questions. Before France is ever added:
+        # file the French encryption declaration (ANSSI), upload it in App Store Connect, then set this to
+        # YES with ITSEncryptionExportComplianceCode. EAR: 5D992.c mass market, 740.17(b)(1), no annual report.
+        ITSAppUsesNonExemptEncryption: false
     # Only the App Group. Never add keychain-access-groups here: it would change the app's default
     # keychain access group (today its application identifier), and the stored group code would
     # no longer be found.
