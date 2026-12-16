@@ -45,6 +45,7 @@ packages:
 fileGroups:
   - Config/Signing.xcconfig
   - Config/SigningMac.xcconfig
+  - Config/Share.xcconfig
 
 targets:
   WarpCoreMac:
@@ -187,9 +188,10 @@ targets:
     type: app-extension
     platform: iOS
     deploymentTarget: "18.0"
+    # Signing.xcconfig plus the extension's switches (WT_CHOOSE_OPENS_APP).
     configFiles:
-      Debug: Config/Signing.xcconfig
-      Release: Config/Signing.xcconfig
+      Debug: Config/Share.xcconfig
+      Release: Config/Share.xcconfig
     sources:
       - path: ShareExtension
     dependencies:

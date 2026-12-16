@@ -19,3 +19,5 @@ xcuserdata/
 
 # Personal signing settings for the apps (development team); see Apps/Config/Signing.xcconfig.
 Apps/Config/Signing.local.xcconfig
+# Local build switches for the share extension; see Apps/Config/Share.xcconfig.
+Apps/Config/Share.local.xcconfig

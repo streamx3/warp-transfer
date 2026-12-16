@@ -482,6 +482,13 @@ final class ShareModel {
         guard let root, !committed, !closed, phase == .committing else { return }
         // "Send from Warp Transfer" on the confirm screen: the app has opened.
         if appRequested { return await commit() }
+        // "Choose in Warp Transfer" with `chooseOpensApp`, now that the share is staged: the app
+        // opens with it. If it cannot, the share is saved for the app as without the switch.
+        if Self.chooseOpensApp, destination == .app, await openAppToChoose() {
+            await commit()
+            openActivity.end()
+            return
+        }
         let identity = IdentityFile(root: root).read()
         if !files.isEmpty { return await deliverFiles(root: root) }
         switch ShareRouting.route(textOnly: files.isEmpty, text: text, peer: chosenPeer, identity: identity) {
@@ -1845,6 +1852,56 @@ final class ShareModel {
         case .connecting, .awaitingAccept, .retrying: !closed
         default: false
         }
+    }
+
+    // MARK: Choose in Warp Transfer opens the app
+
+    /// "Choose in Warp Transfer" opens the app with the share, which the app lists for a device to
+    /// be chosen (`OutboxCoordinator.open`), instead of the sheet saving it for later (owner,
+    /// 2026-12-17). Off unless the extension is built with WT_CHOOSE_OPENS_APP=YES
+    /// (Config/Share.xcconfig).
+    static let chooseOpensApp: Bool = {
+        #if CHOOSE_OPENS_APP
+        #if !DEBUG
+        #warning("CHOOSE_OPENS_APP is on in a Release build: \"Choose in Warp Transfer\" opens the app. See Config/Share.xcconfig.")
+        #endif
+        return true
+        #else
+        return false
+        #endif
+    }()
+
+    /// The "Choose in Warp Transfer" row. With `chooseOpensApp` it also sends, as Send would: once
+    /// the share is staged, `deliver` opens the app.
+    func chooseApp() {
+        destination = .app
+        if Self.chooseOpensApp { send() }
+    }
+
+    /// From `deliver`, the share staged and the sheet committing: opens the app with
+    /// warptransfer://share?job=<id>. True once it opened; the share is then the app's, as after
+    /// "Send from Warp Transfer". False if it could not: the caller saves the share for the app.
+    private func openAppToChoose() async -> Bool {
+        guard canOpenApp, let openApp, !appOpenFailed, !appRequested, !closed, !committed,
+              let url = URL(string: "warptransfer://share?job=\(jobID.uuidString)") else { return false }
+        // Leaving meanwhile (opening the app sends the host to the background) gives it the share.
+        toApp.set()
+        // The completion and the commit after it must still run with the host in the background.
+        openActivity.begin(reason: "Opening \(Self.appName)") {}
+        Diagnostics.log.notice("open app (Choose in \(Self.appName, privacy: .public)): \(url.absoluteString, privacy: .public)")
+        let success = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            openApp(url) { continuation.resume(returning: $0) }
+        }
+        Diagnostics.log.notice("open app: success \(success, privacy: .public)")
+        if success {
+            appChosen.set()
+            appRequested = true
+        } else {
+            toApp.clear()
+            appOpenFailed = true
+            openActivity.end()
+        }
+        return success
     }
 
     // MARK: Send from Warp Transfer

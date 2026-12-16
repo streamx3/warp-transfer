@@ -98,6 +98,7 @@
 		4081B67E82A64A0A38B505DE /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		412D96B8788241A4B103E7A6 /* OutboxKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = OutboxKit; path = OutboxKit; sourceTree = SOURCE_ROOT; };
 		4B8E5968C11F13705B372A98 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		5784D0128F7F6BEB58FC2AFC /* Share.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Share.xcconfig; sourceTree = "<group>"; };
 		5B30ABB9E9C8F3B1279BDD15 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		737CCCFBC32198C1C7356603 /* WarpCoreMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WarpCoreMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		823C5D58607BB27B1712B7E5 /* WarpCoreMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = WarpCoreMac.entitlements; sourceTree = "<group>"; };
@@ -166,6 +167,7 @@
 		06795EA9BDD78B631AA90B2D /* Config */ = {
 			isa = PBXGroup;
 			children = (
+				5784D0128F7F6BEB58FC2AFC /* Share.xcconfig */,
 				2C2F10A750CD44C764636186 /* Signing.xcconfig */,
 				B79566B8F23D74095AF2E3E4 /* SigningMac.xcconfig */,
 			);
@@ -522,7 +524,7 @@
 		};
 		7C5D8DD8AB91617864955B61 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 2C2F10A750CD44C764636186 /* Signing.xcconfig */;
+			baseConfigurationReference = 5784D0128F7F6BEB58FC2AFC /* Share.xcconfig */;
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = ShareExtension/WarpCoreShare.entitlements;
@@ -585,7 +587,7 @@
 		};
 		9684DE6A31B0989B2D93D7DB /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 2C2F10A750CD44C764636186 /* Signing.xcconfig */;
+			baseConfigurationReference = 5784D0128F7F6BEB58FC2AFC /* Share.xcconfig */;
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = ShareExtension/WarpCoreShare.entitlements;

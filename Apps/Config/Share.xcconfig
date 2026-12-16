@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// The share extension: the iOS app's signing, plus the extension's build-time switches.
+
+#include "Signing.xcconfig"
+
+// "Choose in Warp Transfer" opens the app at once with the share, instead of saving it for the
+// app to send later (owner, 2026-12-17). Off by default. Turn it on for one build on the command
+// line:
+//
+//     xcodebuild … WT_CHOOSE_OPENS_APP=YES
+//
+// or for every local build in Share.local.xcconfig next to this file (git-ignored):
+//
+//     WT_CHOOSE_OPENS_APP = YES
+//
+// Only YES turns it on. It becomes the Swift compilation condition CHOOSE_OPENS_APP, read in one
+// place (ShareModel.chooseOpensApp). The local file applies to Release too, archives included:
+// such a build compiles with a warning ("CHOOSE_OPENS_APP is on in a Release build"). Remove the
+// file before archiving for TestFlight.
+WT_CHOOSE_OPENS_APP = NO
+WT_CONDITION_CHOOSE_OPENS_APP_YES = CHOOSE_OPENS_APP
+WT_CONDITION_CHOOSE_OPENS_APP_NO =
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) $(WT_CONDITION_CHOOSE_OPENS_APP_$(WT_CHOOSE_OPENS_APP))
+
+#include? "Share.local.xcconfig"

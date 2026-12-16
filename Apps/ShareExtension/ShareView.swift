@@ -271,7 +271,7 @@ private struct ChooserForm: View {
                 }
                 ChoiceRow(symbol: "rectangle.stack", title: "Choose in \(ShareModel.appName)", detail: nil,
                           isSelected: model.destination == .app) {
-                    model.destination = .app
+                    model.chooseApp()
                 }
             } header: {
                 Text("Send to")
