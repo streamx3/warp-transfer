@@ -1882,7 +1882,8 @@ final class ShareModel {
     /// warptransfer://share?job=<id>. True once it opened; the share is then the app's, as after
     /// "Send from Warp Transfer". False if it could not: the caller saves the share for the app.
     private func openAppToChoose() async -> Bool {
-        guard canOpenApp, let openApp, !appOpenFailed, !appRequested, !closed, !committed,
+        // Not while "Send from Warp Transfer" is opening it: that open settles the share (toApp).
+        guard canOpenApp, let openApp, !openingApp, !appOpenFailed, !appRequested, !closed, !committed,
               let url = URL(string: "warptransfer://share?job=\(jobID.uuidString)") else { return false }
         // Leaving meanwhile (opening the app sends the host to the background) gives it the share.
         toApp.set()
