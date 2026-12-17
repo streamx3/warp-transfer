@@ -21,3 +21,5 @@ xcuserdata/
 Apps/Config/Signing.local.xcconfig
 # Local build switches for the share extension; see Apps/Config/Share.xcconfig.
 Apps/Config/Share.local.xcconfig
+# The build number for the next build, written by Scripts/build-number.sh.
+Apps/Config/BuildNumber.*.xcconfig

@@ -70,6 +70,29 @@ xcodebuild -project Apps/WarpCore.xcodeproj -scheme WarpCoreiOS \
 The first build resolves the package's dependencies (gRPC Swift, SwiftNIO and so on), which
 takes a few minutes.
 
+## Build numbers
+
+The iOS app and the Mac app each have a build counter, raised by one on every build, from Xcode or
+`xcodebuild` alike: the `WarpCoreiOS` and `WarpCoreMac` schemes run `Scripts/build-number.sh next
+ios|mac` before building. It writes the number to the git-ignored
+`Config/BuildNumber.<platform>.xcconfig`, which `Signing.xcconfig` and `SigningMac.xcconfig`
+include, so the app and its share extension carry the same number. The version
+(`MARKETING_VERSION`) is set by hand in `project.yml`.
+
+Each number is logged with the commit (and whether the tree had changes), the time, the
+configuration, the platform and the build switches:
+
+```sh
+Scripts/build-number.sh show ios 83    # where iOS build 83 came from
+Scripts/build-number.sh show mac       # the last ten Mac builds
+Scripts/build-number.sh current ios    # the last number given out
+```
+
+Counters and logs live in `~/Library/Application Support/Warp Transfer Builds/` (or
+`$WT_BUILD_STATE`), outside the repository, so a clean checkout does not start again at 1. A
+build that did not run the pre-action (the `WarpCoreShare` scheme on its own, for example) keeps
+the last number written, or the project's 0.
+
 ## Signing
 
 Automatic signing. Personal settings go in `Apps/Config/Signing.local.xcconfig`, which is

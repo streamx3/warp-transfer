@@ -12,3 +12,7 @@
 MAC_CODE_SIGN_IDENTITY = -
 #include? "Signing.local.xcconfig"
 CODE_SIGN_IDENTITY = $(MAC_CODE_SIGN_IDENTITY)
+
+// The build number, written before each build by the scheme's pre-action (Scripts/build-number.sh);
+// git-ignored. Without it the project's 0 stands.
+#include? "BuildNumber.mac.xcconfig"
