@@ -19,8 +19,11 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.1.1"
+    # The build number is the number of commits on main, passed on the xcodebuild line (owner,
+    # 2026-12-17): CURRENT_PROJECT_VERSION=$(git rev-list --count HEAD). Every build then says which
+    # commit it came from, and uploads go up. 0 marks a build that did not pass it (Xcode's buttons).
+    CURRENT_PROJECT_VERSION: "0"
     # Placeholder name; never "Warpinator".
     PRODUCT_NAME: "Warp Transfer"
     PRODUCT_MODULE_NAME: WarpCoreApp
