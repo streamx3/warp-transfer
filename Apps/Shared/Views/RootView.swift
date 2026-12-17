@@ -40,6 +40,20 @@ struct RootView: View {
         .sheet(isPresented: $showingSettings) {
             SettingsSheet()
         }
+        // A share with no device: one tap on a device sends it (`OutboxCoordinator.choose`).
+        .sheet(item: Binding(get: { model.outbox?.picker }, set: { model.outbox?.picker = $0 }), onDismiss: {
+            // Where the share just chosen for went, now that the sheet is gone.
+            guard let place = model.outbox?.pickedPlace else { return }
+            model.outbox?.pickedPlace = nil
+            switch place {
+            case .device(let peer): model.show(peer)
+            case .list: model.showDeviceList()
+            }
+        }) { request in
+            if let outbox = model.outbox {
+                DevicePickerSheet(request: request, outbox: outbox)
+            }
+        }
         #endif
         .alert(model.alert?.title ?? "",
                isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } }),
@@ -64,6 +78,9 @@ struct RootView: View {
             model.forgetRequest = nil
             #if os(iOS)
             showingSettings = false
+            // A device's page, not the device list: the list is where a share opened for the
+            // picker waits under it (`OutboxCoordinator.open`).
+            if model.selectedPeer != nil { model.outbox?.picker = nil }
             #endif
         }
         #if os(macOS)

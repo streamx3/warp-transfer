@@ -80,9 +80,8 @@ private struct OutboxCardRow: View {
     @ViewBuilder private var status: some View {
         switch card.status {
         case .chooseDevice:
-            Text("Choose a device")
-                .font(.caption)
-                .foregroundStyle(Color.accentColor)
+            // "Send…" below says it.
+            EmptyView()
         case .waitingForDevice:
             Text("Waiting for \(device) to come online")
                 .font(.caption)
@@ -134,7 +133,8 @@ private struct OutboxCardRow: View {
                 Button("Cancel") { outbox.cancel(card.id) }
             }
         case .chooseDevice:
-            devicePicker
+            Button("Send…") { outbox.choose(card.id) }
+                .buttonStyle(.borderedProminent)
             removeButton
         case .waitingForDevice, .notSent:
             if card.isOnline, case .notSent = card.status {
@@ -145,29 +145,10 @@ private struct OutboxCardRow: View {
                 Button(connecting ? "Connecting…" : "Try last address") { tryAddress(address) }
                     .disabled(connecting)
             }
-            devicePicker
+            // The device picker, without this device (`DevicePickerSheet`).
+            Button("Send to Another Device…") { outbox.choose(card.id, excluding: card.peer) }
             removeButton
         }
-    }
-
-    /// Online devices other than the job's own.
-    private var devicePicker: some View {
-        let others = model.sortedPeers.filter { outbox.onlinePeers.contains($0.id) && $0.id != card.peer }
-        return Menu(card.peer == nil ? "Choose a device…" : "Send to another device…") {
-            if others.isEmpty {
-                Button("No devices online") {}
-                    .disabled(true)
-            }
-            ForEach(others) { peer in
-                // The host name too: upstream's title is its user's name, the same on each machine.
-                let text = peer.shownHost.map { DeviceNames.sameWords($0, peer.title) ? peer.title : "\(peer.title) · \($0)" }
-                    ?? peer.title
-                Button { outbox.send(card.id, to: peer) } label: {
-                    Label(text, systemImage: peer.symbolName)
-                }
-            }
-        }
-        .menuStyle(.button)
     }
 
     private var removeButton: some View {

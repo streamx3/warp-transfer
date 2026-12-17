@@ -37,11 +37,13 @@
 		8AD2B80659B0B7397ADF8C20 /* OutboxSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29B34F4DF76D4EB32E2C1E73 /* OutboxSection.swift */; };
 		972ED3FA53D9CC0ED84F3BE9 /* Thumbnails.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1560469D5432E0BC44926425 /* Thumbnails.swift */; };
 		982292AD0F2E8B05058D66A9 /* ShareNotice.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6CCBE602A0919291D50CD9B /* ShareNotice.swift */; };
+		99020B6AA7E4B9B7A4DE9D58 /* DevicePickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46553F2F911FBFBC9C127505 /* DevicePickerSheet.swift */; };
 		9A1040F2F4AEC4726DB87F5E /* WarpCore in Frameworks */ = {isa = PBXBuildFile; productRef = 037C13E014EBC35D798421B6 /* WarpCore */; };
 		A010D158A25733ECF1E378A2 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = F34A62006746B0B85BC02168 /* Keychain.swift */; };
 		C0B27F0F2BA54656B1A7266C /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B8E5968C11F13705B372A98 /* AppModel.swift */; };
 		C525F3BE6A3D3941B97B67D4 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B8E5968C11F13705B372A98 /* AppModel.swift */; };
 		C5ECC7E14B29F5E0C6B44B1B /* OutboxCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B7FDA690C80D9C70BB2EBAA /* OutboxCoordinator.swift */; };
+		C60088175CB0856D927210AC /* DevicePickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46553F2F911FBFBC9C127505 /* DevicePickerSheet.swift */; };
 		CB8645FB846257B6B8E6F044 /* StatusBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 955F16F4E358C675F7944157 /* StatusBanner.swift */; };
 		CCC671DDDE2814FFF18DC153 /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1296BA7F9C162E8219B3EB1 /* AppSettings.swift */; };
 		D34F0EA77799F8B195869BA6 /* SettingsForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7B34B26D8207E4564F85A95 /* SettingsForm.swift */; };
@@ -97,6 +99,7 @@
 		2C2F10A750CD44C764636186 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		4081B67E82A64A0A38B505DE /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		412D96B8788241A4B103E7A6 /* OutboxKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = OutboxKit; path = OutboxKit; sourceTree = SOURCE_ROOT; };
+		46553F2F911FBFBC9C127505 /* DevicePickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicePickerSheet.swift; sourceTree = "<group>"; };
 		4B8E5968C11F13705B372A98 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		5784D0128F7F6BEB58FC2AFC /* Share.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Share.xcconfig; sourceTree = "<group>"; };
 		5B30ABB9E9C8F3B1279BDD15 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
@@ -239,6 +242,7 @@
 		BFC5BB1118D5D436A0F57385 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				46553F2F911FBFBC9C127505 /* DevicePickerSheet.swift */,
 				DBBBAE098ED93C918DB92D85 /* ManualConnectSheet.swift */,
 				29B34F4DF76D4EB32E2C1E73 /* OutboxSection.swift */,
 				916A433C54476BE478C7D5EA /* PeerDetail.swift */,
@@ -437,6 +441,7 @@
 			files = (
 				C525F3BE6A3D3941B97B67D4 /* AppModel.swift in Sources */,
 				F0A36791A7F61EE186DBE90F /* AppSettings.swift in Sources */,
+				C60088175CB0856D927210AC /* DevicePickerSheet.swift in Sources */,
 				88B58AA85E34352DF3549F65 /* Formatting.swift in Sources */,
 				FB552CCF6F8A458BB55D0EF1 /* Keychain.swift in Sources */,
 				7EEEC42387802FC583BA9E88 /* ManualConnectSheet.swift in Sources */,
@@ -475,6 +480,7 @@
 			files = (
 				C0B27F0F2BA54656B1A7266C /* AppModel.swift in Sources */,
 				CCC671DDDE2814FFF18DC153 /* AppSettings.swift in Sources */,
+				99020B6AA7E4B9B7A4DE9D58 /* DevicePickerSheet.swift in Sources */,
 				0ED030E1506F091FAA5570D9 /* Formatting.swift in Sources */,
 				A010D158A25733ECF1E378A2 /* Keychain.swift in Sources */,
 				88E070717D0F2E6DBDE11805 /* ManualConnectSheet.swift in Sources */,

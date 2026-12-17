@@ -524,6 +524,8 @@ final class OutboxCoordinator {
 
     /// Sends the job if its device is online and the re-offer rules allow it.
     private func act(on id: UUID, trigger: ReofferTrigger) async {
+        // Its device is being chosen (`picker`): nothing goes to the old one meanwhile.
+        guard picker?.id != id else { return }
         guard let model, var entry = locate(id), let target = entry.job.target else { return }
         let peer = ConnectID(rawValue: target.peer)
         // A device that is not online leaves the job as it is.
@@ -840,18 +842,22 @@ final class OutboxCoordinator {
 
     /// Points the job at another device, under a new key, and sends it.
     func send(_ id: UUID, to peer: PeerSnapshot) {
+        send(id, toTarget: Self.target(peer))
+    }
+
+    private func send(_ id: UUID, toTarget target: OutboxJob.Target) {
         guard !busy.contains(id) else { return }
         busy.insert(id)
         enqueue { [weak self] in
             guard let self else { return }
             // Busy until then, so Remove cannot run halfway through.
-            let moved = await self.retarget(id, to: peer)
+            let moved = await self.retarget(id, to: target)
             self.busy.remove(id)
             if moved { await self.act(on: id, trigger: .userTap) }
         }
     }
 
-    private func retarget(_ id: UUID, to peer: PeerSnapshot) async -> Bool {
+    private func retarget(_ id: UUID, to target: OutboxJob.Target) async -> Bool {
         guard let model, var entry = locate(id) else { return false }
         if let tid = transferOf[id] {
             guard model.transfers[tid]?.state.isActive != true else { return false }
@@ -861,9 +867,24 @@ final class OutboxCoordinator {
             guard let moved = locate(id) else { return false }
             entry = moved
         }
-        gates.forget(id)
+        point(entry, at: target)
+        return true
+    }
+
+    static func target(_ peer: PeerSnapshot) -> OutboxJob.Target {
+        OutboxJob.Target(peer: peer.id.rawValue, title: peer.title, address: peer.address)
+    }
+
+    /// A known device from peers.json, which may not be online.
+    static func target(_ entry: PeerEntry) -> OutboxJob.Target {
+        OutboxJob.Target(peer: entry.id, title: entry.title, address: entry.address)
+    }
+
+    /// Writes `target` as the job's device, as a new offer.
+    private func point(_ entry: Entry, at target: OutboxJob.Target) {
+        gates.forget(entry.id)
         var job = entry.job
-        job.target = OutboxJob.Target(peer: peer.id.rawValue, title: peer.title, address: peer.address)
+        job.target = target
         // What the old key or device saw says nothing about this one.
         job.offer = nil
         job.lastKnownState = .new
@@ -871,9 +892,8 @@ final class OutboxCoordinator {
         job.autoAttempts = 0
         job.lastError = nil
         write(job, in: entry.folder)
-        peerUsed(peer.id)
+        peerUsed(ConnectID(rawValue: target.peer))
         reload()
-        return true
     }
 
     /// Shares queued for `peer` in ready/ and sending/, which Forget Device deletes. Not those
@@ -963,8 +983,137 @@ final class OutboxCoordinator {
             model.show(ConnectID(rawValue: peer))
         } else {
             model.showDeviceList()
+            // Opened for a share with no device ("Choose in Warp Transfer", its notification):
+            // the device picker, over the list where its card waits.
+            choose(id)
         }
         drain()
+    }
+
+    // MARK: Device picker
+
+    /// The share the device picker is open for (`DevicePickerSheet`, owner 2026-12-17): one tap on
+    /// a device sends it. `excluding` is the device it already waits for, on "Send to Another
+    /// Device…".
+    struct PickerRequest: Identifiable, Equatable {
+        let id: UUID
+        let excluding: ConnectID?
+    }
+
+    /// While it is open, `act` leaves its share alone. Closed: what was held goes on.
+    var picker: PickerRequest? {
+        didSet { if picker == nil, oldValue != nil { drain() } }
+    }
+
+    /// Where the app goes once the picker has closed (`pick`): selecting while the sheet animates
+    /// away can lose the push on an iPhone.
+    enum PickedPlace: Equatable {
+        /// The device's page, where the share's card is.
+        case device(ConnectID)
+        /// The device list, whose cards include every share: the session does not know the device.
+        case list
+    }
+
+    var pickedPlace: PickedPlace?
+
+    /// Opens the device picker for a share, unless it is being claimed, offered or sent.
+    func choose(_ id: UUID, excluding: ConnectID? = nil) {
+        guard entries.contains(where: { $0.id == id }), !busy.contains(id), !isRunning(id) else { return }
+        picker = PickerRequest(id: id, excluding: excluding)
+    }
+
+    /// The picker's tap: points the share at `peer` and sends it as a tap. A share with no
+    /// transfer record (the usual case) gets its device at once, so that its card is on that
+    /// device's page when it opens: the send itself waits its turn in `chain`, which an offer to
+    /// a device that does not answer can hold for seconds. Otherwise as "Send to another device".
+    ///
+    /// A device that is not online (owner, 2026-12-17: "make them tappable"): the share waits for
+    /// it as a tap, and goes when it is found while the app is in front. Its card says so.
+    func pick(_ id: UUID, target: OutboxJob.Target) {
+        // Being offered or sent already (`act` was under way when the picker opened): its card
+        // shows that, and nothing is changed under it.
+        guard !busy.contains(id) else { picker = nil; return }
+        let peer = ConnectID(rawValue: target.peer)
+        // Its page, if the session knows it; else the device list, where the card waits.
+        pickedPlace = model?.peers[peer] != nil ? .device(peer) : .list
+        guard transferOf[id] == nil, let entry = locate(id) else {
+            // Queued before the hold ends, so the drain that closing starts finds it retargeted.
+            send(id, toTarget: target)
+            picker = nil
+            return
+        }
+        point(entry, at: target)
+        // A tap: neither the 24 h window nor the attempt count holds it back, even if the device
+        // drops, or is not found yet, before its turn (`ReofferPolicy`). Only the drain acts on
+        // it, once: closing the picker starts one, which sends it now if the device is online,
+        // else when it is found.
+        tapped.insert(id)
+        picker = nil
+    }
+
+    /// When the app last sent something to `peer`; the picker lists the latest first.
+    func lastUsed(_ peer: ConnectID) -> Date? {
+        book[peer.rawValue]?.lastUsedAt
+    }
+
+    /// Devices from peers.json that are not online now, latest first, for the picker's "Not
+    /// Online" rows: after a launch the session knows only what it has found so far. Not those
+    /// with another group code: nothing can be sent to them.
+    func recentDevices(excluding: ConnectID?) -> [PeerEntry] {
+        PeerDirectory.arranged(PeerDirectory.kept(Array(book.entries.values), now: .now)).filter { entry in
+            let id = ConnectID(rawValue: entry.id)
+            return !onlinePeers.contains(id) && id != excluding && entry.lastState != .wrongGroupCode
+        }
+    }
+
+    /// What the picker says about a share: "Photo · 259 kB", a file's name and type, or a
+    /// message's first line. Nil once the share is gone or running.
+    struct PickerItem: Equatable {
+        enum Kind: Equatable { case media, file, folder, message, link }
+        /// "Photo", "3 photos", "report.pdf", "Message".
+        let title: String
+        /// The size, or a message's first line.
+        let detail: String
+        let kind: Kind
+        /// An image, video or PDF to make a thumbnail of: the first such item.
+        let previewURL: URL?
+        /// The type of a single item, for its icon.
+        let type: UTType?
+    }
+
+    func pickerItem(_ id: UUID) -> PickerItem? {
+        guard let store, let entry = entries.first(where: { $0.id == id }), !busy.contains(id), !isRunning(id)
+        else { return nil }
+        let job = entry.job
+        switch job.payload {
+        case .text:
+            return PickerItem(title: job.summary, detail: job.detail, kind: job.isLink ? .link : .message,
+                              previewURL: nil, type: nil)
+        case .files(let files):
+            let types = files.map { $0.uti.flatMap(UTType.init) }
+            let previewable = { (type: UTType?) in
+                type.map { $0.conforms(to: .image) || $0.conforms(to: .movie) || $0.conforms(to: .pdf) } ?? false
+            }
+            let preview = zip(files, types).first { previewable($0.1) }.map {
+                store.itemsURL(id, in: entry.folder).appending(path: $0.0.name, directoryHint: .notDirectory)
+            }
+            let allMedia = !types.isEmpty && types.allSatisfy { $0?.conforms(to: .image) == true || $0?.conforms(to: .movie) == true }
+            let kind: PickerItem.Kind = if allMedia {
+                .media
+            } else if files.count == 1, types[0]?.conforms(to: .directory) == true {
+                .folder
+            } else {
+                .file
+            }
+            return PickerItem(title: job.summary, detail: job.detail, kind: kind, previewURL: preview,
+                              type: files.count == 1 ? types[0] : nil)
+        }
+    }
+
+    /// Its transfer is offered or running.
+    private func isRunning(_ id: UUID) -> Bool {
+        guard let tid = transferOf[id] else { return false }
+        return model?.transfers[tid]?.state.isActive == true
     }
 
     // MARK: Cards
@@ -1489,7 +1638,7 @@ extension OutboxJob {
     }
 
     /// A link travels as "title\nURL", or the URL alone (`SharedText.linkMessage`).
-    private var isLink: Bool {
+    var isLink: Bool {
         guard case .text(let text) = payload else { return false }
         let lines = text.split(whereSeparator: \.isNewline)
         guard lines.count <= 2, let last = lines.last,
