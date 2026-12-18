@@ -454,9 +454,7 @@ struct AboutView: View {
         Form {
             Section {
                 VStack(spacing: 8) {
-                    Image(systemName: "arrow.left.arrow.right.circle.fill")
-                        .font(.system(size: 52))
-                        .foregroundStyle(.tint)
+                    AppIconImage(size: 64)
                     Text(Platform.appName)
                         .font(.title2.weight(.semibold))
                     Text("Version \(Platform.version)")
@@ -545,3 +543,52 @@ struct LogView: View {
         .disabled(model.logLines.isEmpty)
     }
 }
+
+/// The app's own icon as the system shows it, for About (owner, 2026-12-18: not the placeholder
+/// symbol from before the icon existed). Read from the bundle, so it is always the current one.
+private struct AppIconImage: View {
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            #if os(macOS)
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: size, height: size)
+            #else
+            if let icon = Self.icon {
+                Image(uiImage: icon)
+                    .resizable()
+                    .frame(width: size, height: size)
+                    // The system's app icon shape: the image in the bundle is square.
+                    .clipShape(RoundedRectangle(cornerRadius: size * 0.225, style: .continuous))
+            } else {
+                Image(systemName: "app.fill")
+                    .font(.system(size: size * 0.8))
+                    .foregroundStyle(.tint)
+            }
+            #endif
+        }
+        .accessibilityHidden(true)
+    }
+
+    #if os(iOS)
+    /// The icon's artwork. Never `UIImage(named: "AppIcon")`: the icon is an Icon Composer document,
+    /// and UIKit asserts (crashes) turning its layered rendition into an image. The artwork layer is a
+    /// plain image in the same catalog (`<icon>_Assets/<layer file>`, Icon/AppIcon.icon); if that name
+    /// ever changes, the flattened icon file Xcode puts in the bundle for older systems.
+    private static let icon: UIImage? = {
+        if let art = UIImage(named: "AppIcon_Assets/warp-burst") { return art }
+        let icons = Bundle.main.object(forInfoDictionaryKey: "CFBundleIcons") as? [String: Any]
+        let primary = icons?["CFBundlePrimaryIcon"] as? [String: Any]
+        for name in (primary?["CFBundleIconFiles"] as? [String] ?? []).reversed() {
+            for suffix in ["@3x", "@2x", "@2x~ipad"] {
+                if let path = Bundle.main.path(forResource: name + suffix, ofType: "png"),
+                   let image = UIImage(contentsOfFile: path) { return image }
+            }
+        }
+        return nil
+    }()
+    #endif
+}
+
