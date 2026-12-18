@@ -19,7 +19,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.1.1"
+    MARKETING_VERSION: "0.1.2"
     # The build number: one counter per platform, raised on every build by the schemes' pre-action
     # (Scripts/build-number.sh, owner 2026-12-17) through Config/BuildNumber.<platform>.xcconfig.
     # 0 marks a build that ran no pre-action.
