@@ -81,7 +81,7 @@ struct AppSettings: Equatable, Sendable {
     /// keeps apart from these settings (`SettingsStore.loadAutoAcceptDevices`).
     func configuration(hostname: String, downloadDirectory: URL,
                        autoAcceptDevices: Set<ConnectID> = []) -> WarpConfiguration {
-        WarpConfiguration(groupCode: groupCode,
+        var configuration = WarpConfiguration(groupCode: groupCode,
                           displayName: displayName,
                           hostname: hostname,
                           port: port,
@@ -92,6 +92,8 @@ struct AppSettings: Equatable, Sendable {
                           overwriteExisting: overwriteExisting,
                           preferCompression: preferCompression,
                           networkScope: networkScope)
+        configuration.linkHistory = Platform.linkHistoryURL
+        return configuration
     }
 
     /// These settings with every field that `edited` changed relative to `base` taken from

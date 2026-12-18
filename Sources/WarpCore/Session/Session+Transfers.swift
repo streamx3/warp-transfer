@@ -76,6 +76,11 @@ final class TransferRecord {
     /// (`WarpSession.sendWritten`); the record stays `.transferring` meanwhile.
     var delivery: Task<Void, Never>?
     var transferStarted: Date?
+    /// When the last of its data was handed over (sends) or arrived (receives): the end of the
+    /// time `LinkHistory` measures, before the settle and the commit that follow.
+    var dataEnded: Date?
+    /// Whether the latest run went through zlib, which the link history keeps apart.
+    var linkCompressed = false
     var lastEmit = Date.distantPast
 
     init(_ snapshot: TransferSnapshot) { self.snapshot = snapshot }
@@ -138,9 +143,29 @@ extension WarpSession {
     }
 
     func setTransferState(_ t: TransferRecord, _ state: TransferState) {
+        switch state {
+        case .finished, .finishedWithWarning: recordLink(t)
+        default: break
+        }
         t.snapshot.state = state
         if !state.isActive { t.snapshot.bytesPerSecond = 0 }
         emitTransfer(t)
+    }
+
+    /// A finished transfer whose data took at least `LinkHistory.minimumDuration` adds its
+    /// throughput to the link history, for this peer, the network it is reached on, the direction
+    /// and whether zlib was used. Timed from its start to its last data (`dataEnded`), not to the
+    /// state change, which comes after a sender's settle (0.3 s and more) or a receiver's pause.
+    private func recordLink(_ t: TransferRecord) {
+        guard let url = configuration.linkHistory, let started = t.transferStarted else { return }
+        let seconds = (t.dataEnded ?? Date()).timeIntervalSince(started)
+        let bytes = t.snapshot.bytesTransferred
+        guard seconds >= LinkHistory.minimumDuration, bytes > 0,
+              let network = NetworkKey.towards(peerTable[t.snapshot.id.peer]?.snapshot.address) else { return }
+        LinkHistory(url: url).record(LinkSample(
+            peer: t.snapshot.id.peer.rawValue, network: network,
+            direction: t.snapshot.direction == .outgoing ? .send : .receive,
+            bytes: bytes, seconds: seconds, compressed: t.linkCompressed, date: .now))
     }
 
     // MARK: Sending
@@ -322,6 +347,8 @@ extension WarpSession {
         }
         t.stop = StopFlag()
         t.transferStarted = Date()
+        t.dataEnded = nil
+        t.linkCompressed = ref.zlib && t.offeredZlib
         t.snapshot.bytesTransferred = 0
         t.snapshot.allWritten = false
         t.snapshot.deliveryConfirmed = false
@@ -372,7 +399,10 @@ extension WarpSession {
     /// `allWritten` is set only for a complete run: a send stopped partway through was not all
     /// written, whatever ends it, and the receiver removes what it had of it.
     func sendWritten(_ job: SendJob, bytes: UInt64, complete: Bool) -> Bool {
-        if complete, let t = transferTable[job.id], t.stop === job.stop { t.snapshot.allWritten = true }
+        if complete, let t = transferTable[job.id], t.stop === job.stop {
+            t.snapshot.allWritten = true
+            t.dataEnded = Date()
+        }
         guard !job.stop.isSet else {
             sendEnded(job.id, bytes: bytes, error: nil)
             return false
@@ -795,6 +825,8 @@ extension WarpSession {
                              decompress: agreed, overwrite: revision == nil && configuration.overwriteExisting,
                              replaceable: keptFromCuts[id.peer] ?? [], stop: t.stop)
         t.transferStarted = Date()
+        t.dataEnded = nil
+        t.linkCompressed = agreed
         setTransferState(t, .transferring)
         t.task = Task { [weak self] in await self?.runReceive(job) }
     }
@@ -853,6 +885,7 @@ extension WarpSession {
                         }
                     }
                     await self.receiveProgress(job, bytes: writer.bytesWritten)
+                    await self.receiveDataEnded(job)
                     // Deployed senders end the stream normally when their user stops a
                     // transfer, and send StopTransfer alongside. Give that a moment to land
                     // before committing what might be a cut-off file.
@@ -889,6 +922,12 @@ extension WarpSession {
     /// only once its previous job has ended (`TransferRecord.task`), so this holds for a job's
     /// whole life; checked anyway, so that a job can never report on another's record.
     private func isCurrentJob(_ job: ReceiveJob, of t: TransferRecord) -> Bool { t.stop === job.stop }
+
+    /// The last piece arrived: the end of the time the link history measures (`recordLink`).
+    func receiveDataEnded(_ job: ReceiveJob) {
+        guard let t = transferTable[job.id], isCurrentJob(job, of: t) else { return }
+        t.dataEnded = Date()
+    }
 
     func receiveProgress(_ job: ReceiveJob, bytes: UInt64) {
         guard let t = transferTable[job.id], isCurrentJob(job, of: t), t.snapshot.state == .transferring else { return }

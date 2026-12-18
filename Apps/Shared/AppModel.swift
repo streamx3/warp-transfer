@@ -290,6 +290,10 @@ final class AppModel {
     func start() {
         guard !isStarted else { return }
         isStarted = true
+        // Old samples out of the link history, off the main thread (`LinkHistory.compact`).
+        if let url = Platform.linkHistoryURL {
+            Task.detached(priority: .utility) { LinkHistory(url: url).compact() }
+        }
         #if os(iOS)
         outbox?.appStarted()
         shareSheet?.onWantsNetwork = { [weak self] in self?.sheetWantsNetwork() }
@@ -1086,6 +1090,10 @@ final class AppModel {
         strugglingSince[peer] = nil
         notifier.withdrawAll(from: peer)
         setAutoAccept(false, for: peer)
+        if let url = Platform.linkHistoryURL {
+            let id = peer.rawValue
+            Task.detached(priority: .utility) { LinkHistory(url: url).remove(peer: id) }
+        }
         if selectedPeer == peer { select(nil) }
         #if os(iOS)
         outbox?.forgetDevice(peer, shares: shares)

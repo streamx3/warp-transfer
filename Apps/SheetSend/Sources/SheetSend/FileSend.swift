@@ -921,12 +921,14 @@ public final class FileSend: Sendable {
             let identity = request.identity
             // Never `bindAddress`: the app's session binds the same addresses (those of
             // `networkScope`), and the second bind of one fails, which is the lock.
-            let configuration = WarpConfiguration(
+            var configuration = WarpConfiguration(
                 groupCode: groupCode, displayName: identity.displayName, hostname: identity.hostname,
                 port: ports.port, authPort: ports.authPort, downloadDirectory: options.downloadDirectory,
                 autoAccept: false, useDiscovery: false, addressOverride: options.addressOverride,
                 acceptsIncoming: false, restartsOnNetworkChange: false,
                 networkScope: networkScope(groupCode: groupCode))
+            // The sheet's sends add to the app's link history (`LinkHistory`), in the App Group.
+            configuration.linkHistory = request.root.appending(path: LinkHistory.fileName)
             let session = WarpSession(configuration: configuration,
                                       store: EphemeralStateStore(id: ConnectID(rawValue: identity.connectID)))
             own.session = session

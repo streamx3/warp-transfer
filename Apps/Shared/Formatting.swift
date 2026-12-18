@@ -2,6 +2,9 @@
 
 import SwiftUI
 import WarpCore
+#if os(iOS)
+import OutboxKit
+#endif
 #if os(macOS)
 import AppKit
 #else
@@ -169,6 +172,19 @@ enum Platform {
     static var appName: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Warp Transfer"
     }
+
+    /// Where finished transfers add their throughput (`LinkHistory`, owner 2026-12-18): on iOS in
+    /// the App Group, where the share sheet adds its own and reads them for its estimate; on macOS
+    /// in the app's container.
+    static let linkHistoryURL: URL? = {
+        #if os(iOS)
+        return (try? AppGroup.root())?.appending(path: LinkHistory.fileName)
+        #else
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appending(path: "WarpTransfer", directoryHint: .isDirectory)
+            .appending(path: LinkHistory.fileName)
+        #endif
+    }()
 
     static var version: String {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"

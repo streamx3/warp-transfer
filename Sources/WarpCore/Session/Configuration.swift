@@ -63,6 +63,9 @@ public struct WarpConfiguration: Sendable {
     /// holding another process's ports (the share sheet's) must not do: with this off, the change
     /// is reported on `WarpSession.addressChanges` instead, and the caller decides.
     public var restartsOnNetworkChange: Bool
+    /// Where finished transfers add their throughput (`LinkHistory`), for estimates of later ones;
+    /// nil records nothing. Set after `init`.
+    public var linkHistory: URL? = nil
 
     public init(groupCode: String,
                 displayName: String,

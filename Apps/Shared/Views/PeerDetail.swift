@@ -293,6 +293,16 @@ struct PeerDetail: View {
 struct PeerHeader: View {
     @Environment(AppModel.self) private var model
     let peer: PeerSnapshot
+    /// "to it 42 MB/s · from it 30 MB/s" (`LinkSpeed`), nil without history.
+    @State private var linkSpeed: String?
+
+    /// What `linkSpeed` depends on: the device's address, how many of its transfers have ended,
+    /// and this device's own addresses.
+    private var linkSpeedKey: String {
+        let ended = model.transfers(with: peer.id).count { !$0.state.isActive }
+        let own = if case .running(let addresses) = model.status { addresses.joined(separator: ",") } else { "" }
+        return "\(peer.address ?? "") \(ended) \(own)"
+    }
 
     var body: some View {
         let machine = peer.machineLine
@@ -341,6 +351,9 @@ struct PeerHeader: View {
             if !peer.apiVersion.isEmpty {
                 LabeledContent("Protocol version", value: peer.apiVersion)
             }
+            if let linkSpeed {
+                LabeledContent("Speed on this network", value: linkSpeed)
+            }
             if peer.isManual {
                 LabeledContent("Added", value: "By address")
             }
@@ -357,6 +370,9 @@ struct PeerHeader: View {
             }
         }
         .padding(.vertical, 4)
+        // On the stack, which is always there: a task on an empty view never runs. Again after a
+        // transfer with the device ends, and when this device's addresses change (another network).
+        .task(id: linkSpeedKey) { linkSpeed = await LinkSpeed.text(for: peer) }
     }
 }
 
@@ -397,3 +413,26 @@ struct PickedFile: Transferable, Sendable {
     }
 }
 #endif
+
+/// "Speed on this network": what past transfers with the device on the network it is reached on
+/// now say (`LinkHistory`), each way. Nothing without history: nothing is measured on purpose.
+enum LinkSpeed {
+    /// "to it 42 MB/s · from it 30 MB/s", either part alone, or nil.
+    static func text(for peer: PeerSnapshot) async -> String? {
+        guard let url = Platform.linkHistoryURL else { return nil }
+        let id = peer.id.rawValue
+        let address = peer.address
+        return await Task.detached(priority: .utility) { () -> String? in
+            guard let network = NetworkKey.towards(address) else { return nil }
+            let samples = LinkHistory(url: url).samples()
+            let toIt = LinkHistory.bytesPerSecond(in: samples, peer: id, network: network, direction: .send)
+            let fromIt = LinkHistory.bytesPerSecond(in: samples, peer: id, network: network, direction: .receive)
+            let parts = [toIt.map { "to it \(rate($0))" }, fromIt.map { "from it \(rate($0))" }].compactMap { $0 }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }.value
+    }
+
+    private static func rate(_ bytesPerSecond: Double) -> String {
+        "\(Int64(bytesPerSecond).formatted(.byteCount(style: .file)))/s"
+    }
+}

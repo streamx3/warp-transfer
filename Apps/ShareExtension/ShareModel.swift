@@ -5,6 +5,7 @@ import os
 import OutboxKit
 import SheetSend
 import SwiftUI
+import WarpCore
 import UniformTypeIdentifiers
 
 /// The sheet's state. It stages the shared items into a job in the App Group outbox. On Send, a
@@ -219,6 +220,10 @@ final class ShareModel {
     var canOpenApp = false
     /// Set by the view controller: opens a URL through the host's UIApplication.
     @ObservationIgnored var openApp: ((URL, @escaping @Sendable (Bool) -> Void) -> Void)?
+    /// `historyRate` per device, network and compression; nil inside when the history has nothing.
+    @ObservationIgnored private var linkRates: [String: Double?] = [:]
+    /// The link history's samples, read once.
+    @ObservationIgnored private var linkSamples: [LinkSample]?
     /// "Looking for <device>…" first showed then, with only attempts in between.
     @ObservationIgnored private var lookingSince: Date?
     /// "Looking for <device>…" has been on screen for `lookingOffer`: the button is offered.
@@ -2012,19 +2017,52 @@ final class ShareModel {
         }
     }
 
-    /// "about 15 s": how long a device would take to pull the files at the rate the sheet assumes
-    /// (`DirectFileLimits`), once staging is done. Nil for text, or for a share whose estimate is
-    /// over `DirectFileLimits.maxEstimate` (`isOverDirectLimit`).
+    /// What past transfers to `peer` on the network it is reached on now say (`LinkHistory`): bytes
+    /// per second, or nil without any. The network is looked up each time (the sheet may wait out
+    /// a Wi-Fi drop or move to another network); the history is read once per sheet. Matches how
+    /// the share goes: photos and videos uncompressed, anything else through zlib.
+    private func historyRate(for peer: PeerEntry) -> Double? {
+        guard let root, let network = NetworkKey.towards(peer.address) else { return nil }
+        let compressed = !Self.isMediaOnly(files)
+        let key = "\(peer.id) \(network) \(compressed)"
+        if let known = linkRates[key] { return known }
+        let samples = linkSamples ?? LinkHistory(url: root.appending(path: LinkHistory.fileName)).samples()
+        linkSamples = samples
+        let rate = LinkHistory.bytesPerSecond(in: samples, peer: peer.id, network: network, direction: .send,
+                                              compressed: compressed)
+        linkRates[key] = .some(rate)
+        return rate
+    }
+
+    /// "about 15 s", "about 4 min": how long the chosen device should take, from past transfers to
+    /// it on this network (`LinkHistory`). Nil without them: nothing is measured before a share
+    /// (owner, 2026-12-18), so the estimate shows only when there is history.
     var estimateText: String? {
-        guard stagingDone, !files.isEmpty, DirectFileLimits.fits(bytes: totalBytes) else { return nil }
-        let seconds = max(1, Int((Double(totalBytes) / Double(DirectFileLimits.rate)).rounded(.up)))
-        return "about \(seconds) s"
+        guard stagingDone, !files.isEmpty, let peer = chosenPeer, let rate = historyRate(for: peer), rate > 0
+        else { return nil }
+        return "about " + Self.duration(seconds: Double(totalBytes) / rate)
+    }
+
+    /// "15 s", "4 min", "1 h 20 min", rounded up.
+    static func duration(seconds: Double) -> String {
+        let whole = max(1, Int(min(seconds, 359_999).rounded(.up)))
+        if whole < 60 { return "\(whole) s" }
+        let minutes = (whole + 59) / 60
+        if minutes < 60 { return "\(minutes) min" }
+        let hours = minutes / 60, rest = minutes % 60
+        return rest == 0 ? "\(hours) h" : "\(hours) h \(rest) min"
     }
 
     /// The estimate is over `DirectFileLimits.maxEstimate`: still sent from the sheet (no size
     /// limit since 2026-12-10), which says "Keep this open until it's sent."
     var isOverDirectLimit: Bool {
-        stagingDone && !files.isEmpty && !DirectFileLimits.fits(bytes: totalBytes)
+        guard stagingDone, !files.isEmpty else { return false }
+        // Past transfers to the chosen device on this network, when there are any; else the rate
+        // the sheet assumes.
+        guard let peer = chosenPeer, let rate = historyRate(for: peer), rate > 0 else {
+            return !DirectFileLimits.fits(bytes: totalBytes)
+        }
+        return Double(totalBytes) / rate > Double(DirectFileLimits.maxEstimate.components.seconds)
     }
 
     /// "Preparing 2 of 3…", "Getting video… 37%", or nil when nothing is in progress.
